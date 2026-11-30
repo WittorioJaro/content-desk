@@ -1,6 +1,6 @@
 # Writing Desk
 
-A quiet macOS writing desk: a large empty page, a daily goal, a streak that keeps you going, a prompts panel, and offline 5:2 cover art. Built with Electron. Everything stays on your own Macs; the optional sync goes only to your own server over Tailscale.
+A quiet macOS writing desk: a large empty page, a daily goal, a streak that keeps you going, a prompts panel, and offline 5:2 cover art. Built with Rust on the system WebKit view ([Tauri](https://tauri.app)): a 15 MB app that idles at 0% CPU. Everything stays on your own Macs; the optional sync goes only to your own server over Tailscale.
 
 - **The page**: title and body in a big serif on an empty canvas. Start typing and everything else fades away; move the mouse to bring it back. Autosaved as you type. You write all article text: the app never generates or suggests any.
   - **Headings, subheadings, dividers, images**: the **+** beside the line you're on, the **Format** menu (⌥⌘1 heading, ⌥⌘2 subheading, ⌥⌘0 body text, ⌥⌘− divider, ⌥⌘I image), or Markdown-style: type `#` or `##` and a space, or `---` and Return. Paste or drop images anywhere in the text; hover one to copy or remove it, or drag it out. Pasting from Google Docs, Notion and the like keeps headings, dividers, paragraphs and embedded images, and drops fonts and colors. ⌘Z undoes all of it.
@@ -12,17 +12,15 @@ A quiet macOS writing desk: a large empty page, a daily goal, a streak that keep
   - **Drawn from your words**: six offline styles (Bloom, Horizon, Orbit, Rhythm, Mosaic, Waves) built from the piece's keywords and sentence rhythm. **Shuffle** gives new compositions from the same words.
 - **Your writing** (**⌘O**, or rest the pointer on the left edge): your open pieces, newest first, with their covers, search and delete. Filter by **All / Articles / Videos** (counts are open pieces). Once a piece is posted it **settles**: it leaves the list and waits under a collapsed **Settled** group at the bottom (searching looks there too). Settle a piece with **Mark posted** on its row; **Not posted** on a settled row brings it back. A piece with both an article and a video settles once both are posted, and each version can be marked on its own; under **Articles** or **Videos** only that version counts. Choosing **Videos** opens pieces in YouTube mode. **⌘N** starts a new piece.
 
-> **Experimental Rust build:** `rust/` is the same app rebuilt on Rust and the system WebKit view (no bundled Chromium): about 12 MB instead of 253 MB, less memory, faster edits, same look. See [rust/README.md](rust/README.md); `make rs-install-demo` installs it next to this one on a copy of your data.
-
 ## Install on a Mac
 
 ```sh
 git clone https://github.com/WittorioJaro/writing-desk.git
 cd writing-desk
-make install      # needs Node.js; builds "Writing Desk.app" and copies it to /Applications
+make install      # needs Rust (https://rustup.rs); builds "Writing Desk.app" and copies it to /Applications
 ```
 
-The app is ad-hoc signed, not notarized. If macOS blocks the first launch, right-click it in Applications and choose **Open**. For an Intel Mac: `cd app && WD_ARCH=x64 npm run build`.
+The app is ad-hoc signed, not notarized. If macOS blocks the first launch, right-click it in Applications and choose **Open**. The build is for Apple silicon.
 
 Each Mac keeps its own copy in `~/Library/Application Support/WritingDesk/`. To share it between Macs, turn on [sync](#sync-between-macs-over-tailscale).
 
@@ -77,11 +75,11 @@ make install-cli            # installs ~/.local/bin/writing-desk and writing-des
 writing-desk setup          # prints copy-paste commands for Claude Code, Codex, and JSON clients
 ```
 
-Or connect directly without installing globally:
+Or connect directly without installing anything: the CLI ships inside the app.
 
 ```sh
-claude mcp add writing-desk -- node /path/to/writing-desk/app/src/cli.js mcp
-codex  mcp add writing-desk -- node /path/to/writing-desk/app/src/cli.js mcp
+claude mcp add writing-desk -- "/Applications/Writing Desk.app/Contents/MacOS/writing-desk-cli" mcp
+codex  mcp add writing-desk -- "/Applications/Writing Desk.app/Contents/MacOS/writing-desk-cli" mcp
 ```
 
 **Available tools** (`writing-desk tools` for full descriptions, `writing-desk tools --json` for schemas):
@@ -103,14 +101,16 @@ writing-desk call list_pieces '{"status":"open"}'
 ## Build & test
 
 ```sh
-make test         # app unit tests (incl. MCP/bridge/CLI and real Swift sync server), app end-to-end, server checks
+make test         # app tests (Rust core + a differential test against the reference JS model, needs node), server checks
 make run          # run the app from source
-make app          # build app/dist/Writing Desk-darwin-arm64/Writing Desk.app
+make app          # build app/target/bundle/Writing Desk.app
 make install      # build and install to /Applications
 make install-cli  # install writing-desk & writing-desk-mcp launchers to ~/.local/bin
+make shots        # screenshots of every view from a seeded workspace, in /tmp/wd-shots
+make bench        # benchmark a release build on a 200-piece workspace
 ```
 
-Layout: `app/` is the Electron app (`src/core` = data, sync and inbox logic in the main process; `src/renderer` = the UI, motion and covers). `Sources/` is the Swift sync server and its checks.
+Layout: `app/` is the app (see [app/README.md](app/README.md)): `core/` is everything behind the window in Rust (data, saving, sync, inbox, covers, the agent tools, bridge and MCP server), `desktop/` the Tauri shell, `ui/` the window (HTML/CSS/JS: the UI, motion and covers). `Sources/` is the Swift sync server and its checks.
 
 ## Data paths (all local)
 
@@ -146,14 +146,12 @@ If `state.json` exists but can't be read (for example, it's corrupted or was edi
 
 ## Notes
 
-- Nothing is sent over the network except to the sync server you configure, and, while **Smart suggestions with Codex** is on, the **title and the opening (~180 words)** of a piece, which the Codex CLI sends to OpenAI under your own sign-in. Codex runs read-only in an empty temporary folder with `--ephemeral`, so it keeps no session. The window itself can only load local files (enforced by a content-security policy and a request filter).
+- Nothing is sent over the network except to the sync server you configure, and, while **Smart suggestions with Codex** is on, the **title and the opening (~180 words)** of a piece, which the Codex CLI sends to OpenAI under your own sign-in. Codex runs read-only in an empty temporary folder with `--ephemeral`, so it keeps no session. The window itself can only load the app's own files (enforced by a content-security policy).
 - Each Codex run works in an empty temporary folder (`-s workspace-write`, which image generation needs, and `--ephemeral`). Codex saves the image under `~/.codex/generated_images/`; the app accepts it only if it's a fresh PNG inside that folder, then moves it to `covers/suggested/<piece>/`. Images come back at 1983×793 (5:2); anything else is center-cropped to 5:2. Exports use the image's full resolution. The model defaults to `gpt-6-luna` with low reasoning (the image model does the painting), set in `covers.json`, because the default in this Mac's Codex config isn't available with a ChatGPT sign-in.
 - Chosen covers and completed Codex suggestions sync between Macs (metadata in `state.json`, PNG bytes once per content hash via `/v1/blobs/<sha256>`). Older servers without cover support keep working — local covers are left untouched until the server is updated.
 - The app never writes or suggests article text (Codex only paints pictures, and is told not to put any words in them). Prompts live in their own panel and never touch your writing.
-- Bodies are still plain text, one block per line: `# Heading`, `## Subheading`, `---` (divider), `![](wd-image:<sha256>.<ext>)` (an image), anything else a paragraph line (see `app/src/shared/doc.mjs`). Text written before this keeps its exact form; word counts skip the markup.
+- Bodies are still plain text, one block per line: `# Heading`, `## Subheading`, `---` (divider), `![](wd-image:<sha256>.<ext>)` (an image), anything else a paragraph line (see `app/ui/shared/doc.mjs`). Text written before this keeps its exact form; word counts skip the markup.
 - Data format is otherwise unchanged from v1, so the Swift sync server and older copies keep working (an older copy shows headings as `# …` lines). Dates stay as Apple reference-date seconds and article fingerprints are exact 64-bit values, so this app and the server agree on what changed.
-- `npx electron test/shots.js /tmp/shots` (in `app/`) saves screenshots of every view from a seeded test workspace; `SHOT_THEME=light` for light mode.
-- `npx electron test/trace.js /tmp/trace [scenario…]` (in `app/`) traces every animation frame by frame under a controlled clock (timers, `requestAnimationFrame`, CSS animations and the canvas embers all step together) and saves one contact sheet per scenario, e.g. `celebration`, `momentum-open`, `covers-shuffle`.
 - Ambient motion (the streak ember, the unseen-prompts dot, the goal-line shine) plays a few times and then rests, and everything pauses when the window isn't focused, so the app idles at ~0% CPU.
 
 ## License

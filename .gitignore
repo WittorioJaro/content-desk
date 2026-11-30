@@ -2,8 +2,5 @@
 build/
 *.png
 .DS_Store
-!app/assets/*.png
-app/node_modules/
-app/dist/
-rust/target/
-!rust/app/icons/*.png
+app/target/
+!app/desktop/icons/*.png

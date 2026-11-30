@@ -1,28 +1,27 @@
 #!/usr/bin/env bash
+# Installs the agent CLI and MCP server launchers: ~/.local/bin/writing-desk and writing-desk-mcp. They run
+# the writing-desk-cli binary that ships inside the installed app (or this checkout's release build if the
+# app isn't installed).
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-CLI="$REPO_DIR/app/src/cli.js"
 BIN_DIR="${WRITING_DESK_BIN_DIR:-$HOME/.local/bin}"
-NODE_BIN="$(command -v node)"
-
-if [ -z "$NODE_BIN" ]; then
-  echo "node not found in PATH" >&2
-  exit 1
-fi
+CLI="/Applications/Writing Desk.app/Contents/MacOS/writing-desk-cli"
+[ -x "$CLI" ] || CLI="$REPO_DIR/app/target/release/writing-desk-cli"
+[ -x "$CLI" ] || { echo "Install the app first (make install), or build it (cd app && cargo build --release)" >&2; exit 1; }
 
 mkdir -p "$BIN_DIR"
 
-cat > "$BIN_DIR/writing-desk" <<EOF
-#!/usr/bin/env bash
-exec "$NODE_BIN" "$CLI" "\$@"
-EOF
+cat > "$BIN_DIR/writing-desk" <<SH
+#!/bin/sh
+exec "$CLI" "\$@"
+SH
 chmod +x "$BIN_DIR/writing-desk"
 
-cat > "$BIN_DIR/writing-desk-mcp" <<EOF
-#!/usr/bin/env bash
-exec "$NODE_BIN" "$CLI" mcp "\$@"
-EOF
+cat > "$BIN_DIR/writing-desk-mcp" <<SH
+#!/bin/sh
+exec "$CLI" mcp "\$@"
+SH
 chmod +x "$BIN_DIR/writing-desk-mcp"
 
 echo "Installed:"
