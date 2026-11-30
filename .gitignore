@@ -6,3 +6,4 @@ build/
 app/node_modules/
 app/dist/
 rust/target/
+!rust/app/icons/*.png

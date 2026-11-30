@@ -12,6 +12,8 @@ A quiet macOS writing desk: a large empty page, a daily goal, a streak that keep
   - **Drawn from your words**: six offline styles (Bloom, Horizon, Orbit, Rhythm, Mosaic, Waves) built from the piece's keywords and sentence rhythm. **Shuffle** gives new compositions from the same words.
 - **Your writing** (**⌘O**, or rest the pointer on the left edge): your open pieces, newest first, with their covers, search and delete. Filter by **All / Articles / Videos** (counts are open pieces). Once a piece is posted it **settles**: it leaves the list and waits under a collapsed **Settled** group at the bottom (searching looks there too). Settle a piece with **Mark posted** on its row; **Not posted** on a settled row brings it back. A piece with both an article and a video settles once both are posted, and each version can be marked on its own; under **Articles** or **Videos** only that version counts. Choosing **Videos** opens pieces in YouTube mode. **⌘N** starts a new piece.
 
+> **Experimental Rust build:** `rust/` is the same app rebuilt on Rust and the system WebKit view (no bundled Chromium): about 12 MB instead of 253 MB, less memory, faster edits, same look. See [rust/README.md](rust/README.md); `make rs-install-demo` installs it next to this one on a copy of your data.
+
 ## Install on a Mac
 
 ```sh

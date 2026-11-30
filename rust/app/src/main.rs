@@ -1,1 +1,971 @@
-fn main(){}
+//! Writing Desk, Rust edition: the Electron main process (`app/src/main.js`) rebuilt on Tauri.
+//!
+//! The window is the same HTML/CSS/JS as the Electron app, running in the system WebKit view instead of a
+//! bundled Chromium. Everything else (state, saving, sync, inbox, covers, agent bridge) is Rust, in
+//! `wd-core`. The window talks to it through the `window.desk` API (ui/renderer/desk.js).
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod harness;
+mod macos;
+
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tauri::ipc::{InvokeBody, Request, Response};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
+use tauri::{AppHandle, Emitter, LogicalPosition, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tokio::sync::Notify;
+use wd_core::covers::LocalChoice;
+use wd_core::desk::{lock, CoverNotify, Desk, Shared};
+use wd_core::model::{self, Mode};
+use wd_core::{bridge, doc, store, tools};
+
+const SAVE_DELAY: Duration = Duration::from_millis(250);
+const SYNC_DEBOUNCE: Duration = Duration::from_secs(3);
+const SYNC_EVERY: Duration = Duration::from_secs(30);
+const MAX_PICK_BYTES: u64 = 40 << 20;
+
+struct SyncStatus {
+    status: String,
+    message: String,
+}
+
+pub struct Core {
+    shared: Shared,
+    app: AppHandle,
+    sync: Mutex<SyncStatus>,
+    sync_in_flight: AtomicBool,
+    save_notify: Notify,
+    sync_notify: Notify,
+    sync_loop: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
+    consider: Mutex<HashMap<String, u64>>,
+    consider_seq: AtomicU64,
+    cover_debounce: Duration,
+    zoom: Mutex<f64>,
+    shown: AtomicBool,
+    bridge: Mutex<Option<bridge::BridgeServer>>,
+    watcher: Mutex<Option<notify::RecommendedWatcher>>,
+    drag_dir: PathBuf,
+    icon: PathBuf,
+}
+
+type C = Arc<Core>;
+
+// ---- Snapshots ------------------------------------------------------------------------------------
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct SyncSnap {
+    config: store::SyncConfig,
+    status: String,
+    message: String,
+    last_sync: Option<f64>,
+}
+
+impl Core {
+    fn sync_snap_locked(&self, d: &Desk) -> SyncSnap {
+        let s = self.sync.lock().unwrap();
+        SyncSnap { config: d.ws.sync_config.clone(), status: s.status.clone(), message: s.message.clone(), last_sync: d.ws.sync_state.last_sync }
+    }
+    fn sync_snap(&self) -> SyncSnap {
+        let d = lock(&self.shared);
+        self.sync_snap_locked(&d)
+    }
+
+    /// The full snapshot the window boots from, as a JSON string (serialized once, under the lock).
+    fn snapshot_json(&self) -> String {
+        let d = lock(&self.shared);
+        let st = &d.ws.store;
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Snap<'a> {
+            state: &'a model::AppState,
+            device_id: &'a str,
+            writable: bool,
+            load_error: &'a Option<String>,
+            paths: Value,
+            sync: SyncSnap,
+            covers: Value,
+        }
+        let snap = Snap {
+            state: &d.ws.state,
+            device_id: &d.ws.device_id,
+            writable: d.ws.writable(),
+            load_error: &d.ws.load_error,
+            paths: json!({ "root": st.root, "inbox": st.inbox_dir, "covers": st.covers_dir, "state": st.state_file }),
+            sync: self.sync_snap_locked(&d),
+            covers: d.smart.snapshot(),
+        };
+        serde_json::to_string(&snap).unwrap()
+    }
+
+    fn emit_json(&self, event: &str, json: String) {
+        // Pre-serialized payloads go out as raw JSON (no second encoding pass).
+        let _ = self.app.emit(event, serde_json::value::RawValue::from_string(json).unwrap());
+    }
+
+    fn push_state(&self) {
+        self.emit_json("desk:state", self.snapshot_json());
+    }
+
+    fn emit_covers(&self, id: Option<&str>, status: Option<&str>, mode: Mode) {
+        let covers = lock(&self.shared).smart.snapshot();
+        let _ = self.app.emit("desk:covers", json!({ "covers": covers, "id": id, "status": status, "mode": mode.as_str() }));
+    }
+
+    fn set_sync(&self, status: &str, message: &str) {
+        {
+            let mut s = self.sync.lock().unwrap();
+            s.status = status.into();
+            s.message = message.into();
+        }
+        let _ = self.app.emit("desk:sync", self.sync_snap());
+    }
+
+    fn toast(&self, kind: &str, text: &str) {
+        let _ = self.app.emit("desk:toast", json!({ "kind": kind, "text": text }));
+    }
+
+    /// Something changed in memory: save after a short quiet period.
+    fn changed(&self) {
+        self.save_notify.notify_one();
+    }
+
+    fn flush_now(&self) {
+        let r = lock(&self.shared).ws.flush();
+        if let Err(e) = r {
+            self.toast("error", &format!("Not saved: {e}"));
+        }
+    }
+
+    fn schedule_sync(&self) {
+        if lock(&self.shared).ws.sync_enabled() {
+            self.sync_notify.notify_one();
+        }
+    }
+
+    fn cover_notify(self: &C) -> CoverNotify {
+        let core = self.clone();
+        Arc::new(move |id: &str, status: &str, mode: Mode| {
+            if status == "ready" {
+                let ok = lock(&core.shared).export_suggestions(id, mode);
+                if ok {
+                    core.changed();
+                    core.schedule_sync();
+                }
+            }
+            core.emit_covers(Some(id), Some(status), mode);
+        })
+    }
+
+    /// After an edit: once the writer pauses, suggest covers if it's time (see SmartCovers::wants).
+    fn consider(self: &C, id: &str, mode: Mode) {
+        {
+            let d = lock(&self.shared);
+            let Some(a) = d.ws.article(id) else { return };
+            if !d.smart.wants(a, mode) {
+                return;
+            }
+        }
+        let key = format!("{id}:{mode:?}");
+        let token = self.consider_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        self.consider.lock().unwrap().insert(key.clone(), token);
+        let core = self.clone();
+        let id = id.to_string();
+        tauri::async_runtime::spawn(async move {
+            let mut delay = core.cover_debounce;
+            loop {
+                tokio::time::sleep(delay).await;
+                if core.consider.lock().unwrap().get(&key) != Some(&token) {
+                    return;
+                }
+                let (wants, running) = {
+                    let d = lock(&core.shared);
+                    match d.ws.article(&id) {
+                        Some(a) => (d.smart.wants(a, mode), d.smart.running.is_some()),
+                        None => (false, false),
+                    }
+                };
+                if !wants {
+                    return;
+                }
+                if running {
+                    delay = core.cover_debounce.max(Duration::from_secs(1));
+                    continue;
+                }
+                core.consider.lock().unwrap().remove(&key);
+                let _ = wd_core::desk::start_generation(&core.shared, &id, mode, true, core.cover_notify());
+                return;
+            }
+        });
+    }
+
+    // ---- Sync loop: at launch, every 30 s, and a few seconds after you stop typing -------------------
+
+    async fn sync_now(self: &C) {
+        let mut follow_up = true;
+        loop {
+            {
+                let d = lock(&self.shared);
+                if !d.ws.writable() || !d.ws.sync_enabled() {
+                    return;
+                }
+            }
+            if self.sync_in_flight.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            self.set_sync("syncing", "Syncing…");
+            let shared = self.shared.clone();
+            let r = tauri::async_runtime::spawn_blocking(move || wd_core::syncnet::sync_once(&shared, Duration::from_secs(20))).await;
+            match r.unwrap_or_else(|e| Err(anyhow::anyhow!("{e}"))) {
+                Ok(out) => {
+                    let covers_changed = lock(&self.shared).apply_synced_covers();
+                    let time = chrono::Local::now().format("%H:%M");
+                    let msg = if out.conflicts > 0 {
+                        format!("Synced {time} · kept {} conflict cop{}", out.conflicts, if out.conflicts == 1 { "y" } else { "ies" })
+                    } else {
+                        format!("Synced {time}")
+                    };
+                    self.set_sync("ok", &msg);
+                    self.push_state();
+                    if covers_changed || out.blobs_downloaded > 0 {
+                        let covers = lock(&self.shared).smart.snapshot();
+                        let _ = self.app.emit("desk:covers", json!({ "covers": covers, "id": null, "status": "synced" }));
+                    }
+                    self.sync_in_flight.store(false, Ordering::SeqCst);
+                    if out.needs_push && follow_up {
+                        follow_up = false;
+                        continue;
+                    }
+                }
+                Err(e) => {
+                    self.sync_in_flight.store(false, Ordering::SeqCst);
+                    self.set_sync("error", &format!("Sync failed: {e}"));
+                }
+            }
+            return;
+        }
+    }
+
+    fn restart_sync_loop(self: &C) {
+        if let Some(h) = self.sync_loop.lock().unwrap().take() {
+            h.abort();
+        }
+        let (writable, enabled) = {
+            let d = lock(&self.shared);
+            (d.ws.writable(), d.ws.sync_enabled())
+        };
+        if !writable {
+            return self.set_sync("paused", "Sync paused (read-only)");
+        }
+        if !enabled {
+            return self.set_sync("off", "Sync is off");
+        }
+        let core = self.clone();
+        *self.sync_loop.lock().unwrap() = Some(tauri::async_runtime::spawn(async move {
+            loop {
+                core.sync_now().await;
+                tokio::time::sleep(SYNC_EVERY).await;
+            }
+        }));
+    }
+
+    // ---- Inbox -------------------------------------------------------------------------------------
+
+    fn import_inbox(&self, manual: bool) -> Value {
+        let r = {
+            let mut d = lock(&self.shared);
+            if !d.ws.writable() {
+                return json!({ "added": 0, "errors": ["Read-only: inbox import is paused"], "addedIds": [], "archived": [] });
+            }
+            match d.ws.import_inbox() {
+                Ok(r) => r,
+                Err(e) => return json!({ "added": 0, "errors": [e.to_string()], "addedIds": [], "archived": [] }),
+            }
+        };
+        let v = serde_json::to_value(&r).unwrap();
+        if r.added > 0 || manual {
+            self.push_state();
+            let _ = self.app.emit("desk:inbox", &v);
+        }
+        if r.added > 0 {
+            self.schedule_sync();
+        }
+        v
+    }
+
+    fn watch_inbox(self: &C) {
+        use notify::{RecursiveMode, Watcher};
+        let dir = lock(&self.shared).ws.store.inbox_dir.clone();
+        let core = self.clone();
+        let seq = Arc::new(AtomicU64::new(0));
+        let w = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+            let Ok(ev) = res else { return };
+            let relevant = ev.paths.iter().any(|p| p.parent().map_or(false, |d| d.file_name() == Some("inbox".as_ref())) && p.file_name().and_then(|n| n.to_str()).map_or(false, wd_core::inbox::is_inbox_file));
+            if !relevant {
+                return;
+            }
+            let n = seq.fetch_add(1, Ordering::SeqCst) + 1;
+            let core = core.clone();
+            let seq = seq.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(700)).await;
+                if seq.load(Ordering::SeqCst) == n {
+                    core.import_inbox(false);
+                }
+            });
+        });
+        if let Ok(mut w) = w {
+            if w.watch(&dir, RecursiveMode::NonRecursive).is_ok() {
+                *self.watcher.lock().unwrap() = Some(w);
+            }
+        }
+    }
+
+    fn focus_window(&self) {
+        if let Some(w) = self.app.get_webview_window("main") {
+            let _ = w.unminimize();
+            let _ = w.show();
+            let _ = w.set_focus();
+        }
+    }
+}
+
+// ---- Agent bridge host ------------------------------------------------------------------------------
+
+struct AppHost(C);
+
+impl tools::Host for AppHost {
+    fn is_live(&self) -> bool {
+        true
+    }
+    fn state_changed(&self) {
+        self.0.push_state();
+        self.0.schedule_sync();
+    }
+    fn covers_changed(&self, id: &str, status: Option<&str>, mode: Mode) {
+        self.0.emit_covers(Some(id), status, mode);
+        self.0.schedule_sync();
+    }
+    fn sync_now(&self) -> Option<Value> {
+        let core = self.0.clone();
+        tauri::async_runtime::block_on(async move { core.sync_now().await });
+        Some(serde_json::to_value(self.0.sync_snap()).unwrap())
+    }
+    fn focus_piece(&self, id: &str, mode: Option<Mode>) {
+        let _ = self.0.app.emit("desk:focus", json!({ "id": id, "mode": mode.map(|m| m.as_str()) }));
+        self.0.focus_window();
+    }
+    fn cover_notify(&self) -> CoverNotify {
+        self.0.cover_notify()
+    }
+}
+
+// ---- Commands -----------------------------------------------------------------------------------------
+
+#[tauri::command]
+fn init(core: State<'_, C>) -> Response {
+    mark("page asked for its snapshot (init)");
+    core.shown.store(true, Ordering::SeqCst);
+    Response::new(core.snapshot_json())
+}
+
+enum Delta {
+    Article(String),
+    Full,
+}
+
+#[tauri::command]
+fn op(core: State<'_, C>, name: String, args: Vec<Value>) -> Result<Response, String> {
+    let core = core.inner().clone();
+    let s = |i: usize| args.get(i).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let id = s(0);
+    let today = model::today();
+    let mut consider: Option<Mode> = None;
+    let mut forget = false;
+    let mut d = lock(&core.shared);
+    let r: anyhow::Result<(Value, Delta)> = match name.as_str() {
+        "newArticle" => d.ws.new_article().map(|id| (json!(id), Delta::Article(id))),
+        "setTitle" => {
+            consider = Some(Mode::X);
+            d.ws.set_title(&id, &s(1)).map(|_| (Value::Null, Delta::Article(id.clone())))
+        }
+        "setBody" => {
+            consider = Some(Mode::X);
+            d.ws.set_body(&id, &s(1), today, true).map(|_| (Value::Null, Delta::Article(id.clone())))
+        }
+        "setYoutubeTitle" => {
+            consider = Some(Mode::Youtube);
+            d.ws.set_youtube_title(&id, &s(1)).map(|_| (Value::Null, Delta::Article(id.clone())))
+        }
+        "setYoutubeBody" => {
+            consider = Some(Mode::Youtube);
+            d.ws.set_youtube_body(&id, &s(1), today, true).map(|_| (Value::Null, Delta::Article(id.clone())))
+        }
+        "deleteArticle" => {
+            forget = true;
+            d.ws.delete_article(&id).map(|_| (Value::Null, Delta::Full))
+        }
+        "setPosted" => {
+            let on = args.get(2).map_or(false, |v| v.as_bool().unwrap_or(!v.is_null()));
+            d.ws.set_posted(&id, Mode::parse(args.get(1).and_then(|m| m.as_str())), on).map(|_| (Value::Null, Delta::Article(id.clone())))
+        }
+        "setGoal" => {
+            let g = args.first().and_then(|v| v.as_f64()).unwrap_or(f64::NAN);
+            if g.is_finite() { d.ws.set_goal(g).map(|_| (Value::Null, Delta::Full)) } else { Err(anyhow::anyhow!("Goal must be a number")) }
+        }
+        "addIdea" => d.ws.add_idea(&s(0), "added in app").map(|id| (json!(id), Delta::Full)),
+        "toggleIdea" => d.ws.toggle_idea(&id).map(|_| (Value::Null, Delta::Full)),
+        _ => return Err(format!("unknown op {name}")),
+    };
+    if forget {
+        d.smart.forget(&id);
+    }
+    #[derive(Serialize)]
+    struct Out<'a> {
+        ok: bool,
+        result: Value,
+        error: Option<String>,
+        delta: DeltaOut<'a>,
+    }
+    #[derive(Serialize)]
+    struct DeltaOut<'a> {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        state: Option<&'a model::AppState>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        article: Option<&'a model::Article>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        accountability: Option<&'a model::Accountability>,
+    }
+    let (ok, result, error, delta) = match r {
+        Ok((v, delta)) => (true, v, None, delta),
+        Err(e) => (false, Value::Null, Some(e.to_string()), Delta::Full),
+    };
+    let delta = match delta {
+        Delta::Article(aid) => match d.ws.state.article(&aid) {
+            Some(a) => DeltaOut { state: None, article: Some(a), accountability: Some(&d.ws.state.accountability) },
+            None => DeltaOut { state: Some(&d.ws.state), article: None, accountability: None },
+        },
+        Delta::Full => DeltaOut { state: Some(&d.ws.state), article: None, accountability: None },
+    };
+    let json = serde_json::to_string(&Out { ok, result, error, delta }).unwrap();
+    drop(d);
+    if ok {
+        core.changed();
+        core.schedule_sync();
+        if let Some(m) = consider {
+            core.consider(&id, m);
+        }
+    }
+    Ok(Response::new(json))
+}
+
+#[tauri::command]
+fn check_inbox(core: State<'_, C>) -> Value {
+    core.import_inbox(true)
+}
+
+#[tauri::command]
+fn set_sync(core: State<'_, C>, server_url: String, enabled: bool) -> Value {
+    let r = lock(&core.shared).ws.set_sync_config(&server_url, enabled);
+    if let Err(e) = r {
+        return json!({ "ok": false, "error": e.to_string() });
+    }
+    core.restart_sync_loop();
+    json!({ "ok": true, "sync": core.sync_snap() })
+}
+
+#[tauri::command]
+async fn sync_now(core: State<'_, C>) -> Result<SyncSnap, String> {
+    let core = core.inner().clone();
+    core.sync_now().await;
+    Ok(core.sync_snap())
+}
+
+fn body_bytes<'a>(req: &'a Request<'_>) -> Result<&'a [u8], String> {
+    match req.body() {
+        InvokeBody::Raw(b) => Ok(b),
+        _ => Err("expected raw bytes".into()),
+    }
+}
+fn header_name(req: &Request<'_>, fallback: &str) -> String {
+    let raw = req.headers().get("x-name").and_then(|v| v.to_str().ok()).unwrap_or("");
+    urlencoding::decode(raw).map(|s| s.into_owned()).unwrap_or_default().chars().take(200).collect::<String>().trim().to_string().chars().collect::<String>()
+        .pipe(|s| if s.is_empty() { fallback.to_string() } else { s })
+}
+
+trait Pipe: Sized {
+    fn pipe<R>(self, f: impl FnOnce(Self) -> R) -> R {
+        f(self)
+    }
+}
+impl<T> Pipe for T {}
+
+/// Safe file name: letters, numbers, spaces and a little punctuation.
+fn safe_name(name: &str, extra: &[char], max: usize, fallback: &str) -> String {
+    let s: String = name.chars().filter(|c| c.is_alphanumeric() || *c == ' ' || *c == '_' || *c == '-' || extra.contains(c)).collect();
+    let s: String = s.trim().chars().take(max).collect();
+    if s.is_empty() { fallback.into() } else { s }
+}
+
+async fn on_main<R: Send + 'static>(app: &AppHandle, f: impl FnOnce(objc2::MainThreadMarker) -> R + Send + 'static) -> Option<R> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.run_on_main_thread(move || {
+        let mtm = objc2::MainThreadMarker::new().expect("main thread");
+        let _ = tx.send(f(mtm));
+    })
+    .ok()?;
+    rx.await.ok()
+}
+
+#[tauri::command]
+async fn export_cover(core: State<'_, C>, request: Request<'_>) -> Result<Option<String>, String> {
+    let bytes = body_bytes(&request)?.to_vec();
+    let name = header_name(&request, "cover");
+    let safe = safe_name(&name, &[], 60, "cover");
+    let dir = lock(&core.shared).ws.store.covers_dir.clone();
+    let target = if std::env::var("WD_E2E").as_deref() == Ok("1") {
+        Some(dir.join(format!("{safe}.png")))
+    } else {
+        let d2 = dir.clone();
+        on_main(&core.app, move |mtm| macos::save_png(mtm, &d2, &format!("{safe}.png"))).await.flatten()
+    };
+    let Some(target) = target else { return Ok(None) };
+    std::fs::write(&target, bytes).map_err(|e| e.to_string())?;
+    Ok(Some(target.display().to_string()))
+}
+
+#[tauri::command]
+fn reveal(core: State<'_, C>, which: String) {
+    let st = lock(&core.shared).ws.store.clone();
+    let open = |args: &[&std::ffi::OsStr]| {
+        let _ = std::process::Command::new("/usr/bin/open").args(args).spawn();
+    };
+    match which.as_str() {
+        "inbox" => open(&[st.inbox_dir.as_os_str()]),
+        "covers" => open(&[st.covers_dir.as_os_str()]),
+        "data" => open(&[st.root.as_os_str()]),
+        "state" => open(&["-R".as_ref(), st.state_file.as_os_str()]),
+        w if Path::new(w).starts_with(&st.covers_dir) => open(&["-R".as_ref(), w.as_ref()]),
+        _ => {}
+    }
+}
+
+#[tauri::command]
+fn select_cover(core: State<'_, C>, id: String, choice: Option<Value>, mode: Option<String>) -> Value {
+    let mode = Mode::parse(mode.as_deref());
+    let choice: Option<LocalChoice> = choice.filter(|c| !c.is_null()).and_then(|c| serde_json::from_value(c).ok());
+    let (changed, snap) = {
+        let mut d = lock(&core.shared);
+        let changed = d.select_cover(&id, choice, mode);
+        (changed, d.smart.snapshot())
+    };
+    if changed {
+        core.changed();
+        core.schedule_sync();
+    }
+    core.emit_covers(Some(&id), None, mode);
+    snap
+}
+
+#[tauri::command]
+fn cover_settings(core: State<'_, C>, settings: serde_json::Map<String, Value>) -> Value {
+    let snap = {
+        let mut d = lock(&core.shared);
+        let _ = d.smart.set_settings(&settings);
+        d.smart.snapshot()
+    };
+    let _ = core.app.emit("desk:covers", json!({ "covers": snap, "id": null, "status": null, "mode": "x" }));
+    snap
+}
+
+#[tauri::command]
+fn consider_covers(core: State<'_, C>, id: String, mode: Option<String>) {
+    core.inner().consider(&id, Mode::parse(mode.as_deref()));
+}
+
+#[tauri::command]
+fn suggest_covers(core: State<'_, C>, id: String, mode: Option<String>) -> Value {
+    let mode = Mode::parse(mode.as_deref());
+    {
+        let d = lock(&core.shared);
+        if d.ws.article(&id).is_none() {
+            return json!({ "ok": false, "error": "No such piece" });
+        }
+        if d.smart.bin.is_none() {
+            return json!({ "ok": false, "error": "Codex isn’t installed (looked for the codex command)" });
+        }
+        if let Some(r) = &d.smart.running {
+            return json!({ "ok": false, "error": format!("Codex is already drawing {}", if r.mode == "youtube" { "thumbnails" } else { "covers" }) });
+        }
+    }
+    match wd_core::desk::start_generation(&core.shared, &id, mode, false, core.inner().cover_notify()) {
+        Ok(_) => json!({ "ok": true }),
+        Err(e) => json!({ "ok": false, "error": e.to_string() }),
+    }
+}
+
+#[tauri::command]
+async fn cover_image(core: State<'_, C>, file: String) -> Result<Response, String> {
+    let p = lock(&core.shared).smart.image_path(&file).map_err(|e| e.to_string())?;
+    tokio::fs::read(&p).await.map(Response::new).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn read_image(core: State<'_, C>, hash: String, ext: String) -> Result<Response, String> {
+    let p = lock(&core.shared).ws.image_path(&hash, &ext).map_err(|e| e.to_string())?;
+    tokio::fs::read(&p).await.map(Response::new).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn save_image(core: State<'_, C>, request: Request<'_>) -> Value {
+    let bytes = match body_bytes(&request) {
+        Ok(b) => b,
+        Err(e) => return json!({ "ok": false, "error": e }),
+    };
+    match lock(&core.shared).ws.save_image(bytes) {
+        Ok((hash, ext)) => json!({ "ok": true, "image": { "hash": hash, "ext": ext } }),
+        Err(e) => json!({ "ok": false, "error": e.to_string() }),
+    }
+}
+
+#[tauri::command]
+async fn pick_images(core: State<'_, C>) -> Result<Value, String> {
+    if std::env::var("WD_E2E").as_deref() == Ok("1") {
+        return Ok(json!({ "ok": true, "images": [] }));
+    }
+    let files = on_main(&core.app, macos::pick_images).await.unwrap_or_default();
+    let (mut images, mut errors) = (vec![], vec![]);
+    for f in files {
+        let base = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let r = (|| -> anyhow::Result<(String, String)> {
+            if std::fs::metadata(&f)?.len() > MAX_PICK_BYTES {
+                anyhow::bail!("too large");
+            }
+            let bytes = std::fs::read(&f)?;
+            lock(&core.shared).ws.save_image(&bytes)
+        })();
+        match r {
+            Ok((hash, ext)) => images.push(json!({ "hash": hash, "ext": ext })),
+            Err(e) => errors.push(format!("{base}: {e}")),
+        }
+    }
+    Ok(json!({ "ok": errors.is_empty(), "images": images, "error": errors.join("; ") }))
+}
+
+#[tauri::command]
+fn clipboard_write(text: Option<String>, html: Option<String>) -> bool {
+    macos::copy_text(text.as_deref().unwrap_or(""), html.as_deref())
+}
+
+#[tauri::command]
+fn clipboard_image(request: Request<'_>) -> bool {
+    match body_bytes(&request) {
+        Ok(b) if doc::is_png(b) => macos::copy_png(b),
+        _ => false,
+    }
+}
+
+/// Writes a rendered cover to the drag folder ahead of a drag. Returns its path.
+#[tauri::command]
+fn drag_prepare(core: State<'_, C>, request: Request<'_>) -> Result<String, String> {
+    let bytes = body_bytes(&request)?;
+    let name = safe_name(&header_name(&request, "cover"), &['.', '–'], 80, "cover");
+    std::fs::create_dir_all(&core.drag_dir).map_err(|e| e.to_string())?;
+    let file = core.drag_dir.join(format!("{name}.png"));
+    std::fs::write(&file, bytes).map_err(|e| e.to_string())?;
+    Ok(file.display().to_string())
+}
+
+/// Runs on the main thread (sync command), while the mouse is still down from the page's dragstart.
+#[tauri::command]
+fn start_drag(core: State<'_, C>, window: tauri::WebviewWindow, what: Value) {
+    let file = if let Some(img) = what.get("image") {
+        let (h, e) = (img.get("hash").and_then(|v| v.as_str()).unwrap_or(""), img.get("ext").and_then(|v| v.as_str()).unwrap_or(""));
+        lock(&core.shared).ws.image_path(h, e).ok()
+    } else if let Some(f) = what.get("file").and_then(|v| v.as_str()) {
+        let p = PathBuf::from(f);
+        (p.parent() == Some(core.drag_dir.as_path())).then_some(p)
+    } else {
+        None
+    };
+    let Some(file) = file.filter(|f| f.exists()) else { return };
+    let Some(mtm) = objc2::MainThreadMarker::new() else { return };
+    if let Ok(ns) = window.ns_window() {
+        macos::start_file_drag(ns, &file, Some(&core.icon), mtm);
+    }
+}
+
+// ---- Menu -----------------------------------------------------------------------------------------------
+
+fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
+    let item = |id: &str, label: &str, accel: Option<&str>| MenuItem::with_id(app, id, label, true, accel);
+    let sep = || PredefinedMenuItem::separator(app);
+    let app_menu = Submenu::with_items(app, "Writing Desk", true, &[
+        &PredefinedMenuItem::about(app, Some("About Writing Desk"), None)?,
+        &sep()?,
+        &item("sync", "Sync Settings…", Some("CmdOrCtrl+Comma"))?,
+        &sep()?,
+        &PredefinedMenuItem::hide(app, None)?,
+        &PredefinedMenuItem::hide_others(app, None)?,
+        &PredefinedMenuItem::show_all(app, None)?,
+        &sep()?,
+        &PredefinedMenuItem::quit(app, None)?,
+    ])?;
+    let file = Submenu::with_items(app, "File", true, &[
+        &item("new", "New Piece", Some("CmdOrCtrl+N"))?,
+        &item("covers", "Generate Covers…", Some("CmdOrCtrl+K"))?,
+        &sep()?,
+        &item("check-inbox", "Check Ideas Inbox", Some("Shift+CmdOrCtrl+I"))?,
+        &item("open-inbox", "Open Inbox Folder", None)?,
+        &item("show-data", "Show Data in Finder", None)?,
+        &sep()?,
+        &PredefinedMenuItem::close_window(app, None)?,
+    ])?;
+    let edit = Submenu::with_items(app, "Edit", true, &[
+        &PredefinedMenuItem::undo(app, None)?,
+        &PredefinedMenuItem::redo(app, None)?,
+        &sep()?,
+        &PredefinedMenuItem::cut(app, None)?,
+        &PredefinedMenuItem::copy(app, None)?,
+        &PredefinedMenuItem::paste(app, None)?,
+        &PredefinedMenuItem::select_all(app, None)?,
+        &sep()?,
+        &item("copy-article", "Copy Article", Some("Shift+CmdOrCtrl+C"))?,
+        &item("copy-title", "Copy Title", Some("Alt+Shift+CmdOrCtrl+C"))?,
+        &item("copy-cover", "Copy Cover", Some("Alt+CmdOrCtrl+C"))?,
+    ])?;
+    let format = Submenu::with_items(app, "Format", true, &[
+        &item("format-p", "Body Text", Some("Alt+CmdOrCtrl+Digit0"))?,
+        &item("format-h1", "Heading", Some("Alt+CmdOrCtrl+Digit1"))?,
+        &item("format-h2", "Subheading", Some("Alt+CmdOrCtrl+Digit2"))?,
+        &sep()?,
+        &item("insert-hr", "Insert Divider", Some("Alt+CmdOrCtrl+Minus"))?,
+        &item("insert-image", "Insert Image…", Some("Alt+CmdOrCtrl+I"))?,
+    ])?;
+    let view = Submenu::with_items(app, "View", true, &[
+        &item("articles", "Your Writing", Some("CmdOrCtrl+O"))?,
+        &item("prompts", "Prompts", Some("CmdOrCtrl+I"))?,
+        &item("momentum", "Momentum", Some("CmdOrCtrl+J"))?,
+        &item("focus", "Focus", Some("CmdOrCtrl+Period"))?,
+        &item("mode", "Switch Mode (X / YouTube)", Some("Shift+CmdOrCtrl+Y"))?,
+        &sep()?,
+        &item("zoom-reset", "Actual Size", Some("CmdOrCtrl+Digit0"))?,
+        &item("zoom-in", "Zoom In", Some("CmdOrCtrl+Equal"))?,
+        &item("zoom-out", "Zoom Out", Some("CmdOrCtrl+Minus"))?,
+        &sep()?,
+        &PredefinedMenuItem::fullscreen(app, None)?,
+    ])?;
+    let window = Submenu::with_items(app, "Window", true, &[
+        &PredefinedMenuItem::minimize(app, None)?,
+        &PredefinedMenuItem::maximize(app, None)?,
+        &sep()?,
+        &item("show-window", "Writing Desk", None)?,
+    ])?;
+    Menu::with_items(app, &[&app_menu, &file, &edit, &format, &view, &window])
+}
+
+fn on_menu(app: &AppHandle, id: &str) {
+    let core = app.state::<C>().inner().clone();
+    let zoom = |f: &dyn Fn(f64) -> f64| {
+        let mut z = core.zoom.lock().unwrap();
+        *z = f(*z).clamp(0.5, 3.0);
+        if let Some(w) = app.get_webview_window("main") {
+            let _ = w.set_zoom(*z);
+        }
+    };
+    match id {
+        "check-inbox" => {
+            core.import_inbox(true);
+        }
+        "open-inbox" => {
+            let p = lock(&core.shared).ws.store.inbox_dir.clone();
+            let _ = std::process::Command::new("/usr/bin/open").arg(p).spawn();
+        }
+        "show-data" => {
+            let p = lock(&core.shared).ws.store.state_file.clone();
+            let _ = std::process::Command::new("/usr/bin/open").arg("-R").arg(p).spawn();
+        }
+        "zoom-reset" => zoom(&|_| 1.0),
+        "zoom-in" => zoom(&|z| z * 1.1),
+        "zoom-out" => zoom(&|z| z / 1.1),
+        "show-window" => core.focus_window(),
+        other => {
+            core.focus_window();
+            let _ = app.emit("desk:command", other);
+        }
+    }
+}
+
+// ---- Window ---------------------------------------------------------------------------------------------
+
+fn create_window(app: &AppHandle) -> tauri::Result<()> {
+    let w = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("renderer/index.html".into()))
+        .title("Writing Desk")
+        .inner_size(1280.0, 860.0)
+        .min_inner_size(720.0, 520.0)
+        .title_bar_style(tauri::TitleBarStyle::Overlay)
+        .hidden_title(true)
+        .traffic_light_position(LogicalPosition::new(20.0, 20.0))
+        .visible(false)
+        .disable_drag_drop_handler()
+        .on_navigation(|url| url.scheme() == "tauri" || url.host_str() == Some("tauri.localhost"))
+        .build()?;
+    // The page's own background, so the window never flashes white; then show it right away (the page
+    // fades its content in while it boots, see body.booting).
+    let dark = matches!(w.theme(), Ok(tauri::Theme::Dark));
+    let bg = if dark { tauri::window::Color(0x14, 0x13, 0x12, 0xff) } else { tauri::window::Color(0xF6, 0xF3, 0xED, 0xff) };
+    let _ = w.set_background_color(Some(bg));
+    if std::env::var("WD_60FPS").is_err() {
+        let _ = w.with_webview(|pw| unsafe { macos::unlock_frame_rate(pw.inner()) });
+    }
+    // Experiments: WD_WK_FEATURES="Key=0,Other=1" flips WebKit feature switches.
+    if let Ok(spec) = std::env::var("WD_WK_FEATURES") {
+        let _ = w.with_webview(move |pw| unsafe {
+            let wanted: Vec<(String, bool)> = spec.split(',').filter_map(|kv| kv.split_once('=')).map(|(k, v)| (k.trim().to_string(), v.trim() == "1")).collect();
+            let refs: Vec<(&str, bool)> = wanted.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+            eprintln!("webkit features set: {:?}", macos::set_webkit_features(pw.inner(), &refs));
+        });
+    }
+    let _ = w.show();
+    let _ = w.set_focus();
+    Ok(())
+}
+
+static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+/// WD_TIMING=1 prints how long each launch step took (from process start).
+fn mark(what: &str) {
+    if std::env::var_os("WD_TIMING").is_some() {
+        eprintln!("[{:>5} ms] {what}", T0.get_or_init(std::time::Instant::now).elapsed().as_millis());
+    }
+}
+
+fn main() {
+    T0.get_or_init(std::time::Instant::now);
+    mark("main");
+    let app = tauri::Builder::default()
+        .invoke_handler(tauri::generate_handler![
+            init, op, check_inbox, set_sync, sync_now, export_cover, reveal, select_cover, cover_settings, consider_covers, suggest_covers,
+            cover_image, read_image, save_image, pick_images, clipboard_write, clipboard_image, drag_prepare, start_drag,
+            harness::harness_report
+        ])
+        // The system serif, for the page's @font-face (the window can't read file: URLs).
+        .register_uri_scheme_protocol("wdfont", |_ctx, req| {
+            let name = req.uri().path().trim_start_matches('/');
+            let file = match name {
+                "NewYork.ttf" | "NewYorkItalic.ttf" => std::fs::read(Path::new("/System/Library/Fonts").join(name)).ok(),
+                _ => None,
+            };
+            let b = tauri::http::Response::builder().header("Access-Control-Allow-Origin", "*");
+            match file {
+                Some(bytes) => b.header("Content-Type", "font/ttf").header("Cache-Control", "max-age=31536000").body(bytes).unwrap(),
+                None => b.status(404).body(Vec::new()).unwrap(),
+            }
+        })
+        .menu(build_menu)
+        .on_menu_event(|app, e| on_menu(app, e.id().as_ref()))
+        .on_window_event(|w, e| {
+            // Closing the window keeps the app (and sync) running, like a Mac app; the Dock icon brings it back.
+            if let WindowEvent::CloseRequested { api, .. } = e {
+                api.prevent_close();
+                let _ = w.hide();
+                let core = w.app_handle().state::<C>().inner().clone();
+                core.flush_now();
+            }
+        })
+        .setup(|app| {
+            let handle = app.handle().clone();
+            mark("setup");
+            // Window first: WebKit starts its processes and loads the page while the workspace loads.
+            create_window(&handle)?;
+            mark("window created");
+            let drag_dir = std::env::temp_dir().join("Writing Desk drag");
+            let _ = std::fs::remove_dir_all(&drag_dir); // covers rendered for earlier drags
+            let desk = Desk::open(store::default_root());
+            mark("workspace loaded");
+            let icon = app.path().resource_dir().map(|d| d.join("icon.icns")).unwrap_or_default();
+            let core: C = Arc::new(Core {
+                shared: Arc::new(Mutex::new(desk)),
+                app: handle.clone(),
+                sync: Mutex::new(SyncStatus { status: "off".into(), message: "Sync is off".into() }),
+                sync_in_flight: AtomicBool::new(false),
+                save_notify: Notify::new(),
+                sync_notify: Notify::new(),
+                sync_loop: Mutex::new(None),
+                consider: Mutex::new(HashMap::new()),
+                consider_seq: AtomicU64::new(0),
+                cover_debounce: Duration::from_millis(std::env::var("WD_COVER_DEBOUNCE").ok().and_then(|v| v.parse().ok()).unwrap_or(6000)),
+                zoom: Mutex::new(1.0),
+                shown: AtomicBool::new(false),
+                bridge: Mutex::new(None),
+                watcher: Mutex::new(None),
+                drag_dir,
+                icon,
+            });
+            app.manage(core.clone());
+
+            // Saver: coalesces keystrokes into one write after a short quiet period.
+            let c = core.clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    c.save_notify.notified().await;
+                    loop {
+                        tokio::select! {
+                            _ = tokio::time::sleep(SAVE_DELAY) => break,
+                            _ = c.save_notify.notified() => {}
+                        }
+                    }
+                    c.flush_now();
+                }
+            });
+            // Sync a few seconds after you stop typing.
+            let c = core.clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    c.sync_notify.notified().await;
+                    loop {
+                        tokio::select! {
+                            _ = tokio::time::sleep(SYNC_DEBOUNCE) => break,
+                            _ = c.sync_notify.notified() => {}
+                        }
+                    }
+                    c.sync_now().await;
+                }
+            });
+
+            match bridge::start(core.shared.clone(), Arc::new(AppHost(core.clone()))) {
+                Ok(b) => *core.bridge.lock().unwrap() = Some(b),
+                Err(e) => eprintln!("Warning: could not start local agent bridge: {e}"),
+            }
+            if lock(&core.shared).ws.writable() {
+                core.import_inbox(false);
+                core.watch_inbox();
+            }
+            core.restart_sync_loop();
+            harness::maybe_start(&handle);
+            mark("setup done");
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .expect("error while building Writing Desk");
+
+    app.run(|app, event| match event {
+        RunEvent::Reopen { .. } => {
+            app.state::<C>().focus_window();
+        }
+        RunEvent::Exit => {
+            let core = app.state::<C>().inner().clone();
+            core.flush_now();
+            let bridge = core.bridge.lock().unwrap().take();
+            if let Some(b) = bridge {
+                b.close();
+            }
+        }
+        _ => {}
+    });
+}

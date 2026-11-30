@@ -1,4 +1,4 @@
-.PHONY: test test-app test-server app install install-cli install-server run server clean
+.PHONY: test test-app test-server app install install-cli install-server run server clean rs-test rs-app rs-run rs-install-demo rs-bench
 
 # Everything: app unit tests (incl. two Macs syncing through the real Swift server), app end-to-end, server checks.
 test: test-app test-server
@@ -37,3 +37,20 @@ run: app/node_modules
 
 clean:
 	rm -rf .build app/dist
+
+# ---- Experimental Rust build (rust/, see rust/README.md) ----
+rs-test:
+	cd rust && cargo test
+
+rs-app:
+	rust/scripts/bundle.sh
+
+rs-run:
+	cd rust && cargo run -p writing-desk-app
+
+# Installs /Applications/Writing Desk RS.app on a copy of your data (never touches the real folder)
+rs-install-demo:
+	rust/scripts/install-demo.sh
+
+rs-bench:
+	rust/bench/run.sh /tmp/wd-bench
