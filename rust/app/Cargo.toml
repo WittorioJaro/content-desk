@@ -1,0 +1,29 @@
+[package]
+name = "writing-desk-app"
+description = "Writing Desk: a quiet macOS writing desk (Rust + system WebView)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "writing-desk"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+wd-core = { path = "../core" }
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+tauri = { version = "2.13", features = ["custom-protocol", "macos-private-api"] }
+tokio = { version = "1", features = ["time", "sync", "rt", "macros"] }
+notify = { version = "8", default-features = false, features = ["macos_fsevent"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+urlencoding = "2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["std", "NSGeometry", "NSString", "NSURL", "NSData", "NSArray", "NSObject", "NSEnumerator"] }
+objc2-app-kit = { version = "0.3", features = ["std", "NSPasteboard", "NSPasteboardItem", "NSEvent", "NSImage", "NSDragging", "NSDraggingItem", "NSDraggingSession", "NSView", "NSWindow", "NSApplication", "NSResponder", "NSPanel", "NSSavePanel", "NSOpenPanel", "NSRunningApplication"] }

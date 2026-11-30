@@ -5,3 +5,4 @@ build/
 !app/assets/*.png
 app/node_modules/
 app/dist/
+rust/target/
