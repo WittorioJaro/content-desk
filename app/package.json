@@ -5,9 +5,14 @@
   "description": "A quiet, local writing desk with a daily goal, streaks, a prompts panel and offline 5:2 covers.",
   "license": "MIT",
   "main": "src/main.js",
+  "bin": {
+    "writing-desk": "./src/cli.js",
+    "writing-desk-mcp": "./src/cli.js"
+  },
   "private": true,
   "scripts": {
     "start": "electron .",
+    "mcp": "node src/cli.js mcp",
     "test": "node --test test/*.test.js",
     "test:e2e": "electron test/e2e.js",
     "build": "node scripts/build.js"

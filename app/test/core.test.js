@@ -24,11 +24,15 @@ test('fingerprint matches a reference BigInt FNV-1a implementation', () => {
     for (const b of new TextEncoder().encode(a.title)) step(b);
     step(0xff);
     for (const b of new TextEncoder().encode(a.body)) step(b);
+    if (a.posted?.x !== undefined) { step(0xfd); step(0x78); }
+    if (a.posted?.youtube !== undefined) { step(0xfd); step(0x79); }
     return h.toString();
   };
-  for (const a of [{ title: '', body: '' }, { title: 'Hello', body: 'World ✍️ zażółć' }, { title: 'x'.repeat(999), body: 'y\n'.repeat(5000) }]) {
+  for (const a of [{ title: '', body: '' }, { title: 'Hello', body: 'World ✍️ zażółć' }, { title: 'x'.repeat(999), body: 'y\n'.repeat(5000) },
+    { title: 'P', body: 'b', posted: { x: 1 } }, { title: 'P', body: 'b', posted: { youtube: 2 } }, { title: 'P', body: 'b', posted: { x: 1, youtube: 2 } }]) {
     assert.equal(S.fingerprint(a), ref(a));
   }
+  assert.equal(S.fingerprint({ title: 'P', body: 'b', posted: { x: 1 } }), S.fingerprint({ title: 'P', body: 'b', posted: { x: 99 } }), 'only whether, not when');
 });
 
 test('persistence: edits round-trip through state.json exactly, with Swift-compatible encoding', () => {
@@ -263,6 +267,46 @@ test('sync: two Macs through the real Swift server (edits, conflicts, deletes, i
   } finally { srv.stop(); }
 });
 
+test('posted marks and images in pieces sync between two Macs through the real Swift server', async (t) => {
+  const bin = serverBinary();
+  if (!bin) return t.skip('Swift server not buildable here');
+  const srv = await startServer(bin, tmp());
+  try {
+    const a = ws(tmp()), b = ws(tmp());
+    for (const w of [a, b]) w.setSyncConfig({ serverURL: srv.url, enabled: true });
+    const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from('fake png body')]);
+    const jpg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.from('fake jpeg body!!')]);
+    assert.throws(() => a.saveImage(Buffer.from('<svg/> not an image')), /isn’t a PNG, JPEG/);
+    const i1 = a.saveImage(png), i2 = a.saveImage(jpg);
+    assert.deepEqual([i1.ext, i2.ext], ['png', 'jpg']);
+    assert.deepEqual(a.saveImage(png), i1, 'same bytes, same image (stored once)');
+
+    const id = a.newArticle();
+    a.setTitle(id, 'Pictures');
+    a.setBody(id, `# Two pictures\n![](wd-image:${i1.hash}.png)\nBetween.\n---\n![](wd-image:${i2.hash}.jpg)`);
+    a.setPosted(id, 'x', true);
+    await a.syncOnce();
+    const out = await b.syncOnce();
+    assert.equal(out.blobsDownloaded, 2, 'both images reach the other Mac');
+    assert.deepEqual(fs.readFileSync(b.imagePath(i1.hash, 'png')), png);
+    assert.deepEqual(fs.readFileSync(b.imagePath(i2.hash, 'jpg')), jpg);
+    assert.ok(b.article(id).posted?.x !== undefined, 'posted mark synced');
+    assert.equal(b.article(id).posted.youtube, undefined);
+
+    // Un-marking on the other Mac syncs back, without a conflict copy.
+    b.setPosted(id, 'x', false);
+    b.setPosted(id, 'youtube', true);
+    await b.syncOnce();
+    const back = await a.syncOnce();
+    assert.equal(back.conflicts, 0);
+    assert.equal(a.article(id).posted.x, undefined);
+    assert.ok(a.article(id).posted.youtube !== undefined);
+    b.setPosted(id, 'youtube', false);
+    assert.equal(b.article(id).posted, undefined, 'no empty posted object left behind');
+    assert.throws(() => a.imagePath('../../etc/passwd', 'png'), /Not an image reference/);
+  } finally { srv.stop(); }
+});
+
 test('sync: reads data written by the Swift app and keeps it byte-compatible for the server', async (t) => {
   const bin = serverBinary();
   if (!bin) return t.skip('Swift server not buildable here');
@@ -322,6 +366,28 @@ test('covers: one Codex image run is sandboxed, sends only title + opening, and 
     assert.match(call.prompt, /no text, letters/);
     assert.match(call.prompt, /Article title: Rivers\nOpening of the article:\nWater finds a way\./);
   } finally { delete process.env.FAKE_CODEX_LOG; }
+}));
+
+test('covers: falls back to a valid temp dir when TMPDIR was deleted', withCodexHome(async () => {
+  const log = path.join(tmp(), 'log.jsonl');
+  const staleTmp = path.join(tmp(), 'gone-parent', 'run-dead');
+  const prevTmp = process.env.TMPDIR;
+  process.env.TMPDIR = staleTmp;
+  process.env.FAKE_CODEX_LOG = log;
+  try {
+    const resolved = SC.resolveTempDir();
+    assert.notEqual(resolved, staleTmp);
+    assert.ok(fs.statSync(resolved).isDirectory(), 'fallback temp dir exists');
+    assert.ok(!fs.existsSync(staleTmp), 'does not recreate deleted TMPDIR');
+    const file = await SC.runCodexImage({ bin: FAKE, title: 'Hardware', excerpt: 'Make things hackable.', direction: SC.DIRECTIONS[0], model: 'gpt-6-luna', effort: 'low' });
+    assert.ok(file.startsWith(path.join(process.env.CODEX_HOME, 'generated_images')));
+    const call = JSON.parse(fs.readFileSync(log, 'utf8').trim());
+    assert.notEqual(call.tmpdir, staleTmp, 'child Codex process does not inherit deleted TMPDIR');
+    assert.ok(fs.statSync(call.tmpdir).isDirectory(), 'child Codex TMPDIR exists');
+  } finally {
+    delete process.env.FAKE_CODEX_LOG;
+    if (prevTmp === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = prevTmp;
+  }
 }));
 
 test('covers: anything other than a fresh PNG inside Codex’s own image folder is refused', withCodexHome(async () => {
@@ -390,3 +456,261 @@ test('covers: suggestions start after a title and some words, wait for a pause, 
   sc.setSettings({ smart: false });
   assert.equal(sc.wants(a), false, 'never when switched off');
 });
+
+test('sync: covers (drawn, Codex PNG blobs, suggestions, removals, legacy migration) sync between two Macs', withCodexHome(async () => {
+  const bin = serverBinary();
+  if (!bin) return;
+  const srv = await startServer(bin, tmp());
+  try {
+    const dirA = tmp(), dirB = tmp();
+    const a = ws(dirA), b = ws(dirB);
+    const scA = new SC.SmartCovers(dirA), scB = new SC.SmartCovers(dirB);
+    scA.bin = FAKE;
+    for (const w of [a, b]) w.setSyncConfig({ serverURL: srv.url, enabled: true });
+
+    // Create article on Mac A and generate 3 Codex cover images.
+    const id = a.newArticle();
+    a.setTitle(id, 'Rivers');
+    a.setBody(id, words(120));
+    await scA.generate(a.article(id));
+    const sugA = scA.exportSyncedSuggestions(id);
+    assert.equal(sugA.covers.length, 3);
+    for (const c of sugA.covers) assert.match(c.hash, /^[0-9a-f]{64}$/);
+    a.setCoverSuggestions(id, sugA);
+    scA.select(id, scA.data.articles[id].suggestions.covers[1]);
+    a.setCoverSelected(id, scA.toSyncedChoice(id, scA.data.articles[id].selected));
+
+    // Sync Mac A -> server -> Mac B.
+    await a.syncOnce();
+    const outB = await b.syncOnce();
+    assert.equal(outB.blobsDownloaded, 3, 'all 3 Codex PNGs downloaded to Mac B');
+    scB.applySyncedCovers(b.state.covers, new Set(b.state.articles.map((x) => x.id)));
+
+    // Mac B now has the chosen cover, all 3 suggestions, and exact PNG bytes on disk.
+    const entB = scB.data.articles[id];
+    assert.equal(entB.selected.kind, 'image');
+    assert.equal(entB.selected.name, 'Atmosphere');
+    assert.equal(entB.suggestions.status, 'ready');
+    assert.equal(entB.suggestions.covers.length, 3);
+    const bytesA = fs.readFileSync(scA.imagePath(scA.data.articles[id].selected.file));
+    const bytesB = fs.readFileSync(scB.imagePath(entB.selected.file));
+    assert.ok(bytesA.equals(bytesB), 'synced PNG bytes match bit-for-bit');
+    // Mac B recognizes suggestions are up-to-date and won't re-run Codex unnecessarily.
+    scB.bin = FAKE;
+    assert.equal(scB.wants(b.article(id)), false);
+
+    // Steady-state re-sync does no redundant downloads or pushes.
+    const steady = await b.syncOnce();
+    assert.equal(steady.needsPush, false);
+    assert.equal(steady.blobsDownloaded, 0);
+
+    // Mac B switches to a drawn ("gen") cover -> syncs to Mac A without creating any text conflict.
+    const gen = { kind: 'gen', style: 2, variant: 1, name: 'Orbit', seed: { keywords: ['rivers'], sentenceLengths: [12], hash: 98765, wordCount: 120 } };
+    scB.select(id, gen);
+    b.setCoverSelected(id, scB.toSyncedChoice(id, gen));
+    await b.syncOnce();
+    await a.syncOnce();
+    scA.applySyncedCovers(a.state.covers, new Set(a.state.articles.map((x) => x.id)));
+    assert.equal(a.state.articles.length, 1, 'cover change causes no text conflict');
+    assert.equal(scA.data.articles[id].selected.kind, 'gen');
+    assert.equal(scA.data.articles[id].selected.style, 2);
+
+    // Mac A removes the cover -> removal propagates to Mac B.
+    scA.select(id, null);
+    a.setCoverSelected(id, null, M.now() + 1);
+    await a.syncOnce();
+    await b.syncOnce();
+    scB.applySyncedCovers(b.state.covers, new Set(b.state.articles.map((x) => x.id)));
+    assert.equal(scB.data.articles[id].selected, undefined, 'removal synced to Mac B');
+
+    // Legacy covers.json without hashes migrates cleanly into state.json and syncs.
+    const dirC = tmp();
+    const c = ws(dirC);
+    const id2 = c.newArticle();
+    c.setTitle(id2, 'Legacy');
+    c.setBody(id2, 'Existing draft with local cover.');
+    c.flush();
+    const legacyRel = `suggested/${id2}/100-1.png`;
+    fs.mkdirSync(path.join(dirC, 'covers', 'suggested', id2), { recursive: true });
+    fs.writeFileSync(path.join(dirC, 'covers', legacyRel), bytesA);
+    fs.writeFileSync(path.join(dirC, 'covers.json'), JSON.stringify({
+      settings: { smart: true },
+      articles: { [id2]: { selected: { kind: 'image', file: legacyRel, name: 'Bold', at: Date.now() } } },
+    }));
+    const scC = new SC.SmartCovers(dirC);
+    assert.ok(c.migrateCovers(scC.exportLegacyCovers()), 'migrated legacy cover');
+    c.setSyncConfig({ serverURL: srv.url, enabled: true });
+    await c.syncOnce();
+    const outB2 = await b.syncOnce();
+    scB.applySyncedCovers(b.state.covers, new Set(b.state.articles.map((x) => x.id)));
+    assert.equal(scB.data.articles[id2].selected.name, 'Bold');
+    assert.ok(fs.existsSync(scB.imagePath(scB.data.articles[id2].selected.file)));
+    assert.equal(outB2.blobsDownloaded, 1);
+
+    // Deleting an article cleans up its synced cover on the other Mac too.
+    c.deleteArticle(id2);
+    scC.forget(id2);
+    await c.syncOnce();
+    await b.syncOnce();
+    scB.applySyncedCovers(b.state.covers, new Set(b.state.articles.map((x) => x.id)));
+    assert.equal(b.state.covers[id2], undefined);
+    assert.equal(scB.data.articles[id2], undefined);
+  } finally { srv.stop(); }
+}));
+
+test('sync: older server without cover support preserves local covers instead of wiping them', async () => {
+  const dir = tmp();
+  const w = ws(dir);
+  const id = w.newArticle();
+  w.setTitle(id, 'Keep my cover');
+  const gen = { kind: 'gen', style: 1, variant: 0, name: 'Horizon', seed: { keywords: ['cover'], sentenceLengths: [3], hash: 7, wordCount: 3 } };
+  w.setCoverSelected(id, gen);
+  w.setSyncConfig({ serverURL: 'http://127.0.0.1:9999', enabled: true });
+  const fakeFetch = async (url) => {
+    if (String(url).includes('/v1/blobs/')) return { status: 404, text: async () => '{"error":"not found"}' };
+    // Simulate older server omitting `covers` from response state.
+    const { covers, ...legacyState } = w.state;
+    return { status: 200, text: async () => JSON.stringify({ state: legacyState, conflicts: 0 }) };
+  };
+  await w.syncOnce({ fetchImpl: fakeFetch });
+  assert.equal(w.state.covers[id].selected.name, 'Horizon', 'local cover kept when talking to an older server');
+});
+
+test('sync: older server without posted/youtube support preserves them locally and fast-forwards once upgraded', async () => {
+  const dir = tmp();
+  const w = ws(dir);
+  const id = w.newArticle();
+  w.setTitle(id, 'Keep my posted mark');
+  w.setBody(id, 'Published draft.');
+  w.setYoutubeTitle(id, 'Video title');
+  w.setYoutubeBody(id, 'Video script.');
+  w.setPosted(id, 'x', true);
+  w.setSyncConfig({ serverURL: 'http://127.0.0.1:9999', enabled: true });
+
+  // Simulate an older server (knows covers, does not know posted or youtube and returns no capabilities).
+  let oldServerArticle = null;
+  const oldServerFetch = async (url, init) => {
+    if (String(url).includes('/v1/blobs/')) return { status: 200, text: async () => '{"missing":[]}' };
+    const req = JSON.parse(init.body);
+    const stripped = structuredClone(req.state);
+    stripped.articles = stripped.articles.map(({ posted, youtube, ...rest }) => rest);
+    oldServerArticle = stripped.articles[0];
+    return { status: 200, text: async () => JSON.stringify({ state: stripped, conflicts: 0 }) };
+  };
+
+  const first = await w.syncOnce({ fetchImpl: oldServerFetch });
+  assert.equal(first.needsPush, false, 'steady state against older server');
+  assert.ok(w.article(id).posted?.x !== undefined, 'posted mark not wiped by older server');
+  assert.equal(w.article(id).youtube?.title, 'Video title', 'youtube draft not wiped by older server');
+
+  // Unmarking locally still sticks against the older server.
+  w.setPosted(id, 'x', false);
+  await w.syncOnce({ fetchImpl: oldServerFetch });
+  assert.equal(w.article(id).posted, undefined, 'unmarking posted sticks');
+
+  // Re-mark posted against the older server, then upgrade to the real Swift server seeded with the stripped state.
+  w.setPosted(id, 'x', true);
+  await w.syncOnce({ fetchImpl: oldServerFetch });
+  assert.ok(w.article(id).posted?.x !== undefined);
+
+  const bin = serverBinary();
+  if (bin) {
+    const srv = await startServer(bin, tmp());
+    try {
+      // Seed the upgraded server with the old server's stripped article (no posted, no youtube).
+      const seeder = ws(tmp());
+      seeder.state.articles = [structuredClone(oldServerArticle)];
+      seeder.setSyncConfig({ serverURL: srv.url, enabled: true });
+      await seeder.syncOnce();
+
+      // Now point our Mac at the upgraded server: posted and youtube fast-forward with zero conflicts.
+      w.setSyncConfig({ serverURL: srv.url, enabled: true });
+      const upgraded = await w.syncOnce();
+      assert.equal(upgraded.conflicts, 0, 'clean fast-forward after server upgrade');
+      assert.ok(w.article(id).posted?.x !== undefined, 'posted mark kept');
+      assert.equal(w.article(id).youtube?.title, 'Video title', 'youtube draft kept');
+
+      // Second Mac now receives both posted mark and youtube draft.
+      const mac2 = ws(tmp());
+      mac2.setSyncConfig({ serverURL: srv.url, enabled: true });
+      await mac2.syncOnce();
+      assert.ok(mac2.article(id).posted?.x !== undefined, 'posted mark synced to Mac 2');
+      assert.equal(mac2.article(id).youtube?.title, 'Video title', 'youtube draft synced to Mac 2');
+    } finally { srv.stop(); }
+  }
+});
+
+test('youtube mode: transfers content on first edit, stays standalone, counts only new words, generates 16:9 thumbnails and syncs', withCodexHome(async () => {
+  const bin = serverBinary();
+  const dirA = tmp();
+  const a = ws(dirA);
+  const id = a.newArticle();
+  a.setTitle(id, 'Rivers and patience');
+  a.setBody(id, words(80));
+  assert.equal(a.article(id).youtube, undefined, 'no youtube draft until edited');
+  const wordsBefore = M.wordsOn(a.state.accountability);
+  assert.equal(wordsBefore, 80);
+
+  // First YouTube edit transfers X content, counts only net new words, and forks standalone.
+  a.setYoutubeTitle(id, 'Why Rivers Win (Video)');
+  assert.equal(a.article(id).youtube.title, 'Why Rivers Win (Video)');
+  assert.equal(a.article(id).youtube.body, a.article(id).body, 'body transferred from X');
+  assert.equal(a.article(id).title, 'Rivers and patience', 'X title untouched');
+
+  a.setYoutubeBody(id, a.article(id).youtube.body + ' B-roll notes: drone shot over valley.');
+  assert.equal(M.wordsOn(a.state.accountability), wordsBefore + 7, 'transfer not double-counted; new notes counted');
+
+  // Subsequent X edit does not overwrite YouTube, and vice versa.
+  a.setBody(id, a.article(id).body + ' Extra X sentence.');
+  assert.doesNotMatch(a.article(id).youtube.body, /Extra X sentence/);
+  assert.doesNotMatch(a.article(id).body, /B-roll notes/);
+
+  // Codex generates 16:9 YouTube thumbnails independently from X covers.
+  const log = path.join(tmp(), 'yt-codex.jsonl');
+  process.env.FAKE_CODEX_LOG = log;
+  try {
+    const scA = new SC.SmartCovers(dirA);
+    scA.bin = FAKE;
+    await scA.generate(a.article(id), { mode: 'x' });
+    await scA.generate(a.article(id), { mode: 'youtube' });
+    const calls = fs.readFileSync(log, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    const ytCalls = calls.filter((c) => /16:9/.test(c.prompt));
+    assert.equal(ytCalls.length, 3, '3 YouTube thumbnail runs with 16:9 prompt');
+    assert.match(ytCalls[0].prompt, /Video title: Why Rivers Win \(Video\)/);
+    assert.match(ytCalls[0].prompt, /B-roll notes/);
+
+    const ent = scA.data.articles[id];
+    assert.deepEqual(ent.suggestions.covers.map((c) => c.name), ['Bold', 'Atmosphere', 'Object']);
+    assert.deepEqual(ent.youtube.suggestions.covers.map((c) => c.name), ['Hook', 'Story', 'Graphic']);
+    // Verify PNG dimensions of YouTube suggestion are 16:9 (320x180 from fake-codex).
+    const ytPng = fs.readFileSync(scA.imagePath(ent.youtube.suggestions.covers[0].file));
+    assert.equal(ytPng.readUInt32BE(16) * 9, ytPng.readUInt32BE(20) * 16, 'YouTube PNG is 16:9');
+
+    scA.select(id, ent.suggestions.covers[0], 'x');
+    scA.select(id, ent.youtube.suggestions.covers[1], 'youtube');
+    a.setCoverSuggestions(id, scA.exportSyncedSuggestions(id, 'x'), 'x');
+    a.setCoverSelected(id, scA.toSyncedChoice(id, ent.selected), undefined, 'x');
+    a.setCoverSuggestions(id, scA.exportSyncedSuggestions(id, 'youtube'), 'youtube');
+    a.setCoverSelected(id, scA.toSyncedChoice(id, ent.youtube.selected), undefined, 'youtube');
+
+    if (bin) {
+      const srv = await startServer(bin, tmp());
+      try {
+        const dirB = tmp();
+        const b = ws(dirB);
+        const scB = new SC.SmartCovers(dirB);
+        for (const w of [a, b]) w.setSyncConfig({ serverURL: srv.url, enabled: true });
+        await a.syncOnce();
+        const outB = await b.syncOnce();
+        assert.equal(outB.blobsDownloaded, 6, 'all 3 X + 3 YouTube PNGs synced');
+        scB.applySyncedCovers(b.state.covers, new Set(b.state.articles.map((x) => x.id)));
+        assert.equal(b.article(id).title, 'Rivers and patience');
+        assert.equal(b.article(id).youtube.title, 'Why Rivers Win (Video)');
+        assert.match(b.article(id).youtube.body, /B-roll notes/);
+        assert.equal(scB.data.articles[id].selected.name, 'Bold');
+        assert.equal(scB.data.articles[id].youtube.selected.name, 'Story');
+        assert.equal((await b.syncOnce()).needsPush, false, 'steady state after YouTube sync');
+      } finally { srv.stop(); }
+    }
+  } finally { delete process.env.FAKE_CODEX_LOG; }
+}));

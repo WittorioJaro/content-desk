@@ -1,38 +1,13 @@
-// Offline, deterministic, text-free cover art derived from article content. Always exactly 5:2.
+// Offline, deterministic, text-free cover/thumbnail art derived from content. 5:2 for X, 16:9 for YouTube.
 // Nothing here touches the network; article text is only measured (keywords, sentence rhythm), never drawn.
 
+import { STYLES, seedFrom, fnv32 } from '../shared/cover-seed.mjs';
+
+export { STYLES, seedFrom };
 export const RATIO = 5 / 2;
-export const EXPORT_W = 3000; // 3000 x 1200
-export const STYLES = ['Bloom', 'Horizon', 'Orbit', 'Rhythm', 'Mosaic', 'Waves'];
-
-const STOP = new Set(`the a an and or but if then of to in on at for with by from as is are was were be been being it its this that these those
-i you he she we they me my your our their not no so do does did have has had will would can could should just than too very
-about into over also more most some such what which who whom when where why how all any each there here out up down only own
-same other again further once while because until both few nor off under above below between through during before after
-i'm it's don't can't won't didn't isn't that's there's you're we're they're i've i'd i'll get got like really thing things`.split(/\s+/));
-
-const seg = new Intl.Segmenter(undefined, { granularity: 'word' });
-const words = (text) => [...seg.segment(text)].filter((s) => s.isWordLike).map((s) => s.segment);
-
-function fnv32(str, h = 0x811c9dc5) {
-  for (let i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 0x01000193); }
-  return h >>> 0;
-}
-
-/** Topic signal extracted from the article. */
-export function seedFrom(title, body) {
-  const text = `${title}\n${body}`;
-  const freq = new Map();
-  for (const w0 of words(text.toLowerCase())) {
-    if (w0.length <= 2 || STOP.has(w0) || /^\d+$/.test(w0)) continue;
-    freq.set(w0, (freq.get(w0) || 0) + 1);
-  }
-  const keywords = [...freq.entries()].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1)).slice(0, 6).map((e) => e[0]);
-  const sentences = body.split(/[.!?\n]+/).map((s) => words(s).length).filter((n) => n > 0);
-  const sentenceLengths = sentences.length ? sentences.slice(0, 64) : [3, 5, 2];
-  const hash = fnv32(keywords.join(' ') + '|' + text);
-  return { keywords, sentenceLengths, hash, wordCount: words(body).length };
-}
+export const YT_RATIO = 16 / 9;
+export const EXPORT_W = 3000;    // 3000 x 1200 (5:2)
+export const YT_EXPORT_W = 1920; // 1920 x 1080 (16:9)
 
 function rng(seed) { // mulberry32
   let a = seed >>> 0;
@@ -256,7 +231,7 @@ export function drawCover(ctx, W, H, seed, style, variant = 0) {
       break;
     }
     case 'Mosaic': {
-      const cols = 25, rows = 10, cw = W / cols, ch = H / rows;
+      const rows = 10, cols = Math.max(12, Math.round(rows * (W / H))), cw = W / cols, ch = H / rows;
       const bits = new TextEncoder().encode(kw.join(''));
       const ax = r.int(cols - 4), ay = r.int(rows - 3);
       for (let y = 0; y < rows; y++) {
@@ -307,9 +282,9 @@ export function drawCover(ctx, W, H, seed, style, variant = 0) {
   ctx.restore();
 }
 
-/** Renders a cover to a new canvas of the given width (height = width * 2/5). */
-export function renderCover(seed, style, variant, width) {
-  const height = Math.round((width * 2) / 5);
+/** Renders a cover or thumbnail to a new canvas of the given width and aspect ratio. */
+export function renderCover(seed, style, variant, width, ratio = RATIO) {
+  const height = Math.round(width / ratio);
   const c = document.createElement('canvas');
   c.width = width;
   c.height = height;

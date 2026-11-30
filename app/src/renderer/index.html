@@ -34,7 +34,15 @@
         <svg viewBox="0 0 24 24"><path d="M12 6v12M6 12h12"/></svg>
       </button>
     </div>
+    <div class="mode-switch" id="mode-switch" role="tablist" aria-label="Mode">
+      <span class="mode-pill" aria-hidden="true"></span>
+      <button class="mode-btn active" id="mode-x" role="tab" aria-selected="true" data-mode="x">X Article</button>
+      <button class="mode-btn" id="mode-youtube" role="tab" aria-selected="false" data-mode="youtube"><span class="yt-dot" aria-hidden="true"></span>YouTube</button>
+    </div>
     <div class="cluster right">
+      <button class="icon" id="btn-copy" title="Copy article (⇧⌘C)" aria-label="Copy article">
+        <svg viewBox="0 0 24 24"><rect x="8.5" y="8.5" width="11" height="11" rx="2.5"/><path d="M15.5 8.5V6.5a2 2 0 0 0-2-2h-7a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h2"/></svg>
+      </button>
       <button class="icon" id="btn-covers" title="Covers (⌘K)" aria-label="Covers">
         <svg viewBox="0 0 24 24"><rect x="2.5" y="7" width="19" height="10" rx="2"/><circle cx="8" cy="12" r="2"/><path d="M12.5 15.5l3-3 3.5 3.5"/></svg>
       </button>
@@ -52,11 +60,24 @@
     <article id="page">
       <figure id="page-cover" aria-label="Cover">
         <div class="pc-clip"><div class="pc-art"></div>
-          <div class="pc-actions"><button class="pill" id="pc-change">Change cover</button><button class="pill" id="pc-remove">Remove</button></div>
+          <div class="pc-actions"><button class="pill dark" id="pc-copy">Copy</button><button class="pill" id="pc-change">Change cover</button><button class="pill" id="pc-remove">Remove</button></div>
+          <span class="pc-hint">Drag into X, or Copy</span>
         </div>
       </figure>
       <textarea id="title" rows="1" placeholder="Untitled" spellcheck="true" aria-label="Title"></textarea>
-      <textarea id="body" placeholder="Begin anywhere." spellcheck="true" aria-label="Your writing"></textarea>
+      <div id="body" class="editor" role="textbox" aria-multiline="true" spellcheck="true" aria-label="Your writing" data-placeholder="Begin anywhere." data-empty></div>
+      <div id="blk-handle" aria-hidden="true">
+        <button id="blk-plus" title="Heading, subheading, divider, image" tabindex="-1"><svg viewBox="0 0 24 24"><path d="M12 6v12M6 12h12"/></svg></button>
+        <div id="blk-menu" role="menu">
+          <button data-fmt="p" role="menuitem"><b>Body text</b><kbd>⌥⌘0</kbd></button>
+          <button data-fmt="h1" role="menuitem"><b class="m-h1">Heading</b><kbd>⌥⌘1</kbd></button>
+          <button data-fmt="h2" role="menuitem"><b class="m-h2">Subheading</b><kbd>⌥⌘2</kbd></button>
+          <hr>
+          <button data-fmt="hr" role="menuitem"><b>Divider</b><kbd>⌥⌘−</kbd></button>
+          <button data-fmt="img" role="menuitem"><b>Image…</b><kbd>⌥⌘I</kbd></button>
+          <p class="m-tip">Or type <code>#</code> or <code>##</code> and a space, <code>---</code> and Return. Paste or drop images anywhere.</p>
+        </div>
+      </div>
     </article>
   </main>
 
@@ -76,13 +97,18 @@
 
   <div id="scrim"></div>
 
-  <aside class="drawer left" id="drawer-articles" aria-label="Your writing">
+  <aside class="drawer left library" id="drawer-articles" aria-label="Your writing">
     <div class="drawer-head">
       <h2>Your writing</h2>
       <button class="icon small" id="btn-new-2" title="New piece (⌘N)"><svg viewBox="0 0 24 24"><path d="M12 6v12M6 12h12"/></svg></button>
     </div>
     <input id="filter" class="field" placeholder="Search" spellcheck="false">
-    <ul id="article-list" class="list"></ul>
+    <div class="lib-filters">
+      <div class="seg" id="lib-kind" role="tablist" aria-label="Show">
+        <button data-v="all">All <i></i></button><button data-v="x">Articles <i></i></button><button data-v="youtube">Videos <i></i></button>
+      </div>
+    </div>
+    <ul id="article-list" class="list lib"></ul>
   </aside>
 
   <aside class="drawer right" id="drawer-prompts" aria-label="Prompts">
@@ -130,7 +156,7 @@
     <div class="sheet covers">
       <button class="close icon" data-close><svg viewBox="0 0 24 24"><path d="M7 7l10 10M17 7L7 17"/></svg></button>
       <div class="sheet-head">
-        <h2>Covers</h2>
+        <h2 id="covers-title">Covers</h2>
         <p class="caption" id="covers-caption">Every cover is 5:2, with no text.</p>
       </div>
       <section class="cover-sec" id="smart-section">
@@ -165,7 +191,7 @@
     </div>
   </section>
 
-  <div id="lightbox"><canvas id="lightbox-canvas"></canvas><div class="lb-bar"><span id="lb-name"></span><button class="primary" id="lb-use">Use as cover</button><button class="ghost light" id="lb-export">Export PNG</button></div></div>
+  <div id="lightbox"><canvas id="lightbox-canvas"></canvas><div class="lb-bar"><span id="lb-name"></span><button class="primary" id="lb-use">Use as cover</button><button class="ghost light" id="lb-copy">Copy</button><button class="ghost light" id="lb-export">Save as PNG…</button></div></div>
 
   <canvas id="fx"></canvas>
   <div id="celebrate" aria-live="polite">
@@ -177,6 +203,12 @@
     </div>
   </div>
   <button id="cover-notice" aria-live="polite"><span class="thumbs"></span><span class="txt"><span class="what"></span><span class="sub">Suggested by Codex · View</span></span></button>
+  <div id="copy-tray" role="status" aria-live="polite">
+    <div class="ct-head"><span class="ct-check"><svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></span><span class="ct-what"></span><button class="icon small" id="ct-close" title="Close (Esc)" aria-label="Close"><svg viewBox="0 0 24 24"><path d="M7 7l10 10M17 7L7 17"/></svg></button></div>
+    <p class="ct-sub"></p>
+    <div class="ct-row"><button class="ghost" id="ct-title">Copy title</button><button class="ghost" id="ct-cover">Copy cover</button><button class="ghost" id="ct-body" hidden>Copy article</button></div>
+    <div class="ct-cover-thumb" title="Drag into X"></div>
+  </div>
   <div id="toast"></div>
 
   <script type="module" src="app.js"></script>

@@ -6,6 +6,7 @@
 //     inbox/            drop .txt / .md files with ideas here
 //     inbox/imported/   processed inbox files are moved here
 //     covers/           default PNG export folder
+//     images/           images placed in pieces (<sha256>.<ext>, synced by hash)
 //     device-id         random id for this Mac
 //     sync.json         sync server URL + on/off
 //     sync-state.json   what the server last confirmed (detects conflicting edits)
@@ -36,10 +37,11 @@ class Store {
     this.inboxDir = path.join(root, 'inbox');
     this.importedDir = path.join(this.inboxDir, 'imported');
     this.coversDir = path.join(root, 'covers');
+    this.imagesDir = path.join(root, 'images');
     this.deviceIdFile = path.join(root, 'device-id');
     this.syncConfigFile = path.join(root, 'sync.json');
     this.syncStateFile = path.join(root, 'sync-state.json');
-    for (const d of [root, this.inboxDir, this.importedDir, this.coversDir]) fs.mkdirSync(d, { recursive: true });
+    for (const d of [root, this.inboxDir, this.importedDir, this.coversDir, this.imagesDir]) fs.mkdirSync(d, { recursive: true });
   }
 
   /** Missing file -> empty state. Unreadable/invalid file -> throws (the caller opens read-only). */

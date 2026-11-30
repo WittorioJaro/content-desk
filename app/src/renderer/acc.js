@@ -1,10 +1,12 @@
 // Read-only accountability helpers for the UI (same rules as src/core/model.js).
 
+import { plainText } from '../shared/doc.mjs';
+
 const seg = new Intl.Segmenter(undefined, { granularity: 'word' });
 export function wordCount(text) {
   if (!text) return 0;
   let n = 0;
-  for (const s of seg.segment(text)) if (s.isWordLike) n++;
+  for (const s of seg.segment(plainText(text))) if (s.isWordLike) n++;
   return n;
 }
 const pad = (n, w = 2) => String(n).padStart(w, '0');

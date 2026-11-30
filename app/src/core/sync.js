@@ -25,11 +25,20 @@ function fnvStep(h, bytes) {
 const FNV_INIT = { hi: 0xcbf29ce4, lo: 0x84222325 };
 const toBig = ({ hi, lo }) => (BigInt(hi) << 32n) | BigInt(lo);
 
-/** Content fingerprint (title + body) as a decimal string. */
+/** Content fingerprint (title + body, plus optional YouTube draft and posted marks) as a decimal string. */
 function fingerprintBig(a) {
   let h = fnvStep(FNV_INIT, enc.encode(a.title));
   h = fnvStep(h, [0xff]);
   h = fnvStep(h, enc.encode(a.body));
+  if (a.youtube) {
+    h = fnvStep(h, [0xfe]);
+    h = fnvStep(h, enc.encode(a.youtube.title));
+    h = fnvStep(h, [0xff]);
+    h = fnvStep(h, enc.encode(a.youtube.body));
+  }
+  // Posted marks count as a change (only whether each is set, not when).
+  if (a.posted?.x !== undefined) h = fnvStep(h, [0xfd, 0x78]);
+  if (a.posted?.youtube !== undefined) h = fnvStep(h, [0xfd, 0x79]);
   return toBig(h);
 }
 const fingerprint = (a) => fingerprintBig(a).toString();
@@ -58,6 +67,64 @@ function normalized(s) {
 
 const statesEqual = (a, b) => stableStringify(a) === stableStringify(b);
 
+function choiceSortKey(c) {
+  if (!c) return '';
+  if (c.kind === 'gen') return `gen:${c.style ?? 0}:${c.variant ?? 0}:${c.seed?.hash ?? 0}:${c.name ?? ''}`;
+  return `img:${c.hash ?? ''}:${c.file ?? ''}:${c.name ?? ''}`;
+}
+
+function slotIsEmpty(c) {
+  return !c || (c.selected === undefined && c.selectedAt === undefined && c.suggestions === undefined);
+}
+
+function coverIsEmpty(c) {
+  return slotIsEmpty(c) && slotIsEmpty(c?.youtube);
+}
+
+function mergeSlot(a, b) {
+  const out = {};
+  if (a.selectedAt !== undefined && b.selectedAt !== undefined && a.selectedAt !== b.selectedAt) {
+    const w = a.selectedAt > b.selectedAt ? a : b;
+    if (w.selected !== undefined) out.selected = w.selected;
+    out.selectedAt = w.selectedAt;
+  } else if (a.selectedAt !== undefined && b.selectedAt === undefined) {
+    if (a.selected !== undefined) out.selected = a.selected;
+    out.selectedAt = a.selectedAt;
+  } else if (a.selectedAt === undefined && b.selectedAt !== undefined) {
+    if (b.selected !== undefined) out.selected = b.selected;
+    out.selectedAt = b.selectedAt;
+  } else {
+    const at = a.selectedAt ?? b.selectedAt;
+    if (at !== undefined) out.selectedAt = at;
+    const sel = choiceSortKey(a.selected) >= choiceSortKey(b.selected) ? a.selected : b.selected;
+    if (sel !== undefined) out.selected = sel;
+  }
+
+  if (a.suggestions && b.suggestions) {
+    const sa = a.suggestions, sb = b.suggestions;
+    let picked;
+    if (sa.at !== sb.at) picked = sa.at > sb.at ? sa : sb;
+    else {
+      const ka = sa.covers.map(choiceSortKey).join('|');
+      const kb = sb.covers.map(choiceSortKey).join('|');
+      picked = ka >= kb ? sa : sb;
+    }
+    out.suggestions = { ...picked, autoRuns: Math.max(sa.autoRuns || 0, sb.autoRuns || 0) };
+  } else if (a.suggestions) {
+    out.suggestions = a.suggestions;
+  } else if (b.suggestions) {
+    out.suggestions = b.suggestions;
+  }
+  return out;
+}
+
+function mergeCover(a, b) {
+  const out = mergeSlot(a, b);
+  const yt = a.youtube && b.youtube ? mergeSlot(a.youtube, b.youtube) : (a.youtube || b.youtube);
+  if (!slotIsEmpty(yt)) out.youtube = yt;
+  return out;
+}
+
 function merge(x, y) {
   const tombstones = { ...x.tombstones };
   for (const [k, t] of Object.entries(y.tombstones)) tombstones[k] = Math.max(tombstones[k] ?? t, t);
@@ -66,6 +133,16 @@ function merge(x, y) {
   for (const a of [...x.articles, ...y.articles]) articles.set(a.id, articles.has(a.id) ? newerArticle(articles.get(a.id), a) : a);
   const ideas = new Map();
   for (const i of [...x.ideas, ...y.ideas]) ideas.set(i.id, ideas.has(i.id) ? newerIdea(ideas.get(i.id), i) : i);
+
+  const liveArticles = [...articles.values()].filter((art) => tombstones[art.id] === undefined || art.updated > tombstones[art.id]);
+  const liveIDs = new Set(liveArticles.map((art) => art.id));
+
+  const covers = {};
+  const xc = x.covers || {}, yc = y.covers || {};
+  for (const id of new Set([...Object.keys(xc), ...Object.keys(yc)])) {
+    const cov = xc[id] && yc[id] ? mergeCover(xc[id], yc[id]) : (xc[id] || yc[id]);
+    if (!coverIsEmpty(cov) && (liveIDs.has(id) || tombstones[id] === undefined)) covers[id] = cov;
+  }
 
   const byDevice = {};
   for (const src of [x.accountability.byDevice, y.accountability.byDevice]) {
@@ -89,10 +166,11 @@ function merge(x, y) {
   }
 
   return normalized({
-    articles: [...articles.values()].filter((art) => tombstones[art.id] === undefined || art.updated > tombstones[art.id]),
+    articles: liveArticles,
     ideas: [...ideas.values()],
     accountability: acc,
     tombstones,
+    covers,
   });
 }
 
@@ -133,12 +211,19 @@ function serverMerge(stored, incoming, bases) {
         byID.set(inc.id, winner);
         const copyID = conflictID(loser);
         if (!byID.has(copyID)) {
-          byID.set(copyID, { id: copyID, title: loser.title + ' (conflict copy)', body: loser.body, created: winner.updated, updated: loser.updated });
+          const copy = { id: copyID, title: loser.title + ' (conflict copy)', body: loser.body, created: winner.updated, updated: loser.updated };
+          if (loser.youtube) copy.youtube = clone(loser.youtube);
+          byID.set(copyID, copy);
           conflicts++;
         }
       }
     } else if (out.tombstones[key] !== undefined && (base === undefined || fi !== base)) {
       byID.set(inc.id, { ...inc, updated: Math.max(inc.updated, out.tombstones[key] + 1) });
+      if (!out.covers[key]) {
+        const sc = stored.covers?.[key], ic = incoming.covers?.[key];
+        const restored = sc && ic ? mergeCover(sc, ic) : (sc || ic);
+        if (!coverIsEmpty(restored)) out.covers[key] = restored;
+      }
     }
   }
   out.articles = [...byID.values()];
@@ -164,6 +249,41 @@ function reconcile(local, sent, response, oldBase) {
     byID.set(l.id, keep);
   }
   out.articles = [...byID.values()].filter((a) => out.tombstones[a.id] === undefined || a.updated > out.tombstones[a.id]);
+  const liveIDs = new Set(out.articles.map((a) => a.id));
+  const localCovers = local.covers || {}, sentCovers = sent.covers || {}, respCovers = response.covers || {};
+  for (const [id, lcov] of Object.entries(localCovers)) {
+    const scov = sentCovers[id], rcov = respCovers[id];
+    const cur = out.covers[id] ? { ...out.covers[id] } : {};
+    if (lcov.selectedAt !== scov?.selectedAt && lcov.selectedAt !== undefined) {
+      if (lcov.selected !== undefined) cur.selected = lcov.selected; else delete cur.selected;
+      cur.selectedAt = rcov?.selectedAt !== undefined && rcov.selectedAt >= lcov.selectedAt ? rcov.selectedAt + 0.001 : lcov.selectedAt;
+    }
+    if (lcov.suggestions?.at !== scov?.suggestions?.at && lcov.suggestions) {
+      const lsug = { ...lcov.suggestions };
+      if (rcov?.suggestions?.at !== undefined && rcov.suggestions.at >= lsug.at) lsug.at = rcov.suggestions.at + 0.001;
+      if (rcov?.suggestions) lsug.autoRuns = Math.max(lsug.autoRuns || 0, rcov.suggestions.autoRuns || 0);
+      cur.suggestions = lsug;
+    }
+    if (lcov.youtube) {
+      const syt = scov?.youtube, ryt = rcov?.youtube;
+      const curYt = cur.youtube ? { ...cur.youtube } : {};
+      if (lcov.youtube.selectedAt !== syt?.selectedAt && lcov.youtube.selectedAt !== undefined) {
+        if (lcov.youtube.selected !== undefined) curYt.selected = lcov.youtube.selected; else delete curYt.selected;
+        curYt.selectedAt = ryt?.selectedAt !== undefined && ryt.selectedAt >= lcov.youtube.selectedAt ? ryt.selectedAt + 0.001 : lcov.youtube.selectedAt;
+      }
+      if (lcov.youtube.suggestions?.at !== syt?.suggestions?.at && lcov.youtube.suggestions) {
+        const lsug = { ...lcov.youtube.suggestions };
+        if (ryt?.suggestions?.at !== undefined && ryt.suggestions.at >= lsug.at) lsug.at = ryt.suggestions.at + 0.001;
+        if (ryt?.suggestions) lsug.autoRuns = Math.max(lsug.autoRuns || 0, ryt.suggestions.autoRuns || 0);
+        curYt.suggestions = lsug;
+      }
+      if (!slotIsEmpty(curYt)) cur.youtube = curYt;
+    }
+    if (!coverIsEmpty(cur)) out.covers[id] = cur;
+  }
+  for (const id of Object.keys(out.covers)) {
+    if (coverIsEmpty(out.covers[id]) || (!liveIDs.has(id) && out.tombstones[id] !== undefined)) delete out.covers[id];
+  }
   const base = {};
   for (const r of response.articles) {
     const fr = fingerprint(r);

@@ -9,9 +9,9 @@ public struct DatabaseError: Error, LocalizedError {
 
 /// The sync server's database: a single SQLite file.
 ///
-///     docs(kind, id, json)   kind = article | idea | meta
+///     docs(kind, id, json)   kind = article | idea | cover | meta
 ///
-/// Articles and ideas are one row each, so the file is easy to inspect: `sqlite3 writing-desk.sqlite "select ..."`.
+/// Articles, ideas and cover records are one row each, so the file is easy to inspect: `sqlite3 writing-desk.sqlite "select ..."`.
 /// `meta` holds the goal + per-Mac word history (`accountability`) and deletion markers (`tombstones`).
 public final class SyncDatabase {
     private var db: OpaquePointer?
@@ -55,6 +55,7 @@ public final class SyncDatabase {
             switch (kind, id) {
             case ("article", _): s.articles.append(try dec.decode(Article.self, from: json))
             case ("idea", _): s.ideas.append(try dec.decode(Idea.self, from: json))
+            case ("cover", _): s.covers[id] = try dec.decode(ArticleCover.self, from: json)
             case ("meta", "accountability"): s.accountability = try dec.decode(Accountability.self, from: json)
             case ("meta", "tombstones"): s.tombstones = try dec.decode([String: Date].self, from: json)
             default: break
@@ -69,6 +70,7 @@ public final class SyncDatabase {
         var rows: [(String, String, String)] = []
         for a in s.articles { rows.append(("article", a.id.uuidString, String(decoding: try enc.encode(a), as: UTF8.self))) }
         for i in s.ideas { rows.append(("idea", i.id.uuidString, String(decoding: try enc.encode(i), as: UTF8.self))) }
+        for (id, cov) in s.covers where !cov.isEmpty { rows.append(("cover", id, String(decoding: try enc.encode(cov), as: UTF8.self))) }
         rows.append(("meta", "accountability", String(decoding: try enc.encode(s.accountability), as: UTF8.self)))
         rows.append(("meta", "tombstones", String(decoding: try enc.encode(s.tombstones), as: UTF8.self)))
 

@@ -3,12 +3,25 @@ import Foundation
 /// Merge rules shared by the server and the app. `merge` is commutative and idempotent, so any
 /// number of Macs can sync in any order and converge on the same state.
 public enum Sync {
-    /// Stable content fingerprint (title + body) used to tell whether an article changed.
+    /// Sync features this build persists and hashes. Sent in `SyncResponse.capabilities` so newer
+    /// clients can keep newer fields intact when talking to an older server.
+    public static let capabilities = ["covers", "youtube", "posted"]
+
+    /// Stable content fingerprint (title + body, plus optional YouTube draft and posted marks) used to tell whether an article changed.
     public static func fingerprint(_ a: Article) -> UInt64 {
         var h: UInt64 = 0xcbf29ce484222325
         for b in a.title.utf8 { h = (h ^ UInt64(b)) &* 0x100000001b3 }
         h = (h ^ 0xff) &* 0x100000001b3
         for b in a.body.utf8 { h = (h ^ UInt64(b)) &* 0x100000001b3 }
+        if let yt = a.youtube {
+            h = (h ^ 0xfe) &* 0x100000001b3
+            for b in yt.title.utf8 { h = (h ^ UInt64(b)) &* 0x100000001b3 }
+            h = (h ^ 0xff) &* 0x100000001b3
+            for b in yt.body.utf8 { h = (h ^ UInt64(b)) &* 0x100000001b3 }
+        }
+        // Posted marks count as a change (only whether each is set, not when).
+        if a.posted?.x != nil { for b: UInt8 in [0xfd, 0x78] { h = (h ^ UInt64(b)) &* 0x100000001b3 } }
+        if a.posted?.youtube != nil { for b: UInt8 in [0xfd, 0x79] { h = (h ^ UInt64(b)) &* 0x100000001b3 } }
         return h
     }
 
@@ -21,6 +34,64 @@ public enum Sync {
         if a.lastChange != b.lastChange { return a.lastChange > b.lastChange ? a : b }
         if a.done != b.done { return a.done ? a : b }
         return a.text >= b.text ? a : b
+    }
+
+    static func choiceSortKey(_ c: CoverChoice?) -> String {
+        guard let c else { return "" }
+        if c.kind == "gen" {
+            return "gen:\(c.style ?? 0):\(c.variant ?? 0):\(c.seed?.hash ?? 0):\(c.name ?? "")"
+        }
+        return "img:\(c.hash ?? ""):\(c.file ?? ""):\(c.name ?? "")"
+    }
+
+    static func mergeSlot(_ a: CoverSlot, _ b: CoverSlot) -> CoverSlot {
+        var out = CoverSlot()
+        switch (a.selectedAt, b.selectedAt) {
+        case let (ta?, tb?) where ta != tb:
+            (out.selected, out.selectedAt) = ta > tb ? (a.selected, ta) : (b.selected, tb)
+        case (_?, nil):
+            (out.selected, out.selectedAt) = (a.selected, a.selectedAt)
+        case (nil, _?):
+            (out.selected, out.selectedAt) = (b.selected, b.selectedAt)
+        default:
+            out.selectedAt = a.selectedAt ?? b.selectedAt
+            out.selected = choiceSortKey(a.selected) >= choiceSortKey(b.selected) ? a.selected : b.selected
+        }
+
+        switch (a.suggestions, b.suggestions) {
+        case let (sa?, sb?):
+            var picked: CoverSuggestions
+            if sa.at != sb.at {
+                picked = sa.at > sb.at ? sa : sb
+            } else {
+                let ka = sa.covers.map(choiceSortKey).joined(separator: "|")
+                let kb = sb.covers.map(choiceSortKey).joined(separator: "|")
+                picked = ka >= kb ? sa : sb
+            }
+            picked.autoRuns = max(sa.autoRuns, sb.autoRuns)
+            out.suggestions = picked
+        case let (sa?, nil): out.suggestions = sa
+        case let (nil, sb?): out.suggestions = sb
+        case (nil, nil): break
+        }
+        return out
+    }
+
+    static func mergeCover(_ a: ArticleCover, _ b: ArticleCover) -> ArticleCover {
+        let x = mergeSlot(
+            CoverSlot(selected: a.selected, selectedAt: a.selectedAt, suggestions: a.suggestions),
+            CoverSlot(selected: b.selected, selectedAt: b.selectedAt, suggestions: b.suggestions)
+        )
+        let yt: CoverSlot?
+        switch (a.youtube, b.youtube) {
+        case let (ya?, yb?):
+            let m = mergeSlot(ya, yb)
+            yt = m.isEmpty ? nil : m
+        case let (ya?, nil): yt = ya.isEmpty ? nil : ya
+        case let (nil, yb?): yt = yb.isEmpty ? nil : yb
+        case (nil, nil): yt = nil
+        }
+        return ArticleCover(selected: x.selected, selectedAt: x.selectedAt, suggestions: x.suggestions, youtube: yt)
     }
 
     public static func merge(_ x: AppState, _ y: AppState) -> AppState {
@@ -37,6 +108,14 @@ public enum Sync {
         var ideas: [UUID: Idea] = [:]
         for i in x.ideas + y.ideas { ideas[i.id] = ideas[i.id].map { newer($0, i) } ?? i }
         out.ideas = Array(ideas.values)
+
+        let articleIDs = Set(out.articles.map { $0.id.uuidString })
+        let mergedCovers = x.covers.merging(y.covers, uniquingKeysWith: mergeCover)
+        for (id, cov) in mergedCovers where !cov.isEmpty {
+            if articleIDs.contains(id) || out.tombstones[id] == nil {
+                out.covers[id] = cov
+            }
+        }
 
         var acc = Accountability()
         for (device, days) in x.accountability.byDevice.merging(y.accountability.byDevice, uniquingKeysWith: { $0.merging($1, uniquingKeysWith: max) }) {
@@ -98,7 +177,7 @@ public enum Sync {
                     byID[inc.id] = winner
                     let copyID = conflictID(loser)
                     if byID[copyID] == nil {
-                        var copy = Article(id: copyID, title: loser.title + " (conflict copy)", body: loser.body, created: winner.updated)
+                        var copy = Article(id: copyID, title: loser.title + " (conflict copy)", body: loser.body, youtube: loser.youtube, created: winner.updated)
                         copy.updated = loser.updated
                         byID[copyID] = copy
                         conflicts += 1
@@ -108,6 +187,16 @@ public enum Sync {
                 var keep = inc                        // deleted elsewhere, edited here: keep the writing
                 keep.updated = max(inc.updated, deleted.addingTimeInterval(1))
                 byID[inc.id] = keep
+                if out.covers[key] == nil {
+                    let restored: ArticleCover?
+                    switch (stored.covers[key], incoming.covers[key]) {
+                    case let (a?, b?): restored = mergeCover(a, b)
+                    case let (a?, nil): restored = a
+                    case let (nil, b?): restored = b
+                    case (nil, nil): restored = nil
+                    }
+                    if let restored, !restored.isEmpty { out.covers[key] = restored }
+                }
             }
         }
         out.articles = Array(byID.values)
@@ -123,7 +212,7 @@ public enum Sync {
     /// Applies the server's response locally. The server's version wins, except for edits made
     /// on this Mac while the request was in flight: those are kept and pushed next time.
     public static func reconcile(local: AppState, sent: AppState, response: AppState, base oldBase: [String: UInt64]) -> Reconciled {
-        var out = merge(response, local)   // ideas, word counts, goal, tombstones
+        var out = merge(response, local)   // ideas, word counts, goal, tombstones, covers
         let sentByID = Dictionary(sent.articles.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         var byID = Dictionary(response.articles.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         for l in local.articles {
@@ -137,6 +226,41 @@ public enum Sync {
         }
         // Drop articles deleted locally while the request was in flight.
         out.articles = byID.values.filter { a in out.tombstones[a.id.uuidString].map { a.updated > $0 } ?? true }
+        // Preserve in-flight local cover changes even under clock skew, and drop covers of deleted articles.
+        let liveIDs = Set(out.articles.map { $0.id.uuidString })
+        for (id, lcov) in local.covers {
+            let scov = sent.covers[id]
+            let rcov = response.covers[id]
+            var cur = out.covers[id] ?? ArticleCover()
+            if lcov.selectedAt != scov?.selectedAt, let lat = lcov.selectedAt {
+                cur.selected = lcov.selected
+                if let rat = rcov?.selectedAt, rat >= lat { cur.selectedAt = rat.addingTimeInterval(0.001) }
+                else { cur.selectedAt = lat }
+            }
+            if lcov.suggestions?.at != scov?.suggestions?.at, var lsug = lcov.suggestions {
+                if let rat = rcov?.suggestions?.at, rat >= lsug.at { lsug.at = rat.addingTimeInterval(0.001) }
+                if let rsug = rcov?.suggestions { lsug.autoRuns = max(lsug.autoRuns, rsug.autoRuns) }
+                cur.suggestions = lsug
+            }
+            if let lyt = lcov.youtube {
+                let syt = scov?.youtube
+                let ryt = rcov?.youtube
+                var curYt = cur.youtube ?? CoverSlot()
+                if lyt.selectedAt != syt?.selectedAt, let lat = lyt.selectedAt {
+                    curYt.selected = lyt.selected
+                    if let rat = ryt?.selectedAt, rat >= lat { curYt.selectedAt = rat.addingTimeInterval(0.001) }
+                    else { curYt.selectedAt = lat }
+                }
+                if lyt.suggestions?.at != syt?.suggestions?.at, var lsug = lyt.suggestions {
+                    if let rat = ryt?.suggestions?.at, rat >= lsug.at { lsug.at = rat.addingTimeInterval(0.001) }
+                    if let rsug = ryt?.suggestions { lsug.autoRuns = max(lsug.autoRuns, rsug.autoRuns) }
+                    curYt.suggestions = lsug
+                }
+                if !curYt.isEmpty { cur.youtube = curYt }
+            }
+            if !cur.isEmpty { out.covers[id] = cur }
+        }
+        out.covers = out.covers.filter { id, cov in !cov.isEmpty && (liveIDs.contains(id) || out.tombstones[id] == nil) }
         var base: [String: UInt64] = [:]
         for r in response.articles {
             let key = r.id.uuidString, fr = fingerprint(r)
@@ -158,7 +282,14 @@ public struct SyncRequest: Codable {
 public struct SyncResponse: Codable {
     public var state: AppState
     public var conflicts: Int
-    public init(state: AppState, conflicts: Int) { self.state = state; self.conflicts = conflicts }
+    public var missingBlobs: [String]?
+    public var capabilities: [String]?
+    public init(state: AppState, conflicts: Int, missingBlobs: [String]? = nil, capabilities: [String]? = nil) {
+        self.state = state
+        self.conflicts = conflicts
+        self.missingBlobs = (missingBlobs?.isEmpty == false) ? missingBlobs : nil
+        self.capabilities = (capabilities?.isEmpty == false) ? capabilities : nil
+    }
 }
 
 /// Where this Mac syncs to. Stored in `sync.json` next to `state.json`.

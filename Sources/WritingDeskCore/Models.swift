@@ -1,17 +1,44 @@
 import Foundation
 
+/// Standalone YouTube version of a piece (title + script/notes), seeded from the X article on first edit.
+public struct YouTubeDraft: Codable, Equatable {
+    public var title: String
+    public var body: String
+
+    public init(title: String = "", body: String = "") {
+        self.title = title
+        self.body = body
+    }
+}
+
+/// When each version of a piece was marked posted (the X article, the YouTube video). nil = not posted.
+public struct PostedMarks: Codable, Equatable {
+    public var x: Date?
+    public var youtube: Date?
+
+    public init(x: Date? = nil, youtube: Date? = nil) {
+        self.x = x
+        self.youtube = youtube
+    }
+}
+
 /// An article written by the user. Article text is only ever typed by the user.
+/// The body is plain text, one block per line: `# Heading`, `## Subheading`, `---` (divider),
+/// `![](wd-image:<sha256>.<ext>)` (an image, synced as a blob), anything else is a paragraph line.
 public struct Article: Codable, Identifiable, Equatable {
     public var id: UUID
     public var title: String
     public var body: String
+    public var youtube: YouTubeDraft?
+    public var posted: PostedMarks?
     public var created: Date
     public var updated: Date
 
-    public init(id: UUID = UUID(), title: String = "Untitled", body: String = "", created: Date = Date()) {
+    public init(id: UUID = UUID(), title: String = "Untitled", body: String = "", youtube: YouTubeDraft? = nil, created: Date = Date()) {
         self.id = id
         self.title = title
         self.body = body
+        self.youtube = youtube
         self.created = created
         self.updated = created
     }
@@ -40,15 +67,130 @@ public struct Idea: Codable, Identifiable, Equatable {
     var lastChange: Date { updated ?? added }
 }
 
+public struct CoverSeedData: Codable, Equatable {
+    public var keywords: [String]
+    public var sentenceLengths: [Int]
+    public var hash: UInt32
+    public var wordCount: Int
+
+    public init(keywords: [String], sentenceLengths: [Int], hash: UInt32, wordCount: Int) {
+        self.keywords = keywords
+        self.sentenceLengths = sentenceLengths
+        self.hash = hash
+        self.wordCount = wordCount
+    }
+}
+
+/// Either a drawn cover (`kind == "gen"`) or a painted PNG cover (`kind == "image"`, blob keyed by `hash`).
+public struct CoverChoice: Codable, Equatable {
+    public var kind: String
+    public var name: String?
+    public var style: Int?
+    public var variant: Int?
+    public var seed: CoverSeedData?
+    public var file: String?
+    public var hash: String?
+    public var idea: String?
+
+    public init(kind: String, name: String? = nil, style: Int? = nil, variant: Int? = nil,
+                seed: CoverSeedData? = nil, file: String? = nil, hash: String? = nil, idea: String? = nil) {
+        self.kind = kind
+        self.name = name
+        self.style = style
+        self.variant = variant
+        self.seed = seed
+        self.file = file
+        self.hash = hash
+        self.idea = idea
+    }
+}
+
+public struct CoverBasis: Codable, Equatable {
+    public var title: String
+    public var words: Int
+
+    public init(title: String, words: Int) {
+        self.title = title
+        self.words = words
+    }
+}
+
+public struct CoverSuggestions: Codable, Equatable {
+    public var at: Date
+    public var basis: CoverBasis
+    public var covers: [CoverChoice]
+    public var autoRuns: Int
+
+    public init(at: Date, basis: CoverBasis, covers: [CoverChoice], autoRuns: Int = 0) {
+        self.at = at
+        self.basis = basis
+        self.covers = covers
+        self.autoRuns = autoRuns
+    }
+}
+
+/// One mode's cover/thumbnail slot: chosen artwork (or removal timestamp) and latest Codex suggestions.
+public struct CoverSlot: Codable, Equatable {
+    public var selected: CoverChoice?
+    public var selectedAt: Date?
+    public var suggestions: CoverSuggestions?
+
+    public init(selected: CoverChoice? = nil, selectedAt: Date? = nil, suggestions: CoverSuggestions? = nil) {
+        self.selected = selected
+        self.selectedAt = selectedAt
+        self.suggestions = suggestions
+    }
+
+    public var isEmpty: Bool { selected == nil && selectedAt == nil && suggestions == nil }
+
+    public var referencedBlobHashes: Set<String> {
+        var out: Set<String> = []
+        if let h = selected?.hash, selected?.kind == "image" { out.insert(h) }
+        for c in suggestions?.covers ?? [] where c.kind == "image" {
+            if let h = c.hash { out.insert(h) }
+        }
+        return out
+    }
+}
+
+/// Synced cover state for one article: X cover at top level, plus optional standalone YouTube thumbnail slot.
+public struct ArticleCover: Codable, Equatable {
+    public var selected: CoverChoice?
+    public var selectedAt: Date?
+    public var suggestions: CoverSuggestions?
+    public var youtube: CoverSlot?
+
+    public init(selected: CoverChoice? = nil, selectedAt: Date? = nil, suggestions: CoverSuggestions? = nil, youtube: CoverSlot? = nil) {
+        self.selected = selected
+        self.selectedAt = selectedAt
+        self.suggestions = suggestions
+        self.youtube = youtube
+    }
+
+    public var isEmpty: Bool { selected == nil && selectedAt == nil && suggestions == nil && (youtube?.isEmpty ?? true) }
+
+    public var referencedBlobHashes: Set<String> {
+        var out: Set<String> = []
+        if let h = selected?.hash, selected?.kind == "image" { out.insert(h) }
+        for c in suggestions?.covers ?? [] where c.kind == "image" {
+            if let h = c.hash { out.insert(h) }
+        }
+        if let yt = youtube { out.formUnion(yt.referencedBlobHashes) }
+        return out
+    }
+}
+
 public struct AppState: Codable, Equatable {
     public var articles: [Article] = []
     public var ideas: [Idea] = []
     public var accountability = Accountability()
     /// Deleted article id -> deletion time, so deletions sync between Macs.
     public var tombstones: [String: Date] = [:]
+    /// Article id -> chosen cover & Codex suggestions (PNG bytes sync separately via /v1/blobs).
+    public var covers: [String: ArticleCover] = [:]
     public init() {}
 
-    enum CodingKeys: String, CodingKey { case articles, ideas, accountability, tombstones }
+    enum CodingKeys: String, CodingKey { case articles, ideas, accountability, tombstones, covers }
 
     // Every field is optional on decode so files written by older versions still load.
     public init(from decoder: Decoder) throws {
@@ -57,6 +199,13 @@ public struct AppState: Codable, Equatable {
         ideas = try c.decodeIfPresent([Idea].self, forKey: .ideas) ?? []
         accountability = try c.decodeIfPresent(Accountability.self, forKey: .accountability) ?? Accountability()
         tombstones = try c.decodeIfPresent([String: Date].self, forKey: .tombstones) ?? [:]
+        covers = try c.decodeIfPresent([String: ArticleCover].self, forKey: .covers) ?? [:]
+    }
+
+    public var referencedBlobHashes: Set<String> {
+        var out: Set<String> = []
+        for cov in covers.values { out.formUnion(cov.referencedBlobHashes) }
+        return out
     }
 }
 

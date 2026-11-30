@@ -43,6 +43,18 @@ whenReady.then(async ({ win }) => {
   await js(`window.__desk.showCoverNotice('A0000000-0000-4000-8000-000000000001')`); await wait(1200); await shot('9-cover-notice');
   await js(`document.querySelector('#cover-notice').click()`); await wait(1500); await shot('10-covers-panel');
   await js(`document.querySelector('#smart-grid .cover .use').click()`); await wait(1800); await shot('11-page-cover');
+  // Library with covers, filtered by kind and posted status.
+  await js(`document.querySelector('#btn-articles').click()`); await wait(1200); await shot('12-library');
+  await js(`document.querySelector('#lib-kind [data-v="youtube"]').click()`); await wait(700); await shot('13-library-videos');
+  await js(`document.querySelector('#lib-kind [data-v="all"]').click()`); await wait(500);
+  await js(`document.querySelector('#article-list .settled-head').click()`); await wait(700); await shot('14-library-settled-open');
+  await js(`document.querySelector('#article-list .settled-head').click(); window.__desk.closeAll()`); await wait(600);
+  // The block menu beside the current line, and the editor's headings, image and divider.
+  await js(`(() => { const e = window.__desk.editor; e.root.focus(); e.setCaret(4, 3); document.querySelector('#scroller').scrollTop = 380; })()`); await wait(400);
+  await js(`document.querySelector('#blk-plus').click()`); await wait(500); await shot('15-block-menu');
+  await js(`document.querySelector('#blk-menu').classList.remove('open'); document.querySelector('#scroller').scrollTop = 700`); await wait(400); await shot('16-image-divider');
+  // One-click copy: the tray offers the title and cover next.
+  await js(`document.querySelector('#scroller').scrollTop = 0; document.querySelector('#btn-copy').click()`); await wait(900); await shot('17-copy-tray');
   console.log('shots in', out);
   app.quit();
 });

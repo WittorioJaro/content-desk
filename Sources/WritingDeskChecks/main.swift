@@ -1,4 +1,5 @@
 
+import CryptoKit
 import Foundation
 import CoreGraphics
 import ImageIO
@@ -419,6 +420,134 @@ struct SyncTests {
         expect(threw, "read-only workspace refuses to sync")
     }
 
+    func coverMergeAndBlobEndpoints() throws {
+        let id = UUID()
+        let key = id.uuidString
+        let art = Article(id: id, title: "Rivers", body: "Water flows.", created: t0)
+        let seed = CoverSeedData(keywords: ["rivers"], sentenceLengths: [2], hash: 42, wordCount: 2)
+        let gen = CoverChoice(kind: "gen", name: "Orbit", style: 2, variant: 0, seed: seed)
+
+        // Generate a real 5:2 PNG and compute its sha256.
+        let pngURL = FileManager.default.temporaryDirectory.appendingPathComponent("wd-blob-\(UUID().uuidString).png")
+        try CoverGenerator.exportPNG(CoverGenerator.render(title: "Rivers", body: "Water flows.", style: .waves, width: 250), to: pngURL)
+        let pngData = try Data(contentsOf: pngURL)
+        try? FileManager.default.removeItem(at: pngURL)
+        let hash = SHA256.hash(data: pngData).map { String(format: "%02x", $0) }.joined()
+        let img = CoverChoice(kind: "image", name: "Bold", file: "suggested/\(key)/1-1.png", hash: hash, idea: "Bold geometric")
+
+        var a = AppState(), b = AppState()
+        a.articles = [art]; b.articles = [art]
+        a.covers[key] = ArticleCover(selected: gen, selectedAt: t0 + 5,
+                                     suggestions: CoverSuggestions(at: t0 + 2, basis: CoverBasis(title: "Rivers", words: 2), covers: [img], autoRuns: 1))
+        b.covers[key] = ArticleCover(selected: img, selectedAt: t0 + 10)
+        let m = Sync.merge(a, b)
+        expect(m == Sync.merge(b, a), "cover merge is commutative")
+        expect(Sync.merge(m, a) == m && Sync.merge(m, m) == m, "cover merge is idempotent")
+        expect(m.covers[key]?.selected == img, "newer selection wins")
+        expect(m.covers[key]?.suggestions?.covers == [img], "suggestions kept from A")
+
+        // Removing a cover (nil selected with newer selectedAt) propagates.
+        var c = m
+        c.covers[key]?.selected = nil
+        c.covers[key]?.selectedAt = t0 + 20
+        let m2 = Sync.merge(m, c)
+        expect(m2.covers[key]?.selected == nil && m2.covers[key]?.selectedAt == t0 + 20, "cover removal wins")
+
+        // Server + SQLite + blobs endpoints.
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("wd-blob-srv-\(UUID().uuidString)")
+        let db = try SyncDatabase(url: dir.appendingPathComponent("db.sqlite"))
+        try db.save(m)
+        expect(try SyncDatabase(url: db.url).load() == Sync.normalized(m), "covers round-trip through SQLite")
+
+        let server = SyncServer(db: db, allow: [IPv4Range("127.0.0.1")!], backupDir: nil)
+        let port = try server.start(host: "127.0.0.1", port: 0)
+        defer { server.stop() }
+        let base = URL(string: "http://127.0.0.1:\(port)")!
+
+        // Sync reports the un-uploaded blob in missingBlobs.
+        let sr1 = try blocking { try await SyncClient.exchange(SyncRequest(state: m, bases: [:]), server: base) }
+        expect(sr1.missingBlobs == [hash], "reports missing blob: \(String(describing: sr1.missingBlobs))")
+
+        // POST /v1/blobs/missing reports missing hash.
+        let (missData, missResp) = try blocking {
+            var r = URLRequest(url: base.appendingPathComponent("v1/blobs/missing"))
+            r.httpMethod = "POST"
+            r.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            r.httpBody = Data("{\"hashes\":[\"\(hash)\"]}".utf8)
+            return try await URLSession.shared.data(for: r)
+        }
+        expect((missResp as? HTTPURLResponse)?.statusCode == 200)
+        expect(String(decoding: missData, as: UTF8.self).contains(hash))
+
+        // Invalid hash / non-PNG / mismatched hash are rejected.
+        let (_, badResp) = try blocking {
+            var r = URLRequest(url: base.appendingPathComponent("v1/blobs/\(hash)"))
+            r.httpMethod = "PUT"
+            r.httpBody = Data("not a png".utf8)
+            return try await URLSession.shared.data(for: r)
+        }
+        expect((badResp as? HTTPURLResponse)?.statusCode == 400, "non-PNG rejected")
+
+        // Valid PUT stores blob, GET returns exact bytes, sync no longer reports it missing.
+        let (_, putResp) = try blocking {
+            var r = URLRequest(url: base.appendingPathComponent("v1/blobs/\(hash)"))
+            r.httpMethod = "PUT"
+            r.setValue("image/png", forHTTPHeaderField: "Content-Type")
+            r.httpBody = pngData
+            return try await URLSession.shared.data(for: r)
+        }
+        expect((putResp as? HTTPURLResponse)?.statusCode == 200, "valid PNG accepted")
+
+        let (gotData, gotResp) = try blocking { try await URLSession.shared.data(from: base.appendingPathComponent("v1/blobs/\(hash)")) }
+        expect((gotResp as? HTTPURLResponse)?.statusCode == 200 && gotData == pngData, "GET returns exact PNG bytes")
+
+        let sr2 = try blocking { try await SyncClient.exchange(SyncRequest(state: m, bases: [:]), server: base) }
+        expect(sr2.missingBlobs == nil, "no missing blobs after upload")
+
+        // Images placed in pieces can be JPEG too: accepted, and served back byte for byte with their type.
+        let jpeg = Data([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00, 0xFF, 0xD9])
+        let jpegHash = SHA256.hash(data: jpeg).map { String(format: "%02x", $0) }.joined()
+        let (_, jpegPut) = try blocking {
+            var r = URLRequest(url: base.appendingPathComponent("v1/blobs/\(jpegHash)"))
+            r.httpMethod = "PUT"
+            r.setValue("image/jpeg", forHTTPHeaderField: "Content-Type")
+            r.httpBody = jpeg
+            return try await URLSession.shared.data(for: r)
+        }
+        expect((jpegPut as? HTTPURLResponse)?.statusCode == 200, "JPEG accepted")
+        let (jpegGot, jpegResp) = try blocking { try await URLSession.shared.data(from: base.appendingPathComponent("v1/blobs/\(jpegHash)")) }
+        expect(jpegGot == jpeg && (jpegResp as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Type") == "image/jpeg", "GET returns the JPEG as image/jpeg")
+
+        // YouTube draft & YouTube cover slot merge, SQLite round-trip, and blob tracking.
+        var ytArt = art
+        ytArt.youtube = YouTubeDraft(title: "Rivers (Video)", body: "Hook + B-roll notes")
+        expect(Sync.fingerprint(ytArt) != Sync.fingerprint(art), "YouTube draft changes fingerprint")
+        var ytState = m
+        ytState.articles = [ytArt]
+        ytState.covers[key]?.youtube = CoverSlot(selected: img, selectedAt: t0 + 30)
+        try db.save(ytState)
+        let loadedYt = try SyncDatabase(url: db.url).load()
+        expect(loadedYt.articles.first?.youtube == ytArt.youtube, "YouTube draft round-trips through SQLite")
+        expect(loadedYt.covers[key]?.youtube?.selected == img, "YouTube cover slot round-trips through SQLite")
+
+        // Posted marks: part of the fingerprint (so marking posted syncs), and they round-trip.
+        var postedArt = ytArt
+        postedArt.posted = PostedMarks(x: t0 + 40)
+        expect(Sync.fingerprint(postedArt) != Sync.fingerprint(ytArt), "posted mark changes fingerprint")
+        var bothPosted = postedArt
+        bothPosted.posted?.youtube = t0 + 50
+        expect(Sync.fingerprint(bothPosted) != Sync.fingerprint(postedArt), "YouTube posted mark changes fingerprint")
+        var movedDate = postedArt
+        movedDate.posted?.x = t0 + 99
+        expect(Sync.fingerprint(movedDate) == Sync.fingerprint(postedArt), "only whether it's posted counts, not when")
+        ytState.articles = [bothPosted]
+        try db.save(ytState)
+        expect(try SyncDatabase(url: db.url).load().articles.first?.posted == bothPosted.posted, "posted marks round-trip through SQLite")
+        let capResp = try blocking { try await SyncClient.exchange(SyncRequest(state: ytState, bases: [:]), server: base) }
+        expect(capResp.capabilities == Sync.capabilities, "server advertises capabilities")
+        expect(capResp.state.articles.first?.posted == bothPosted.posted, "posted marks survive /v1/sync")
+    }
+
     func serverRejectsAddressesOutsideAllowlist() throws {
         expect(IPv4Range("100.64.0.0/10")!.contains("100.100.1.2") && !IPv4Range("100.64.0.0/10")!.contains("192.168.1.5"))
         expect(IPv4Range("127.0.0.1")!.contains("127.0.0.1%lo0") && IPv4Range("nope") == nil)
@@ -469,6 +598,7 @@ let checks: [(String, () throws -> Void)] = [
     ("sync: server keeps both sides of a conflict, idempotently", sy.serverConflictKeepsBothVersionsIdempotently),
     ("sync: SQLite round-trip + daily backup", sy.databaseRoundTripAndBackup),
     ("sync: two Macs through a real server (edits, conflicts, deletes, words)", sy.twoMacsSyncThroughServer),
+    ("sync: covers merge, SQLite persistence, image blob endpoints, posted marks", sy.coverMergeAndBlobEndpoints),
     ("sync: server rejects addresses outside the allowlist", sy.serverRejectsAddressesOutsideAllowlist),
 ]
 for (name, fn) in checks { run(name, fn) }
