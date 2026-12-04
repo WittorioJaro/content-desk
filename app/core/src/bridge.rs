@@ -220,7 +220,7 @@ pub fn run_offline<T>(root: &Path, f: impl FnOnce(&Shared) -> Result<T>) -> Resu
                     continue;
                 }
                 if Instant::now() > deadline {
-                    bail!("Timed out waiting for another Writing Desk agent command to finish.");
+                    bail!("Timed out waiting for another Content Desk agent command to finish.");
                 }
                 std::thread::sleep(Duration::from_millis(25));
             }
@@ -254,7 +254,7 @@ fn via_bridge(root: &Path, path: &str, payload: &Value, timeout: Duration) -> Re
     match request(&info, path, payload, timeout) {
         Ok((200, data)) if data.get("ok") == Some(&json!(true)) => Ok(Some(data.get("result").cloned().unwrap_or(Value::Null))),
         Ok((401, _)) => Ok(None),
-        Ok((status, data)) => bail!("{}", data.get("error").and_then(|e| e.as_str()).map(str::to_string).unwrap_or_else(|| format!("Writing Desk bridge error ({status})"))),
+        Ok((status, data)) => bail!("{}", data.get("error").and_then(|e| e.as_str()).map(str::to_string).unwrap_or_else(|| format!("Content Desk bridge error ({status})"))),
         Err(BridgeErr::Connection) => Ok(None),
         Err(BridgeErr::Other(e)) => Err(e),
     }

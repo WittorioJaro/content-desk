@@ -63,6 +63,20 @@
     onCommand: on('desk:command'),
     onToast: on('desk:toast'),
     onFocus: on('desk:focus'),
+    onProject: on('desk:project'),
+    // Projects and the Record step (recorder.rs).
+    revealProject: (id) => invoke('reveal_project', { id }),
+    projectInfo: (id) => invoke('project_info', { id }),
+    rec: {
+      open: (id) => invoke('rec_open', { id }),
+      close: () => invoke('rec_close'),
+      send: (cmd) => invoke('rec_send', { cmd }),
+      snapshot: () => invoke('rec_snapshot'),
+      onState: on('rec:state'),
+      onTranscript: on('rec:transcript'),
+      onEvent: on('rec:event'),
+      onEngine: on('rec:engine'),
+    },
   };
 
   // The window drags by its top strip (WebKit has no -webkit-app-region).

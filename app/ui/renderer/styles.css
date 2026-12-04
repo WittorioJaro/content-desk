@@ -125,11 +125,11 @@ body.mode-youtube .yt-dot { background: #FF3B30; opacity: 1; box-shadow: 0 0 8px
 #scroller::-webkit-scrollbar-thumb { background: transparent; border-radius: 10px; border: 3px solid transparent; background-clip: content-box; }
 #scroller:hover::-webkit-scrollbar-thumb { background-color: var(--line-2); }
 #page { width: min(720px, 100% - 64px); margin: 0 auto; padding: 21vh 0 55vh; transition: opacity .45s var(--spring), transform .6s var(--spring), filter .45s ease; }
-body.booting #page { opacity: 0; transform: translateY(14px); filter: blur(4px); }
+body.booting #page { opacity: 0; }
 body.celebrating #page { opacity: .14; filter: blur(5px); transform: scale(.985); transition: opacity .9s var(--spring), filter .9s var(--spring), transform 1.2s var(--spring); }
 body.returning #page { transition: opacity 1.1s var(--spring), filter 1.1s var(--spring), transform 1.3s var(--spring); }
-#page.leaving { opacity: 0; transform: translateY(-8px); filter: blur(3px); transition-duration: .18s; }
-#page.entering { opacity: 0; transform: translateY(12px); filter: blur(3px); transition: none; }
+#page.leaving { opacity: 0; transition-duration: .18s; }
+#page.entering { opacity: 0; transition: none; }
 
 textarea { display: block; width: 100%; border: 0; outline: 0; resize: none; background: transparent; color: var(--ink); padding: 0; margin: 0;
   overflow: hidden; field-sizing: content; caret-color: var(--ember-2); user-select: text; }

@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Writing Desk",
+  "productName": "Content Desk",
   "version": "3.0.0",
-  "identifier": "local.writingdesk",
+  "identifier": "local.contentdesk",
   "build": {
     "frontendDist": "../ui"
   },

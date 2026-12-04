@@ -1,5 +1,5 @@
 //! Agent-facing tools and resources (port of the original JavaScript `tools.js`). Used by the running app's
-//! loopback bridge, the stdio MCP server and the `writing-desk` CLI.
+//! loopback bridge, the stdio MCP server and the `content-desk` CLI.
 
 use crate::covers::{self, LocalChoice, LocalSuggestions};
 use crate::desk::{lock, CoverNotify, Desk, Shared};
@@ -12,7 +12,7 @@ use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Map, Value};
 use std::sync::Arc;
 
-pub const SERVER_INSTRUCTIONS: &str = "Writing Desk is a local macOS writing app for drafting X Articles (long-form posts with 5:2 covers) and YouTube videos (scripts/descriptions with 16:9 thumbnails), plus a separate Sparks panel (things to react to, never text) and daily word-count Momentum tracking.
+pub const SERVER_INSTRUCTIONS: &str = "Content Desk is a local macOS writing app for drafting X Articles (long-form posts with 5:2 covers) and YouTube videos (scripts/descriptions with 16:9 thumbnails), plus a separate Sparks panel (things to react to, never text) and daily word-count Momentum tracking.
 
 Key concepts:
 - **Pieces** are drafted posts. Each piece can hold an X article (title + body + 5:2 cover) and/or a YouTube video draft (youtube_title + youtube_body + 16:9 thumbnail). A piece is \"open\" until its active formats are marked posted, at which point it \"settles\".
@@ -447,7 +447,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
     let mode_prop = |d: &str| json!({ "type": "string", "enum": ["x", "youtube"], "description": d });
     vec![
         ToolDef { name: "get_status", mutates: false, annotations: ann(true, false, true, false),
-            description: "Get an overview of Writing Desk: open/settled piece counts, prompt counts, today’s writing progress and streak, daily goal, sync state, Codex cover-generation availability, and whether the desktop app is currently running live.".into(),
+            description: "Get an overview of Content Desk: open/settled piece counts, prompt counts, today’s writing progress and streak, daily goal, sync state, Codex cover-generation availability, and whether the desktop app is currently running live.".into(),
             input_schema: obj(json!({}), &[]) },
         ToolDef { name: "list_pieces", mutates: false, annotations: ann(true, false, true, false),
             description: "List and search drafted pieces (X articles and YouTube videos), newest updated first. Returns summaries (id, title, snippet, word count, formats, posted/settled status, cover) without full bodies. Use get_piece to read the full text of a piece.".into(),
@@ -470,7 +470,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
                 "cover": cover_spec_schema(),
                 "youtube_cover": cover_spec_schema(),
                 "count_toward_goal": { "type": "boolean", "description": "If true, counts the added words toward today’s personal writing goal/streak. Defaults to false so AI-drafted text does not inflate the user’s writing streak." },
-                "open": { "type": "boolean", "description": "If true and the Writing Desk desktop app is open, switches the editor to this new piece." },
+                "open": { "type": "boolean", "description": "If true and the Content Desk desktop app is open, switches the editor to this new piece." },
             }), &[]) },
         ToolDef { name: "update_piece", mutates: true, annotations: ann(false, false, false, false),
             description: "Update an existing piece’s title, body (replace or append), YouTube title/body (replace or append), or posted status. Only the fields you pass are modified.".into(),
@@ -490,7 +490,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
             description: "Permanently delete a piece and its covers (records a tombstone so deletion also syncs to other Macs).".into(),
             input_schema: obj(json!({ "id": { "type": "string", "description": "UUID of the piece to delete." } }), &["id"]) },
         ToolDef { name: "open_piece", mutates: false, annotations: ann(false, false, true, false),
-            description: "Switch the open Writing Desk desktop window to display a specific piece (and optionally switch between X Article and YouTube mode). Only affects the UI when Writing Desk is currently running.".into(),
+            description: "Switch the open Content Desk desktop window to display a specific piece (and optionally switch between X Article and YouTube mode). Only affects the UI when Content Desk is currently running.".into(),
             input_schema: obj(json!({
                 "id": { "type": "string", "description": "UUID of the piece to show in the editor." },
                 "mode": mode_prop("Optional editor mode to switch to (\"x\" or \"youtube\")."),
@@ -509,7 +509,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
                 "clear": { "type": "boolean", "description": "If true, removes the currently selected cover/thumbnail." },
             }), &["id"]) },
         ToolDef { name: "generate_covers", mutates: true, annotations: ann(false, false, false, true),
-            description: "Ask Writing Desk’s Codex CLI integration to paint 3 cover images (X: 5:2 Bold/Atmosphere/Object; YouTube: 16:9 Hook/Story/Graphic) from the piece’s title and opening (~180 words). Requires the `codex` CLI to be installed on this Mac. Can run in the background when the desktop app is open, or wait until images are ready.".into(),
+            description: "Ask Content Desk’s Codex CLI integration to paint 3 cover images (X: 5:2 Bold/Atmosphere/Object; YouTube: 16:9 Hook/Story/Graphic) from the piece’s title and opening (~180 words). Requires the `codex` CLI to be installed on this Mac. Can run in the background when the desktop app is open, or wait until images are ready.".into(),
             input_schema: obj(json!({
                 "id": { "type": "string", "description": "UUID of the piece." },
                 "mode": mode_prop("\"x\" for 5:2 covers (default) or \"youtube\" for 16:9 thumbnails."),
@@ -517,7 +517,7 @@ pub fn tool_defs() -> Vec<ToolDef> {
                 "auto_select": { "type": "boolean", "description": "When waiting and at least one cover is generated, automatically select the first generated cover on the piece." },
             }), &["id"]) },
         ToolDef { name: "attach_image", mutates: true, annotations: ann(false, false, false, false),
-            description: "Import a local image file (PNG, JPEG, GIF, or WebP, up to 20 MB) into Writing Desk’s synced image store and return its `![alt](wd-image:<hash>.<ext>)` markdown line. Optionally appends it directly to a piece’s body.".into(),
+            description: "Import a local image file (PNG, JPEG, GIF, or WebP, up to 20 MB) into Content Desk’s synced image store and return its `![alt](wd-image:<hash>.<ext>)` markdown line. Optionally appends it directly to a piece’s body.".into(),
             input_schema: obj(json!({
                 "file_path": { "type": "string", "description": "Absolute path to a local PNG, JPEG, GIF, or WebP file." },
                 "alt": { "type": "string", "description": "Optional alt text for the image." },
@@ -577,13 +577,13 @@ pub fn tool_defs() -> Vec<ToolDef> {
                 "by": { "type": "string", "description": "Your name (e.g. \"Elon\"). Defaults to \"agent\"." },
             }), &["text", "expected_updated"]) },
         ToolDef { name: "import_inbox", mutates: true, annotations: ann(false, false, true, false),
-            description: "Import any pending .txt or .md files from the Writing Desk inbox/ folder (the writer's quick notes and memo lines, one per line) into the Sparks backlog as the writer's own notes, and archive processed files to inbox/imported/.".into(),
+            description: "Import any pending .txt or .md files from the Content Desk inbox/ folder (the writer's quick notes and memo lines, one per line) into the Sparks backlog as the writer's own notes, and archive processed files to inbox/imported/.".into(),
             input_schema: obj(json!({}), &[]) },
         ToolDef { name: "set_daily_goal", mutates: true, annotations: ann(false, false, true, false),
             description: "Set the daily writing word-count goal (minimum 50 words).".into(),
             input_schema: obj(json!({ "goal": { "type": "integer", "minimum": 50, "description": "Daily word-count target (minimum 50)." } }), &["goal"]) },
         ToolDef { name: "sync_now", mutates: true, annotations: ann(false, false, true, true),
-            description: "Run an immediate sync with the configured Writing Desk Tailscale sync server (uploads local drafts/covers/images and pulls remote changes).".into(),
+            description: "Run an immediate sync with the configured Content Desk Tailscale sync server (uploads local drafts/covers/images and pulls remote changes).".into(),
             input_schema: obj(json!({}), &[]) },
     ]
 }
@@ -598,25 +598,25 @@ pub fn tool_mutates(name: &str) -> bool {
 
 pub fn list_resources() -> Value {
     json!([
-        { "uri": "writing-desk://status", "name": "Workspace Status", "description": "Overview of Writing Desk counts, daily writing streak/momentum, sync status, and cover settings.", "mimeType": "application/json" },
-        { "uri": "writing-desk://pieces", "name": "All Pieces", "description": "Summary list of all drafted pieces (X articles and YouTube videos), newest updated first.", "mimeType": "application/json" },
-        { "uri": "writing-desk://sparks", "name": "Sparks to rate and backlog", "description": "Sparks waiting for a rating and the backlog writing sessions start from.", "mimeType": "application/json" },
-        { "uri": "writing-desk://taste", "name": "Taste rules", "description": "The writer's current taste rules.", "mimeType": "application/json" },
+        { "uri": "content-desk://status", "name": "Workspace Status", "description": "Overview of Content Desk counts, daily writing streak/momentum, sync status, and cover settings.", "mimeType": "application/json" },
+        { "uri": "content-desk://pieces", "name": "All Pieces", "description": "Summary list of all drafted pieces (X articles and YouTube videos), newest updated first.", "mimeType": "application/json" },
+        { "uri": "content-desk://sparks", "name": "Sparks to rate and backlog", "description": "Sparks waiting for a rating and the backlog writing sessions start from.", "mimeType": "application/json" },
+        { "uri": "content-desk://taste", "name": "Taste rules", "description": "The writer's current taste rules.", "mimeType": "application/json" },
     ])
 }
 
 pub fn read_resource(shared: &Shared, host: &dyn Host, uri: &str) -> Result<Value> {
     match uri {
-        "writing-desk://status" => call_tool(shared, host, "get_status", &json!({})),
-        "writing-desk://pieces" => call_tool(shared, host, "list_pieces", &json!({ "limit": 500 })),
-        "writing-desk://sparks" => {
+        "content-desk://status" => call_tool(shared, host, "get_status", &json!({})),
+        "content-desk://pieces" => call_tool(shared, host, "list_pieces", &json!({ "limit": 500 })),
+        "content-desk://sparks" => {
             let mut v = call_tool(shared, host, "list_sparks", &json!({ "status": "new", "limit": 1000 }))?;
             v["backlog"] = call_tool(shared, host, "list_sparks", &json!({ "status": "backlog", "limit": 1000 }))?["sparks"].take();
             Ok(v)
         }
-        "writing-desk://taste" => call_tool(shared, host, "get_taste_rules", &json!({})),
+        "content-desk://taste" => call_tool(shared, host, "get_taste_rules", &json!({})),
         _ => {
-            if let Some(id) = uri.strip_prefix("writing-desk://pieces/") {
+            if let Some(id) = uri.strip_prefix("content-desk://pieces/") {
                 if !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
                     return call_tool(shared, host, "get_piece", &json!({ "id": id }));
                 }
@@ -641,7 +641,7 @@ pub fn call_tool(shared: &Shared, host: &dyn Host, name: &str, args: &Value) -> 
     if def.mutates {
         let d = lock(shared);
         if !d.ws.writable() {
-            bail!("Writing Desk is read-only: {}", d.ws.load_error.clone().unwrap_or_default());
+            bail!("Content Desk is read-only: {}", d.ws.load_error.clone().unwrap_or_default());
         }
     }
     let live = host.is_live();
@@ -818,7 +818,7 @@ pub fn call_tool(shared: &Shared, host: &dyn Host, name: &str, args: &Value) -> 
             let mode = if present(args.get("mode")) && args.get("mode") != Some(&json!("")) { Some(norm_mode(args.get("mode"))?) } else { None };
             let mode_v = mode.map(|m| json!(m.as_str())).unwrap_or(Value::Null);
             if !live {
-                return Ok(json!({ "opened": false, "id": id, "mode": mode_v, "reason": "Writing Desk desktop app is not currently running." }));
+                return Ok(json!({ "opened": false, "id": id, "mode": mode_v, "reason": "Content Desk desktop app is not currently running." }));
             }
             host.focus_piece(&id, mode);
             Ok(json!({ "opened": true, "id": id, "title": title, "mode": mode_v }))

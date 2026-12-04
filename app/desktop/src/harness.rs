@@ -42,6 +42,23 @@ const STEPS: &[(&str, u64, Option<&str>)] = &[
     ("document.querySelector('#spark-list li.sp-card .primary').click()", 1400, Some("20-writing-from-spark")),
 ];
 
+/// `WD_SHOTS_SET=record`: the steps header and the Record step (with an iPhone plugged in, the live camera).
+const RECORD_STEPS: &[(&str, u64, Option<&str>)] = &[
+    ("", 1500, Some("r0-write-header")),
+    ("window.__desk.setStep('record')", 9000, Some("r1-record")),
+    ("document.querySelector('.rv-param[data-k=\"iso\"]').click()", 900, Some("r2-exposure")),
+    ("document.querySelector('.rv-param[data-k=\"wb\"]').click()", 900, Some("r3-white-balance")),
+    ("document.querySelector('.rv-param[data-k=\"zoom\"]').click()", 900, Some("r4-zoom")),
+    ("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })); document.querySelector('#rv-tabs [data-tab=\"takes\"]').click()", 900, Some("r5-takes")),
+    ("document.querySelector('#rv-tabs [data-tab=\"setup\"]').click()", 900, Some("r6-setup")),
+    ("document.querySelector('#rv-pane-setup').scrollTop = 600", 600, Some("r7-setup-more")),
+    ("document.querySelector('#rv-tabs [data-tab=\"transcript\"]').click(); document.querySelector('#btn-articles').click()", 900, Some("r8-projects-drawer")),
+    ("window.__desk.closeAll(); window.__desk.setStep('edit')", 900, Some("r9-edit")),
+    ("window.__desk.setStep('write')", 1200, Some("r10-back-to-write")),
+    ("", 2500, Some("r11-write-settled")),
+    ("(() => { const d = document.createElement('pre'); d.style.cssText = 'position:fixed;left:0;top:300px;z-index:99999;margin:0;padding:6px;background:#06c;color:#fff;font:11px ui-monospace;white-space:pre-wrap;max-width:100%'; d.textContent = [[300,25],[150,30],[60,60]].map(([x,y]) => { const e = document.elementFromPoint(x,y); return x+','+y+': '+(e ? e.outerHTML.slice(0,160) : 'none'); }).join('\\n') + '\\nbody: ' + document.body.className; document.body.append(d); })()", 600, Some("r12-probe")),
+];
+
 fn window_number(app: &AppHandle) -> Option<isize> {
     let (tx, rx) = std::sync::mpsc::channel();
     let a = app.clone();
@@ -55,6 +72,19 @@ fn window_number(app: &AppHandle) -> Option<isize> {
 
 fn shot(app: &AppHandle, dir: &PathBuf, name: &str) {
     let Some(n) = window_number(app) else { return };
+    // WD_SHOTS_EXTERNAL=1: something outside the app takes the picture (when the app itself may not record
+    // the screen). It finds `<name>.request` holding the window number, and writes `<name>.png`.
+    if std::env::var_os("WD_SHOTS_EXTERNAL").is_some() {
+        let png = dir.join(format!("{name}.png"));
+        let _ = std::fs::write(dir.join(format!("{name}.request")), n.to_string());
+        for _ in 0..60 {
+            if png.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        return;
+    }
     let _ = std::process::Command::new("/usr/sbin/screencapture").args(["-x", "-o", &format!("-l{n}")]).arg(dir.join(format!("{name}.png"))).status();
 }
 
@@ -72,11 +102,29 @@ pub fn maybe_start(app: &AppHandle) {
                 // this process take focus from the app in front, so keep the page in its focused state instead.
                 let _ = w.set_focus();
                 let _ = w.eval("addEventListener('blur', (e) => e.stopImmediatePropagation(), true); document.body.classList.remove('blurred')");
+                // Page errors show up in the screenshots.
+                let _ = w.eval("(() => { const show = (m) => { const d = document.createElement('pre'); d.style.cssText = 'position:fixed;left:0;bottom:0;z-index:99999;margin:0;padding:6px;background:#c00;color:#fff;font:11px ui-monospace;white-space:pre-wrap;max-width:100%'; d.textContent = m; document.body.append(d); }; addEventListener('error', (e) => show(`${e.message} ${e.filename}:${e.lineno}`)); addEventListener('unhandledrejection', (e) => show(`unhandled: ${e.reason && (e.reason.stack || e.reason)}`)); import('./app.js').catch((e) => show(`app.js: ${e && (e.stack || e)}`)); })()");
             }
-            for (js, wait, name) in STEPS {
+            // WD_SHOTS_SCRIPT=<file>: steps from a file instead, one per line: `<wait ms>|<shot name or ->|<js>`.
+            let scripted: Vec<(String, u64, Option<String>)> = std::env::var("WD_SHOTS_SCRIPT").ok().and_then(|f| std::fs::read_to_string(f).ok()).map(|t| {
+                t.lines().filter_map(|l| {
+                    let mut p = l.splitn(3, '|');
+                    let wait = p.next()?.trim().parse().ok()?;
+                    let name = p.next()?.trim();
+                    Some((p.next().unwrap_or("").to_string(), wait, (name != "-").then(|| name.to_string())))
+                }).collect()
+            }).unwrap_or_default();
+            let builtin = if std::env::var("WD_SHOTS_SET").as_deref() == Ok("record") { RECORD_STEPS } else { STEPS };
+            let steps: Vec<(String, u64, Option<String>)> = if scripted.is_empty() {
+                builtin.iter().map(|(j, w, n)| (j.to_string(), *w, n.map(str::to_string))).collect()
+            } else {
+                scripted
+            };
+            for (js, wait, name) in &steps {
+                let (js, wait, name) = (js.as_str(), wait, name.as_deref());
                 if !js.is_empty() {
                     if let Some(w) = app.get_webview_window("main") {
-                        let _ = w.eval(*js);
+                        let _ = w.eval(js);
                     }
                 }
                 std::thread::sleep(Duration::from_millis(*wait));

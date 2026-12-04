@@ -1,6 +1,6 @@
 [package]
 name = "wd-core"
-description = "Writing Desk core: data model, storage, sync merge, inbox, covers, agent tools, bridge and MCP server"
+description = "Content Desk core: data model, storage, sync merge, inbox, covers, agent tools, bridge and MCP server"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,8 +10,8 @@ name = "wd_core"
 path = "src/lib.rs"
 
 [[bin]]
-name = "writing-desk-cli"
-path = "src/bin/writing-desk-cli.rs"
+name = "content-desk-cli"
+path = "src/bin/content-desk-cli.rs"
 
 [dependencies]
 serde.workspace = true

@@ -3,9 +3,10 @@
 <head>
   <meta charset="utf-8">
   <meta http-equiv="Content-Security-Policy"
-        content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' wdfont:; img-src 'self' data: blob:; connect-src ipc: http://ipc.localhost">
-  <title>Writing Desk</title>
+        content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' wdfont:; img-src 'self' data: blob:; connect-src ipc: http://ipc.localhost cdcam:">
+  <title>Content Desk</title>
   <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="record.css">
 </head>
 <body class="booting">
   <svg width="0" height="0" style="position:absolute" aria-hidden="true">
@@ -27,13 +28,20 @@
 
   <header class="chrome top">
     <div class="cluster left">
-      <button class="icon" id="btn-articles" title="Your writing (⌘O)" aria-label="Your writing">
-        <svg viewBox="0 0 24 24"><rect x="3.5" y="4.5" width="17" height="15" rx="3"/><path d="M9 4.5v15"/></svg>
+      <button class="icon" id="btn-articles" title="Projects (⌘O)" aria-label="Projects">
+        <svg viewBox="0 0 24 24"><path d="M4 10.5L12 4l8 6.5"/><path d="M6 9v10.5h4.5V14h3v5.5H18V9"/></svg>
       </button>
-      <button class="icon" id="btn-new" title="New piece (⌘N)" aria-label="New piece">
+      <button class="icon" id="btn-new" title="New project (⌘N)" aria-label="New project">
         <svg viewBox="0 0 24 24"><path d="M12 6v12M6 12h12"/></svg>
       </button>
+      <span class="project-name" id="project-name" title="Show project folder (⇧⌘F)"></span>
     </div>
+    <nav class="steps" id="steps" role="tablist" aria-label="Steps">
+      <span class="step-pill" aria-hidden="true"></span>
+      <button class="step" data-step="write" role="tab" title="Write (⌘1)"><b>1</b>Write</button>
+      <button class="step" data-step="record" role="tab" title="Record (⌘2)"><b>2</b>Record<span class="rec-dot" aria-hidden="true"></span></button>
+      <button class="step" data-step="edit" role="tab" title="Edit &amp; export (⌘3)"><b>3</b>Edit</button>
+    </nav>
     <div class="mode-switch" id="mode-switch" role="tablist" aria-label="Mode">
       <span class="mode-pill" aria-hidden="true"></span>
       <button class="mode-btn active" id="mode-x" role="tab" aria-selected="true" data-mode="x">X Article</button>
@@ -82,6 +90,74 @@
     </article>
   </main>
 
+  <section id="record-view" aria-label="Record">
+    <div class="rv-main">
+      <div class="rv-bar" id="rv-bar">
+        <div class="rv-formats" id="rv-formats"></div>
+        <div class="rv-vitals" id="rv-vitals"></div>
+      </div>
+      <div class="rv-stage" id="rv-stage">
+        <div class="rv-frame" id="rv-frame">
+          <canvas id="rv-canvas"></canvas>
+          <svg class="rv-grid" id="rv-grid" viewBox="0 0 3 3" preserveAspectRatio="none" aria-hidden="true"><path d="M1 0V3M2 0V3M0 1H3M0 2H3"/></svg>
+          <div class="rv-reticle" id="rv-reticle" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
+          <div class="rv-level" id="rv-level" aria-hidden="true">
+            <div class="lv-marks"><i></i><i></i></div>
+            <div class="lv-horizon" id="lv-horizon"><i></i><b></b><i></i></div>
+            <div class="lv-center"></div>
+            <div class="lv-yaw" id="lv-yaw"><i class="lv-yaw-scale"></i><b class="lv-yaw-mark" id="lv-yaw-mark"></b></div>
+          </div>
+          <div class="rv-hud">
+            <div class="rv-hud-top"><span class="rv-chip lock" id="rv-locked" hidden>AE · AWB locked</span><span class="rv-recbadge" id="rv-recbadge" hidden><i></i>REC <b id="rv-rec-tc">00:00:00</b></span></div>
+            <div class="rv-hud-bottom">
+              <div class="rv-alert" id="rv-alert" hidden><span id="rv-alert-text"></span><button id="rv-alert-close" aria-label="Dismiss">×</button></div>
+            </div>
+          </div>
+          <div class="rv-snap" id="rv-snap" aria-live="polite"><svg viewBox="0 0 24 24"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M20 4L8.12 15.88M14.47 14.48L20 20M8.12 8.12L12 12"/></svg>Snap · marked</div>
+        </div>
+        <div class="rv-connect" id="rv-connect"></div>
+      </div>
+      <div class="rv-deck">
+        <div class="rv-params" id="rv-params"></div>
+        <div class="rv-transport">
+          <div class="rv-lenses" id="rv-lenses"></div>
+          <div class="rv-rec-wrap">
+            <span class="rv-tc" id="rv-tc">00:00:00</span>
+            <button class="rv-rec" id="rv-rec" title="Record / Stop (⌘R)" aria-label="Record"><span></span></button>
+            <span class="rv-rec-hint" id="rv-rec-hint">⌘R</span>
+          </div>
+          <div class="rv-meter" id="rv-meter" title="Mac input">
+            <div class="rv-meter-bars"><div class="mb"><i></i></div><div class="mb"><i></i></div></div>
+            <span class="rv-meter-name" id="rv-meter-name">No mic</span>
+          </div>
+        </div>
+      </div>
+    </div>
+    <aside class="rv-side">
+      <div class="rv-tabs" id="rv-tabs" role="tablist">
+        <button data-tab="transcript" role="tab">Transcript</button>
+        <button data-tab="takes" role="tab">Takes<i class="dot" id="rv-takes-dot" hidden></i></button>
+        <button data-tab="setup" role="tab">Setup</button>
+      </div>
+      <div class="rv-pane" id="rv-pane-transcript">
+        <div class="rv-tr-head" id="rv-tr-head"></div>
+        <div class="rv-tr-list" id="rv-tr-list"></div>
+      </div>
+      <div class="rv-pane" id="rv-pane-takes"></div>
+      <div class="rv-pane" id="rv-pane-setup"></div>
+    </aside>
+    <div class="rv-pop" id="rv-pop" hidden></div>
+  </section>
+
+  <section id="edit-view" aria-label="Edit and export">
+    <div class="ev-card">
+      <span class="ev-step">Step 3</span>
+      <h2>Edit &amp; export</h2>
+      <p>Cutting the A-roll from your takes and exporting is coming next. Everything it needs is already in the project folder: the synced takes and their transcripts, with ✂ snaps and ↺ retakes marked.</p>
+      <button class="ghost" id="ev-folder">Show project folder</button>
+    </div>
+  </section>
+
   <footer class="chrome bottom">
     <div class="meta" id="piece-meta"><span id="piece-words">0 words</span><span class="dot">·</span><span id="piece-read">under a minute</span></div>
     <button id="momentum-chip" title="Momentum (⌘J)" aria-label="Momentum">
@@ -98,19 +174,30 @@
 
   <div id="scrim"></div>
 
-  <aside class="drawer left library" id="drawer-articles" aria-label="Your writing">
-    <div class="drawer-head">
-      <h2>Your writing</h2>
-      <button class="icon small" id="btn-new-2" title="New piece (⌘N)"><svg viewBox="0 0 24 24"><path d="M12 6v12M6 12h12"/></svg></button>
+  <section class="home-view" id="drawer-articles" aria-label="Projects">
+    <div class="home-hero">
+      <div>
+        <h2>Projects</h2>
+        <p class="caption" id="home-sub"></p>
+      </div>
+      <div class="home-actions">
+        <button class="primary" id="home-new" title="New project (⌘N)"><svg viewBox="0 0 24 24"><path d="M12 6v12M6 12h12"/></svg>New project</button>
+      </div>
     </div>
-    <input id="filter" class="field" placeholder="Search" spellcheck="false">
+    <div class="home-tools"><input id="filter" class="field" placeholder="Search projects" spellcheck="false">
     <div class="lib-filters">
       <div class="seg" id="lib-kind" role="tablist" aria-label="Show">
         <button data-v="all">All <i></i></button><button data-v="x">Articles <i></i></button><button data-v="youtube">Videos <i></i></button>
       </div>
-    </div>
+    </div><button class="ghost" id="home-select">Select</button></div>
     <ul id="article-list" class="list lib"></ul>
-  </aside>
+    <div class="select-bar" id="select-bar" role="toolbar" aria-label="Selected projects">
+      <span id="sel-count">Select projects</span>
+      <button class="ghost" id="sel-posted" disabled>Mark posted</button>
+      <button class="ghost danger" id="sel-delete" disabled>Delete</button>
+      <button class="ghost" id="sel-cancel">Done</button>
+    </div>
+  </section>
 
   <aside class="drawer right sparks" id="drawer-sparks" aria-label="Sparks">
     <div class="drawer-head">
@@ -188,7 +275,7 @@
     <div class="sheet small">
       <button class="close icon" data-close><svg viewBox="0 0 24 24"><path d="M7 7l10 10M17 7L7 17"/></svg></button>
       <h2>Sync</h2>
-      <p class="caption">Keeps this Mac in step with your Writing Desk server over Tailscale. Your writing goes nowhere else.</p>
+      <p class="caption">Keeps this Mac in step with your Content Desk server over Tailscale. Your writing goes nowhere else.</p>
       <input id="sync-url" class="field" placeholder="http://my-mac:8765" spellcheck="false">
       <div class="sync-status"><span class="sync-dot" id="sync-dot-2"></span><span id="sync-msg">Sync is off</span></div>
       <div class="row end">

@@ -1,7 +1,7 @@
 //! Local-only persistence. Same layout as the original Electron app, so data carries over unchanged:
 //!
 //! ```text
-//! ~/Library/Application Support/WritingDesk/   (override with WRITING_DESK_HOME)
+//! ~/Library/Application Support/ContentDesk/   (override with CONTENT_DESK_HOME; WRITING_DESK_HOME still works)
 //!   state.json        articles, ideas, goal + per-Mac word history
 //!   inbox/            drop .txt / .md files with ideas here
 //!   inbox/imported/   processed inbox files are moved here
@@ -10,7 +10,11 @@
 //!   device-id         random id for this Mac
 //!   sync.json         sync server URL + on/off
 //!   sync-state.json   what the server last confirmed (detects conflicting edits)
+//!   projects.json     which folder on this Mac belongs to which project (see projects.rs; never synced)
 //! ```
+//!
+//! Content Desk was called Writing Desk: its folder (…/WritingDesk) is moved to …/ContentDesk on first launch,
+//! and a link is left at the old path.
 
 use crate::model::{self, AppState};
 use anyhow::{Context, Result};
@@ -24,7 +28,8 @@ pub fn home() -> PathBuf {
 }
 
 pub fn default_root() -> PathBuf {
-    if let Ok(env) = std::env::var("WRITING_DESK_HOME") {
+    let env = std::env::var("CONTENT_DESK_HOME").ok().filter(|e| !e.is_empty()).or_else(|| std::env::var("WRITING_DESK_HOME").ok());
+    if let Some(env) = env {
         if !env.is_empty() {
             let p = if env == "~" {
                 home()
@@ -36,7 +41,22 @@ pub fn default_root() -> PathBuf {
             return std::path::absolute(&p).unwrap_or(p);
         }
     }
-    home().join("Library").join("Application Support").join("WritingDesk")
+    let support = home().join("Library").join("Application Support");
+    let root = support.join("ContentDesk");
+    migrate_from_writing_desk(&support.join("WritingDesk"), &root);
+    root
+}
+
+/// Moves Writing Desk's data folder to Content Desk's (once), leaving a link behind for anything that still
+/// uses the old path.
+fn migrate_from_writing_desk(old: &Path, new: &Path) {
+    let is_real_dir = fs::symlink_metadata(old).map(|m| m.is_dir()).unwrap_or(false);
+    if new.exists() || !is_real_dir {
+        return;
+    }
+    if fs::rename(old, new).is_ok() {
+        let _ = std::os::unix::fs::symlink(new, old);
+    }
 }
 
 /// Write to a temp file in the same folder, then rename: a crash never leaves a half-written file.

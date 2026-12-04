@@ -1,12 +1,12 @@
 [package]
-name = "writing-desk-app"
-description = "Writing Desk: a quiet macOS writing desk (Rust + system WebView)"
+name = "content-desk-app"
+description = "Content Desk: write, record and (soon) edit (Rust + system WebView)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "writing-desk"
+name = "content-desk"
 path = "src/main.rs"
 
 [build-dependencies]

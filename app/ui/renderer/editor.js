@@ -254,9 +254,9 @@ export class Editor {
     sel.addRange(r);
   }
 
-  focusStart() { this.root.focus(); this.setCaret(0, 0); }
+  focusStart() { this.root.focus({ preventScroll: true }); this.setCaret(0, 0); }
   focusEnd() {
-    this.root.focus();
+    this.root.focus({ preventScroll: true });
     const last = this.root.children.length - 1;
     this.setCaret(last, Infinity);
   }
@@ -449,7 +449,7 @@ export class Editor {
     const forms = clipboardForms(blocks, { imageSrc: (b) => this.opts.images.dataURL(b.hash) });
     e.clipboardData.setData('text/plain', this.opts.mode() === 'youtube' ? plainCopy(serializeBlocks(blocks)) : forms.plain);
     e.clipboardData.setData('text/html', forms.html);
-    e.clipboardData.setData('application/x-writing-desk', serializeBlocks(blocks));
+    e.clipboardData.setData('application/x-content-desk', serializeBlocks(blocks));
     if (kind === 'cut' && !this.readOnly) { document.execCommand('delete'); this.hydrate(); this._emit(); }
   }
 
@@ -457,7 +457,7 @@ export class Editor {
     if (this.readOnly) return;
     const dt = e.clipboardData;
     e.preventDefault();
-    const own = dt.getData('application/x-writing-desk');
+    const own = dt.getData('application/x-content-desk');
     if (own) { this.insertBlocks(parseBody(own)); return; }
     const html = dt.getData('text/html');
     const text = dt.getData('text/plain');

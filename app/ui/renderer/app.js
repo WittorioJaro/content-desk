@@ -3,6 +3,7 @@ import { seedFrom, renderCover, STYLES, RATIO, YT_RATIO, EXPORT_W, YT_EXPORT_W }
 import * as A from './acc.js';
 import { Editor } from './editor.js';
 import { parseBody, plainText, clipboardForms, plainCopy, mimeOf } from '../shared/doc.mjs';
+import { record } from './record.js';
 
 const $ = (s) => document.querySelector(s);
 const desk = window.desk;
@@ -177,7 +178,8 @@ function updatePieceMeta(text = editor.getText()) {
   const n = A.wordCount(text);
   el.pieceWords.textContent = plural(n, 'word');
   const mins = Math.round(n / 230);
-  el.pieceRead.textContent = mins < 1 ? 'under a minute' : `${mins} min read`;
+  // An article reads; a script is spoken (about 150 words a minute).
+  el.pieceRead.textContent = isYT() ? (videoLength(n) || 'no script yet') : mins < 1 ? 'under a minute' : `${mins} min read`;
 }
 
 // Near the end of the piece, keep the line you're writing in the upper part of the window.
@@ -265,13 +267,37 @@ addEventListener('mousemove', (e) => {
   if (Math.hypot(e.clientX - mouseAnchor.x, e.clientY - mouseAnchor.y) > 12) el.body.classList.remove('writing');
 });
 
-function switchTo(id, { focus = true, mode = null } = {}) {
+let pendingSwitch = null;
+// Where you were in the Write step (caret and scroll), so coming back to it never moves the page.
+let savedFocus = null;
+function rememberWriting() {
+  const a = document.activeElement;
+  const sel = getSelection();
+  if (a === el.title) savedFocus = { el: el.title, start: el.title.selectionStart, end: el.title.selectionEnd };
+  else if (el.text.contains(a) && sel.rangeCount) savedFocus = { el: el.text, range: sel.getRangeAt(0).cloneRange() };
+  else savedFocus = null;
+  if (savedFocus) a.blur();
+}
+function restoreWriting() {
+  const f = savedFocus;
+  savedFocus = null;
+  if (!f || !f.el.isConnected) return;
+  const top = el.scroller.scrollTop;
+  f.el.focus({ preventScroll: true });
+  if (f.range && el.text.contains(f.range.startContainer)) { const s = getSelection(); s.removeAllRanges(); s.addRange(f.range); }
+  else if (f.el === el.title) el.title.setSelectionRange(f.start, f.end);
+  el.scroller.scrollTop = top;
+}
+function switchTo(id, { focus = true, mode = null, instant = true } = {}) {
+  pendingSwitch = id;
   const leaving = article();
   if (leaving && createdHere.has(leaving.id) && isEmptyPiece(leaving) && leaving.id !== id) {
     op('deleteArticle', leaving.id);
   }
-  el.page.classList.add('leaving');
-  setTimeout(() => {
+  savedFocus = null;
+  if (!instant) el.page.classList.add('leaving');
+  const land = () => {
+    pendingSwitch = null;
     currentId = id;
     store.set('current', id);
     const target = article();
@@ -285,25 +311,30 @@ function switchTo(id, { focus = true, mode = null } = {}) {
       applyModeUI();
     }
     fillEditor();
+    renderProjectName();
+    if (step === 'record' && !home) record.enter(id);
     el.scroller.scrollTop = 0;
     el.page.classList.remove('leaving');
-    el.page.classList.add('entering');
-    requestAnimationFrame(() => requestAnimationFrame(() => el.page.classList.remove('entering')));
+    if (!instant) {
+      el.page.classList.add('entering');
+      requestAnimationFrame(() => requestAnimationFrame(() => el.page.classList.remove('entering')));
+    }
     if (focus) {
       const d = draftOf(article());
-      if (!d.title) el.title.focus(); else editor.focusStart();
+      if (!d.title) el.title.focus({ preventScroll: true }); else editor.focusStart();
     }
     renderArticles();
-  }, 180);
+  };
+  if (instant) land(); else setTimeout(land, 180);
 }
 
 async function newPiece() {
   closeAll();
   const a = article();
-  if (a && isEmptyPiece(a)) { el.title.focus(); return; }
+  if (a && isEmptyPiece(a)) { if (home) showHome(false, { step: 'write' }); el.title.focus({ preventScroll: true }); return; }
   if (!snap.writable) return;
   const id = await op('newArticle');
-  if (id) { createdHere.add(id); switchTo(id); }
+  if (id) { createdHere.add(id); switchTo(id); showHome(false, { step: 'write' }); }
 }
 
 // ---------- Momentum (goal line, chip, celebration) ----------
@@ -461,9 +492,18 @@ function libThumb(a, mode) {
   box.className = `a-thumb${isYT(mode) ? ' yt' : ''}`;
   if (!sel) { box.classList.add('none'); box.title = `No ${isYT(mode) ? 'thumbnail' : 'cover'} yet`; return box; }
   const key = `${mode}:${choiceKey(sel)}`;
+  // The whole cover, uncropped, over a blurred copy of itself (cards are all one shape; covers aren't).
+  const show = (c) => {
+    const bg = document.createElement('canvas');
+    bg.className = 'a-thumb-bg';
+    bg.width = 48; bg.height = Math.max(1, Math.round((48 * c.height) / c.width));
+    bg.getContext('2d').drawImage(c, 0, 0, bg.width, bg.height);
+    box.prepend(bg);
+    box.append(c);
+  };
   const cached = thumbs.get(key);
-  if (cached) box.append(cached);
-  else renderChoice(sel, 360, mode).then((c) => { thumbs.set(key, c); if (thumbs.size > 80) thumbs.delete(thumbs.keys().next().value); box.append(c); }).catch(() => box.classList.add('none'));
+  if (cached) show(cached);
+  else renderChoice(sel, 720, mode).then((c) => { thumbs.set(key, c); if (thumbs.size > 80) thumbs.delete(thumbs.keys().next().value); show(c); }).catch(() => box.classList.add('none'));
   box.title = `Drag into ${isYT(mode) ? 'YouTube' : 'X'}, or click Copy`;
   const copy = document.createElement('button');
   copy.className = 'thumb-copy';
@@ -507,6 +547,25 @@ const TRASH = '<svg viewBox="0 0 24 24"><path d="M5 7h14M10 7V5h4v2M7 7l1 12h8l1
 const CHECK = '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M8.5 12.2l2.4 2.4 4.6-4.9"/></svg>';
 const REOPEN = '<svg viewBox="0 0 24 24"><path d="M5 12a7 7 0 1 0 2.1-5"/><path d="M5 4v4h4"/></svg>';
 
+/** Spoken length of a script: about 150 words a minute. */
+const SPOKEN_WPM = 150;
+function videoLength(words) {
+  if (!words) return '';
+  const secs = (words / SPOKEN_WPM) * 60;
+  if (secs < 60) return `~${Math.max(10, Math.round(secs / 10) * 10)} s video`;
+  const mins = secs / 60;
+  return `~${mins < 10 ? Math.round(mins * 2) / 2 : Math.round(mins)} min video`;
+}
+/** The words a project's video would be: its YouTube script if it has one, else the article. */
+function scriptWords(a) {
+  const yt = a.youtube && plainText(a.youtube.body).trim() ? a.youtube.body : '';
+  return A.wordCount(yt || a.body);
+}
+
+// Selecting projects (the Select button on the Projects page): pick several, then mark posted or delete.
+const selection = new Set();
+let selecting = false;
+
 function libRow(a, i, prev, settled) {
   const mode = lib.kind === 'youtube' || (lib.kind === 'all' && !hasX(a)) ? 'youtube' : 'x';
   const d = lib.kind === 'all' ? displayDraft(a) : draftOf(a, mode);
@@ -514,6 +573,7 @@ function libRow(a, i, prev, settled) {
   li.dataset.id = a.id;
   if (settled) li.classList.add('settled');
   if (a.id === currentId) li.classList.add('active');
+  if (selection.has(a.id)) li.classList.add('selected');
   if (!prev.has(a.id)) { li.classList.add('enter'); li.style.animationDelay = `${Math.min(i, 12) * 28}ms`; }
   const text = document.createElement('div');
   text.className = 'a-text';
@@ -525,64 +585,96 @@ function libRow(a, i, prev, settled) {
   snip.textContent = plainText(d.body).trim().slice(0, 220) || ' ';
   const meta = document.createElement('div');
   meta.className = 'a-meta';
-  const when = document.createElement('span');
   const postedAt = settled ? Math.max(...shownFormats(a).map((k) => a.posted[k])) : null;
-  when.textContent = settled ? `Posted ${relDay(postedAt)}` : `${relDay(a.updated)} · ${plural(A.wordCount(d.body), 'word')}`;
-  meta.append(when);
-  const fm = shownFormats(a);
-  if (fm.length > 1 && !settled) for (const m of fm) meta.append(postedPill(a, m)); // settled = all posted already
-  else if (lib.kind === 'all' && hasYT(a)) { const tag = document.createElement('span'); tag.className = 'a-tag'; tag.textContent = 'YouTube'; meta.append(tag); }
+  const bits = [settled ? `Posted ${relDay(postedAt)}` : relDay(a.updated), plural(A.wordCount(d.body), 'word')];
+  const vid = videoLength(scriptWords(a));
+  if (vid) bits.push(vid);
+  for (const [k, b] of bits.entries()) {
+    if (k) { const dot = document.createElement('span'); dot.className = 'dot'; dot.textContent = '·'; meta.append(dot); }
+    const sp = document.createElement('span'); sp.textContent = b; meta.append(sp);
+  }
   text.append(title, snip, meta);
 
+  // One button: posted (everywhere it's in view) or not.
+  const acts = document.createElement('div');
+  acts.className = 'a-acts';
   const done = document.createElement('button');
   done.className = `settle${settled ? ' undo' : ''}`;
   done.innerHTML = `${settled ? REOPEN : CHECK}<span>${settled ? 'Not posted' : 'Mark posted'}</span>`;
-  done.title = settled ? 'Not posted after all: back to your list'
-    : fm.length > 1 ? 'Posted on X and YouTube: settle it' : `Posted on ${fm[0] === 'youtube' ? 'YouTube' : 'X'}: settle it`;
+  done.title = settled ? 'Not posted after all: back to your list' : 'It’s live: settle it';
   done.addEventListener('click', (e) => {
     e.stopPropagation();
     if (!settled) field.puff({ ...center(done), count: 18, spread: 60 });
-    li.animate([{ height: `${li.offsetHeight}px`, opacity: 1 }, { height: '0px', opacity: 0, paddingTop: '0px', paddingBottom: '0px' }],
-      { duration: 320, easing: 'cubic-bezier(.32,.72,0,1)', fill: 'forwards' });
-    setTimeout(async () => { await settle(a, !settled); renderArticles(); }, 300);
+    li.animate([{ opacity: 1, transform: 'none' }, { opacity: 0, transform: 'scale(.97)' }], { duration: 280, easing: 'cubic-bezier(.32,.72,0,1)', fill: 'forwards' });
+    setTimeout(async () => { await settle(a, !settled); renderArticles(); }, 260);
   });
-  meta.append(done);
-  const acts = document.createElement('div');
-  acts.className = 'a-acts';
-  const del = document.createElement('button');
-  del.className = 'icon small del';
-  del.title = 'Delete';
-  del.innerHTML = TRASH;
-  del.addEventListener('click', (e) => {
-    e.stopPropagation();
-    if (!del.classList.contains('confirm')) {
-      del.classList.add('confirm'); del.textContent = 'Delete?';
-      setTimeout(() => { if (del.isConnected) { del.classList.remove('confirm'); del.innerHTML = TRASH; } }, 3000);
+  acts.append(done);
+  const check = document.createElement('span');
+  check.className = 'a-check';
+  check.innerHTML = '<svg viewBox="0 0 24 24"><path d="M6 12.5l4 4 8-9"/></svg>';
+  const thumb = libThumb(a, mode);
+  thumb.append(check);
+  li.append(thumb, text, acts);
+  li.addEventListener('click', () => {
+    if (selecting) {
+      if (selection.has(a.id)) selection.delete(a.id); else selection.add(a.id);
+      li.classList.toggle('selected', selection.has(a.id));
+      renderSelectBar();
       return;
     }
-    li.animate([{ opacity: 1, transform: 'none' }, { opacity: 0, transform: 'translateX(-24px)' }], { duration: 260, easing: 'ease-in', fill: 'forwards' });
-    setTimeout(async () => {
-      await op('deleteArticle', a.id);
-      if (a.id === currentId) {
-        const next = [...snap.state.articles].sort((x, y) => y.updated - x.updated)[0];
-        currentId = null;
-        if (next) switchTo(next.id, { focus: false }); else { fillEditor(); renderArticles(); }
-      } else renderArticles();
-    }, 240);
-  });
-  acts.append(del);
-  li.append(libThumb(a, mode), text, acts);
-  li.addEventListener('click', () => {
     closeAll();
     const want = lib.kind === 'all' ? null : mode;
-    if (a.id !== currentId) switchTo(a.id, { mode: want });
+    if (a.id !== currentId) switchTo(a.id, { mode: want, focus: step === 'write', instant: true });
     else if (want && want !== currentMode) setMode(want);
+    showHome(false);
   });
   return li;
 }
 
+function setSelecting(on) {
+  selecting = on;
+  selection.clear();
+  el.body.classList.toggle('selecting', on);
+  $('#home-select').textContent = on ? 'Done' : 'Select';
+  el.list.querySelectorAll('li.selected').forEach((li) => li.classList.remove('selected'));
+  renderSelectBar();
+}
+function renderSelectBar() {
+  const bar = $('#select-bar');
+  bar.classList.toggle('show', selecting);
+  const n = selection.size;
+  $('#sel-count').textContent = n ? `${plural(n, 'project')} selected` : 'Select projects';
+  const del = $('#sel-delete');
+  del.disabled = $('#sel-posted').disabled = !n;
+  del.classList.remove('confirm');
+  del.textContent = 'Delete';
+}
+$('#home-select').addEventListener('click', () => setSelecting(!selecting));
+$('#sel-cancel').addEventListener('click', () => setSelecting(false));
+$('#sel-posted').addEventListener('click', async () => {
+  for (const id of [...selection]) { const a = article(id); if (a && !isSettled(a)) await settle(a, true); }
+  setSelecting(false);
+  renderArticles();
+});
+$('#sel-delete').addEventListener('click', async () => {
+  const del = $('#sel-delete');
+  if (!del.classList.contains('confirm')) {
+    del.classList.add('confirm');
+    del.textContent = `Delete ${plural(selection.size, 'project')}?`;
+    setTimeout(() => { if (del.classList.contains('confirm')) renderSelectBar(); }, 4000);
+    return;
+  }
+  const ids = [...selection];
+  for (const id of ids) await op('deleteArticle', id);
+  if (ids.includes(currentId)) { currentId = null; fillEditor(); }
+  toast(`Deleted ${plural(ids.length, 'project')}. Their folders on this Mac are kept.`);
+  setSelecting(false);
+  renderArticles();
+});
+
 function renderArticles() {
-  if (!el.drawerA.classList.contains('open')) return;
+  if (!home) return;
+  renderHomeHead();
   const q = el.filter.value.trim().toLowerCase();
   renderLibKinds(q);
   const items = [...snap.state.articles].filter((a) => libSearch(a, q) && shownFormats(a).length);
@@ -1348,8 +1440,83 @@ $('#sync-on').addEventListener('click', async () => {
 $('#sync-off').addEventListener('click', async () => { const r = await desk.setSync({ serverURL: el.syncUrl.value, enabled: false }); if (r.ok) renderSync(r.sync); });
 $('#sync-now').addEventListener('click', async () => renderSync(await desk.syncNow()));
 
+// ---------- Steps: 1 Write · 2 Record · 3 Edit ----------
+// Every piece is a project that moves through three steps. Write is the desk (article, script, covers);
+// Record is the camera and mic (record.js); Edit & export comes later.
+const STEPS = ['write', 'record', 'edit'];
+let step = STEPS.includes(store.get('step', 'write')) ? store.get('step', 'write') : 'write';
+function projectTitle(a = article()) {
+  if (!a) return '';
+  return a.title.trim() || a.youtube?.title?.trim() || 'Untitled project';
+}
+function renderProjectName() {
+  $('#project-name').textContent = step === 'write' ? '' : projectTitle();
+}
+async function setStep(next, { initial = false } = {}) {
+  if (!STEPS.includes(next)) return;
+  if (home && !initial) { showHome(false, { step: next }); return; }
+  if (next === step && !initial) return;
+  const prev = step;
+  step = next;
+  store.set('step', step);
+  closeAll();
+  el.body.classList.remove('writing');
+  if (prev === 'write' && step !== 'write') rememberWriting();
+  for (const k of STEPS) el.body.classList.toggle(`step-${k}`, k === step);
+  document.querySelectorAll('#steps .step').forEach((b, i) => {
+    b.classList.toggle('active', b.dataset.step === step);
+    b.setAttribute('aria-selected', String(b.dataset.step === step));
+    if (b.dataset.step === step) $('#steps').style.setProperty('--i', i);
+  });
+  renderProjectName();
+  if (prev === 'record' && step !== 'record') record.leave();
+  if (step === 'record' && !home) {
+    if (!snap.writable) { toast('Editing is off, so recording is too.', 'error'); return; }
+    if (pendingSwitch) return; // switchTo opens the project in the recorder once it lands
+    const id = await ensureArticle();
+    if (step === 'record' && !home && id) record.enter(id);
+  }
+  if (step === 'write' && !home && !initial) restoreWriting();
+}
+document.querySelectorAll('#steps .step').forEach((b) => b.addEventListener('click', () => setStep(b.dataset.step)));
+$('#project-name').addEventListener('click', () => currentId && desk.revealProject(currentId));
+$('#ev-folder').addEventListener('click', async () => { const id = await ensureArticle(); if (id) desk.revealProject(id); });
+record.onChange(() => $('#steps').classList.toggle('recording', record.recording));
+desk.onProject(({ id, folder }) => { if (id === currentId) record.setFolder(folder); });
+
+// ---------- Projects: the home page (and the page Content Desk opens on) ----------
+let home = true;
+function renderHomeHead() {
+  const all = snap.state.articles;
+  const open = all.filter((a) => !isSettled(a, 'all')).length;
+  $('#home-sub').textContent = !all.length ? 'Start your first project: write it, record it, then edit and export.'
+    : `${plural(open, 'project')} in progress${all.length > open ? ` · ${all.length - open} posted` : ''}`;
+}
+function showHome(on, { step: want } = {}) {
+  if (on && !home) record.leave();
+  if (!on && selecting) setSelecting(false);
+  if (on && !home && step === 'write') rememberWriting();
+  home = on;
+  el.body.classList.toggle('home', on);
+  closeOverlays();
+  el.drawerP.classList.remove('open');
+  el.body.classList.remove('drawer-open', 'writing');
+  $('#btn-articles').classList.toggle('on', on);
+  if (on) {
+    if (document.activeElement && document.activeElement !== el.filter) document.activeElement.blur();
+    el.list.innerHTML = '';
+    renderArticles();
+    return;
+  }
+  const before = step;
+  setStep(want || step, { initial: true });
+  if (step === 'write' && before === 'write') restoreWriting();
+}
+$('#home-new').addEventListener('click', newPiece);
+
 // ---------- Drawers & overlays ----------
 function openDrawer(which) {
+  if (which === 'articles') { showHome(!home || !article()); return; }
   const d = which === 'articles' ? el.drawerA : el.drawerP;
   const other = which === 'articles' ? el.drawerP : el.drawerA;
   closeOverlays();
@@ -1406,7 +1573,6 @@ $('#scrim').addEventListener('click', closeDrawers);
 $('#btn-articles').addEventListener('click', () => openDrawer('articles'));
 $('#btn-sparks').addEventListener('click', () => openDrawer('sparks'));
 $('#btn-new').addEventListener('click', newPiece);
-$('#btn-new-2').addEventListener('click', newPiece);
 $('#btn-covers').addEventListener('click', () => openOverlay('covers'));
 $('#btn-sync').addEventListener('click', () => openOverlay('sync'));
 $('#momentum-chip').addEventListener('click', () => openOverlay('momentum'));
@@ -1417,6 +1583,8 @@ addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     if ($('#lightbox').classList.contains('open')) $('#lightbox').classList.remove('open');
     else if (anyOpen()) closeAll();
+    else if (selecting) setSelecting(false);
+    else if (home && article()) showHome(false);
     else el.body.classList.remove('writing');
   }
 });
@@ -1424,8 +1592,8 @@ addEventListener('keydown', (e) => {
 // Peek: rest the pointer on the left edge to reveal your writing.
 let edgeTimer = null;
 addEventListener('mousemove', (e) => {
-  if (e.clientX <= 3 && !anyOpen()) { if (!edgeTimer) edgeTimer = setTimeout(() => openDrawer('articles'), 280); }
-  else { clearTimeout(edgeTimer); edgeTimer = null; }
+  // (The projects list is a page of its own now; nothing peeks in from the edge.)
+  clearTimeout(edgeTimer); edgeTimer = null;
 });
 
 desk.onCommand((c) => {
@@ -1435,11 +1603,15 @@ desk.onCommand((c) => {
      'copy-article': copyArticle, 'copy-title': copyTitle, 'copy-cover': copyCover,
      'format-p': () => blockCommand('p'), 'format-h1': () => blockCommand('h1'), 'format-h2': () => blockCommand('h2'),
      'insert-hr': () => blockCommand('hr'), 'insert-image': () => blockCommand('img'),
-     focus: () => { closeAll(); el.body.classList.toggle('writing'); el.text.focus(); } }[c] || (() => {}))();
+     focus: () => { closeAll(); el.body.classList.toggle('writing'); el.text.focus(); },
+     'step-write': () => setStep('write'), 'step-record': () => setStep('record'), 'step-edit': () => setStep('edit'),
+     'record-toggle': () => (step === 'record' && !home ? record.toggle() : setStep('record')),
+     'show-project': async () => { const id = await ensureArticle(); if (id) desk.revealProject(id); } }[c] || (() => {}))();
 });
 
 // ---------- State from main (sync, inbox) ----------
 function afterChange() {
+  renderProjectName();
   updateMomentum();
   renderArticles();
   renderSparks();
@@ -1524,9 +1696,11 @@ async function boot() {
   coversState = snap.covers;
   $('#btn-covers').classList.toggle('drawing', !!coversState.running);
   renderHero();
+  for (const k of STEPS) el.body.classList.toggle(`step-${k}`, k === step);
+  showHome(true);
   requestAnimationFrame(() => {
     el.body.classList.remove('booting');
-    setTimeout(() => {
+    if (step === 'write' && !home) setTimeout(() => {
       const d = draftOf(article());
       if (article() && !d.title) el.title.focus(); else editor.focusEnd();
     }, 300);
@@ -1535,4 +1709,4 @@ async function boot() {
 boot();
 
 // Exposed for the end-to-end test.
-window.__desk = { editor, copyArticle, copyCover, copyTitle, togglePosted, blockCommand, loadImage, get lib() { return lib; }, get dragReady() { return lastDragFile; }, celebrate, openOverlay, closeAll, switchTo, setMode, useCover, genChoice, showCoverNotice, get coversState() { return coversState; }, get snap() { return snap; }, get currentId() { return currentId; }, get currentMode() { return currentMode; }, seedFrom, renderCover, exportCover, op };
+window.__desk = { record, setStep, showHome, get home() { return home; }, get step() { return step; }, editor, copyArticle, copyCover, copyTitle, togglePosted, blockCommand, loadImage, get lib() { return lib; }, get dragReady() { return lastDragFile; }, celebrate, openOverlay, closeAll, switchTo, setMode, useCover, genChoice, showCoverNotice, get coversState() { return coversState; }, get snap() { return snap; }, get currentId() { return currentId; }, get currentMode() { return currentMode; }, seedFrom, renderCover, exportCover, op };

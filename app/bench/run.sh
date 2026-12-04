@@ -11,7 +11,7 @@ here="$(cd "$(dirname "$0")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
 out="$(mkdir -p "$1" && cd "$1" && pwd)"
 pieces="${2:-200}"
-rust_bin="$repo/app/target/release/writing-desk"
+rust_bin="$repo/app/target/release/content-desk"
 [ -x "$rust_bin" ] || { echo "need a release build (cd app && cargo build --release)"; exit 1; }
 
 template="$out/seed-template"
@@ -29,7 +29,7 @@ descendants() { local p; for p in $(pgrep -P "$1" 2>/dev/null); do echo "$p"; de
 measure_idle() { # <name>
   local name="$1" home; home="$(fresh "idle-$name")"
   local before; before="$(pgrep -f 'com.apple.WebKit' | sort || true)"
-  (run_app "$name" WRITING_DESK_HOME="$home" WD_COVER_DEBOUNCE=600000 >/dev/null 2>&1) &
+  (run_app "$name" CONTENT_DESK_HOME="$home" WD_COVER_DEBOUNCE=600000 >/dev/null 2>&1) &
   local pid=$!
   sleep 20
   local after; after="$(pgrep -f 'com.apple.WebKit' | sort || true)"
@@ -49,7 +49,7 @@ for name in app; do
   echo "== $name: page benchmark"
   home="$(fresh "bench-$name")"
   t0="$(now_ms)"
-  (run_app "$name" WRITING_DESK_HOME="$home" WD_BENCH="$out/$name-bench.json" WD_T0="$t0" WD_COVER_DEBOUNCE=600000 >/dev/null 2>&1) || true
+  (run_app "$name" CONTENT_DESK_HOME="$home" WD_BENCH="$out/$name-bench.json" WD_T0="$t0" WD_COVER_DEBOUNCE=600000 >/dev/null 2>&1) || true
   cat "$out/$name-bench.json"; echo
   echo "== $name: idle memory and CPU"
   measure_idle "$name"

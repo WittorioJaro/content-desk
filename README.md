@@ -1,6 +1,8 @@
-# Writing Desk
+# Content Desk
 
-A quiet macOS writing desk: a large empty page, a daily goal, a streak that keeps you going, a Sparks panel of things to write about, and offline 5:2 cover art. Built with Rust on the system WebKit view ([Tauri](https://tauri.app)): a 15 MB app that idles at 0% CPU. Everything stays on your own Macs; the optional sync goes only to your own server over Tailscale.
+A content studio for one person, in three steps per **project**: **1 Write** (the writing desk below: X article, YouTube script, covers), **2 Record** (your iPhone as the camera over USB, your mic on the Mac, synced and transcribed takes; see [Record](#2-record)) and **3 Edit & export** (next). It opens on **Projects**, a page of everything you're working on. Every project has its own folder on the Mac (`~/Movies/Content Desk/<title>/`) holding its drafts as Markdown, its images and its recordings. Content Desk was called Writing Desk; your data and sync carry over.
+
+**Step 1, Write.** A quiet writing desk: a large empty page, a daily goal, a streak that keeps you going, a Sparks panel of things to write about, and offline 5:2 cover art. Built with Rust on the system WebKit view ([Tauri](https://tauri.app)): a 15 MB app that idles at 0% CPU. Everything stays on your own Macs; the optional sync goes only to your own server over Tailscale.
 
 - **The page**: title and body in a big serif on an empty canvas. Start typing and everything else fades away; move the mouse to bring it back. Autosaved as you type. You write all article text: the app never generates or suggests any.
   - **Headings, subheadings, dividers, images**: the **+** beside the line you're on, the **Format** menu (⌥⌘1 heading, ⌥⌘2 subheading, ⌥⌘0 body text, ⌥⌘− divider, ⌥⌘I image), or Markdown-style: type `#` or `##` and a space, or `---` and Return. Paste or drop images anywhere in the text; hover one to copy or remove it, or drag it out. Pasting from Google Docs, Notion and the like keeps headings, dividers, paragraphs and embedded images, and drops fonts and colors. ⌘Z undoes all of it.
@@ -14,19 +16,33 @@ A quiet macOS writing desk: a large empty page, a daily goal, a streak that keep
 - **Covers** (**⌘K**): every cover is exactly **5:2** and has no text. Pick one with **Use as cover** and it sits at the top of the piece, above the title. To use it, there's no export step: hover the cover and click **Copy** (⌥⌘C) to put the full-size image on the clipboard, or just **drag it** into X's upload box. The same works on every card in the Covers panel and on the thumbnails in Your writing. Dragging hands over a file rendered into a temporary folder, so nothing piles up on your Desktop. **Save as PNG…** in the full-size view still saves 3000×1200 if you want a file.
   - **Suggested by Codex**: once a piece has a title and about 60 words, and you pause writing, the app asks your own Codex CLI to paint three cover images for it with Codex's built-in image generation (no API key needed), in the background. The three run in parallel, one per art direction (bold geometric, atmospheric scene, symbolic object), and each appears as soon as it's done, usually within 30–40 s. When they're ready, a small notice slides down from the top; click it to see them. It suggests again when the title changes or the piece grows by ~200 words, and **Suggest again** does it on demand. Turn it off with the switch at the bottom of the Covers panel.
   - **Drawn from your words**: six offline styles (Bloom, Horizon, Orbit, Rhythm, Mosaic, Waves) built from the piece's keywords and sentence rhythm. **Shuffle** gives new compositions from the same words.
-- **Your writing** (**⌘O**, or rest the pointer on the left edge): your open pieces, newest first, with their covers, search and delete. Filter by **All / Articles / Videos** (counts are open pieces). Once a piece is posted it **settles**: it leaves the list and waits under a collapsed **Settled** group at the bottom (searching looks there too). Settle a piece with **Mark posted** on its row; **Not posted** on a settled row brings it back. A piece with both an article and a video settles once both are posted, and each version can be marked on its own; under **Articles** or **Videos** only that version counts. Choosing **Videos** opens pieces in YouTube mode. **⌘N** starts a new piece.
+- **Projects** (the page it opens on; **⌘O** or the house icon): your open projects, newest first, as cards with their covers, word count and an estimated video length (~150 spoken words a minute, from the YouTube script if there is one). Search, and filter by **All / Articles / Videos**. Hover a card for **Mark posted**: a posted project **settles** under a collapsed **Settled** group at the bottom (**Not posted** brings it back). **Select** picks several to mark posted or delete (their folders stay on disk). Clicking a card opens the project in the step you last used. **⌘N** starts a new project; **⌘1 / ⌘2 / ⌘3** switch steps.
+
+## 2. Record
+
+The iPhone is the camera (the **TetherCam** app, `recorder/iOS`), your microphone (e.g. a DJI Mic 2 receiver) records on the Mac, and they're tied together with a USB cable (never Wi-Fi):
+
+- **Live preview** with tap-to-focus/meter, a rule-of-thirds grid and a **level**: a horizon line for roll that slides with tilt, and a yaw marker at the top (press **Set straight** once, square to your subject). It's white, and green when you're straight.
+- **Camera controls**: frame rate, codec (HEVC, H.264, ProRes), SDR/HLG/Apple Log, bitrate, stabilization, lenses, and ISO, shutter, EV, white balance, tint, focus and zoom (click for controls, scroll to adjust); exposure and white balance lock for each take.
+- **⌘R** records. The iPhone writes the 4K file itself; afterwards it's copied over USB and your Mac audio is aligned to it by cross-correlating against the phone's own mic (offset *and* clock drift), then muxed in without re-encoding.
+- **Live transcript** on the Mac (Apple's on-device speech models), split at pauses; snap your fingers after a mistake to mark it ✂. Each take gets a transcript (`.md`, `.json`, `.srt`) timed to the final video.
+- Takes go into the project folder: `Recordings/TAKE_yyyyMMdd_HHmmss/` with the final `.mov`, the untouched iPhone file and Mac audio, the sync report and the transcript.
+
+The recording engine is a Swift helper inside the app (`recorder/Engine`, run by `app/desktop/src/recorder.rs`), since Apple's capture, speech and muxing frameworks have no Rust equivalent. It needs macOS 26.
+
+**TetherCam signs and installs itself.** A free Apple developer account signs apps for 7 days, so when the iPhone is plugged in Content Desk checks TetherCam, re-signs it with `xcodebuild -allowProvisioningUpdates` when it has under 48 h left, installs it with `devicectl` and opens it. For that, the Mac that records needs **Xcode** with your Apple ID under **Xcode › Settings › Accounts**, and this checkout must stay where it was built from (the app finds `recorder/` there). Log: `~/Library/Logs/Content Desk/installer.log`. Your team ID is in `recorder/project.yml`.
 
 ## Install on a Mac
 
 ```sh
 git clone https://github.com/WittorioJaro/writing-desk.git
 cd writing-desk
-make install      # needs Rust (https://rustup.rs); builds "Writing Desk.app" and copies it to /Applications
+make install      # needs Rust (https://rustup.rs) and Xcode's command-line tools; builds "Content Desk.app" into /Applications
 ```
 
-The app is ad-hoc signed, not notarized. If macOS blocks the first launch, right-click it in Applications and choose **Open**. The build is for Apple silicon.
+The app is signed with your "Apple Development" certificate if you have one (so macOS remembers the microphone permission), ad-hoc otherwise; it isn't notarized. If macOS blocks the first launch, right-click it in Applications and choose **Open**. The build is for Apple silicon.
 
-Each Mac keeps its own copy in `~/Library/Application Support/WritingDesk/`. To share it between Macs, turn on [sync](#sync-between-macs-over-tailscale).
+Each Mac keeps its own copy in `~/Library/Application Support/ContentDesk/` (moved there from `WritingDesk/` on first launch, with a link left behind). To share it between Macs, turn on [sync](#sync-between-macs-over-tailscale).
 
 ## Sync between Macs (over Tailscale)
 
@@ -68,26 +84,26 @@ The app uses plain HTTP to reach the server; the traffic is encrypted by Tailsca
 
 ## Use with AI agents (MCP & CLI)
 
-Writing Desk includes a built-in, zero-dependency **MCP server** and **CLI** so agents (Claude Code, Codex, Cursor, etc.) can query your workspace, deliver sparks and learn from your ratings, draft posts with titles, structured bodies, covers, and images, and sync changes.
+Content Desk includes a built-in, zero-dependency **MCP server** and **CLI** so agents (Claude Code, Codex, Cursor, etc.) can query your workspace, deliver sparks and learn from your ratings, draft posts with titles, structured bodies, covers, and images, and sync changes.
 
-- **Live updates**: when Writing Desk is open, it exposes an authenticated loopback bridge (`127.0.0.1`, token in `bridge.json` with `0600` permissions). Tool calls update the open window in real time and trigger Tailscale sync. When the app is closed, tools read and write `state.json` / `covers.json` directly with file locking.
+- **Live updates**: when Content Desk is open, it exposes an authenticated loopback bridge (`127.0.0.1`, token in `bridge.json` with `0600` permissions). Tool calls update the open window in real time and trigger Tailscale sync. When the app is closed, tools read and write `state.json` / `covers.json` directly with file locking.
 - **Streak protection**: agent-written drafts default to `count_toward_goal: false` so AI text doesn't inflate your personal writing streak unless explicitly requested.
 
 **Install the CLI & print MCP config:**
 
 ```sh
-make install-cli            # installs ~/.local/bin/writing-desk and writing-desk-mcp
-writing-desk setup          # prints copy-paste commands for Claude Code, Codex, and JSON clients
+make install-cli            # installs ~/.local/bin/content-desk and content-desk-mcp
+content-desk setup          # prints copy-paste commands for Claude Code, Codex, and JSON clients
 ```
 
 Or connect directly without installing anything: the CLI ships inside the app.
 
 ```sh
-claude mcp add writing-desk -- "/Applications/Writing Desk.app/Contents/MacOS/writing-desk-cli" mcp
-codex  mcp add writing-desk -- "/Applications/Writing Desk.app/Contents/MacOS/writing-desk-cli" mcp
+claude mcp add content-desk -- "/Applications/Content Desk.app/Contents/MacOS/content-desk-cli" mcp
+codex  mcp add content-desk -- "/Applications/Content Desk.app/Contents/MacOS/content-desk-cli" mcp
 ```
 
-**Available tools** (`writing-desk tools` for full descriptions, `writing-desk tools --json` for schemas):
+**Available tools** (`content-desk tools` for full descriptions, `content-desk tools --json` for schemas):
 
 | Area | Tools |
 |---|---|
@@ -101,8 +117,8 @@ For agents delivering sparks, [`agents/writing-desk-sparks/SKILL.md`](agents/wri
 Shell-only agents can call any tool directly:
 
 ```sh
-writing-desk call create_piece '{"title":"Why streaks fail","body":"# Week Two\n\nKeep the bar low.","cover":{"style":"Horizon"},"open":true}'
-writing-desk call list_pieces '{"status":"open"}'
+content-desk call create_piece '{"title":"Why streaks fail","body":"# Week Two\n\nKeep the bar low.","cover":{"style":"Horizon"},"open":true}'
+content-desk call list_pieces '{"status":"open"}'
 ```
 
 ## Build & test
@@ -110,9 +126,9 @@ writing-desk call list_pieces '{"status":"open"}'
 ```sh
 make test         # app tests (Rust core + a differential test against the reference JS model, needs node), server checks
 make run          # run the app from source
-make app          # build app/target/bundle/Writing Desk.app
+make app          # build app/target/bundle/Content Desk.app
 make install      # build and install to /Applications
-make install-cli  # install writing-desk & writing-desk-mcp launchers to ~/.local/bin
+make install-cli  # install content-desk & content-desk-mcp launchers to ~/.local/bin
 make shots        # screenshots of every view from a seeded workspace, in /tmp/wd-shots
 make bench        # benchmark a release build on a 200-piece workspace
 ```
@@ -121,7 +137,7 @@ Layout: `app/` is the app (see [app/README.md](app/README.md)): `core/` is every
 
 ## Data paths (all local)
 
-Default root: `~/Library/Application Support/WritingDesk/`. Set `WRITING_DESK_HOME=/some/dir` to override it (useful for testing).
+Default root: `~/Library/Application Support/ContentDesk/`. Set `CONTENT_DESK_HOME=/some/dir` to override it (useful for testing).
 
 | Path | What |
 |---|---|
@@ -149,7 +165,7 @@ One note per line; each lands in the Sparks backlog as your own note. Leading `-
 
 ## If saved data can't be loaded
 
-If `state.json` exists but can't be read (for example, it's corrupted or was edited by hand), Writing Desk opens **read-only**: a red banner shows the error, editing is disabled, and nothing is written. The startup inbox import and sync are paused too. The file is left exactly as it was. To recover, fix `state.json` or move it aside (use **Show in Finder** on the banner), then relaunch. If there's no `state.json` at all, that's treated as a normal first launch.
+If `state.json` exists but can't be read (for example, it's corrupted or was edited by hand), Content Desk opens **read-only**: a red banner shows the error, editing is disabled, and nothing is written. The startup inbox import and sync are paused too. The file is left exactly as it was. To recover, fix `state.json` or move it aside (use **Show in Finder** on the banner), then relaunch. If there's no `state.json` at all, that's treated as a normal first launch.
 
 ## Notes
 

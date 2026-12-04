@@ -1,4 +1,8 @@
-//! Writing Desk: the desktop shell, on Tauri.
+//! Content Desk: the desktop shell, on Tauri.
+//!
+//! Each piece is a *project* that goes through three steps: Write (the writing desk: article, YouTube script,
+//! covers), Record (an iPhone over USB plus your mic on this Mac, see recorder.rs) and, later, Edit & export.
+//! Every project has its own folder on this Mac (wd_core::projects).
 //!
 //! The window is HTML/CSS/JS (ui/), running in the system WebKit view (no bundled browser). Everything else (state, saving, sync, inbox, covers, agent bridge) is Rust, in
 //! `wd-core`. The window talks to it through the `window.desk` API (ui/renderer/desk.js).
@@ -7,6 +11,7 @@
 
 mod harness;
 mod macos;
+mod recorder;
 
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -23,7 +28,9 @@ use wd_core::covers::LocalChoice;
 use wd_core::desk::{lock, CoverNotify, Desk, Shared};
 use wd_core::model::{self, Mode};
 use wd_core::spark::{self, Rating, Status as SparkStatus};
+use wd_core::projects::{self, Projects};
 use wd_core::{bridge, doc, store, tools};
+use recorder::Recorder;
 
 const SAVE_DELAY: Duration = Duration::from_millis(250);
 const SYNC_DEBOUNCE: Duration = Duration::from_secs(3);
@@ -52,6 +59,9 @@ pub struct Core {
     watcher: Mutex<Option<notify::RecommendedWatcher>>,
     drag_dir: PathBuf,
     icon: PathBuf,
+    projects: Mutex<Projects>,
+    recorder: Arc<Recorder>,
+    touched: Mutex<HashMap<String, u64>>,
 }
 
 type C = Arc<Core>;
@@ -275,6 +285,71 @@ impl Core {
         }));
     }
 
+    // ---- Project folders ---------------------------------------------------------------------------
+
+    /// The project's folder, made now if needed (with its drafts written into it).
+    fn project_folder(&self, id: &str) -> Result<PathBuf, String> {
+        let (title, article, images) = {
+            let d = lock(&self.shared);
+            let a = d.ws.article(id).ok_or("No such project")?.clone();
+            (projects::project_title(&a), a, d.ws.store.images_dir.clone())
+        };
+        let folder = self.projects.lock().unwrap().ensure(id, &title).map_err(|e| e.to_string())?;
+        if let Err(e) = projects::write_drafts(&folder, &article, &images) {
+            eprintln!("project drafts: {e}");
+        }
+        Ok(folder)
+    }
+
+    /// After an edit: once you pause, keep the project's folder named after its title and its drafts current.
+    fn touch_project(self: &C, id: &str) {
+        if self.projects.lock().unwrap().folder(id).is_none() {
+            return;
+        }
+        let token = self.consider_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        self.touched.lock().unwrap().insert(id.to_string(), token);
+        let core = self.clone();
+        let id = id.to_string();
+        tauri::async_runtime::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                if core.touched.lock().unwrap().get(&id) != Some(&token) {
+                    return;
+                }
+                // Never move a folder a take is being written into.
+                if core.recorder.busy() {
+                    continue;
+                }
+                core.touched.lock().unwrap().remove(&id);
+                let (article, images) = {
+                    let d = lock(&core.shared);
+                    match d.ws.article(&id) {
+                        Some(a) => (a.clone(), d.ws.store.images_dir.clone()),
+                        None => return,
+                    }
+                };
+                let old = core.projects.lock().unwrap().folder(&id);
+                let moved = core.projects.lock().unwrap().follow_title(&id, &projects::project_title(&article));
+                match moved {
+                    Ok(Some(new)) => {
+                        if old.is_some() && core.recorder.project() == old {
+                            core.recorder.set_project(Some(new.clone()));
+                        }
+                        let _ = core.app.emit("desk:project", json!({ "id": id, "folder": new }));
+                    }
+                    Ok(None) => {}
+                    Err(e) => eprintln!("project folder: {e}"),
+                }
+                if let Some(folder) = core.projects.lock().unwrap().folder(&id) {
+                    if let Err(e) = projects::write_drafts(&folder, &article, &images) {
+                        eprintln!("project drafts: {e}");
+                    }
+                }
+                return;
+            }
+        });
+    }
+
     // ---- Inbox -------------------------------------------------------------------------------------
 
     fn import_inbox(&self, manual: bool) -> Value {
@@ -388,6 +463,7 @@ fn op(core: State<'_, C>, name: String, args: Vec<Value>) -> Result<Response, St
     let today = model::today();
     let mut consider: Option<Mode> = None;
     let mut forget = false;
+    let touch = matches!(name.as_str(), "setTitle" | "setBody" | "setYoutubeTitle" | "setYoutubeBody");
     let mut d = lock(&core.shared);
     let r: anyhow::Result<(Value, Delta)> = match name.as_str() {
         "newArticle" => d.ws.new_article().map(|id| (json!(id), Delta::Article(id))),
@@ -495,6 +571,12 @@ fn op(core: State<'_, C>, name: String, args: Vec<Value>) -> Result<Response, St
         if let Some(m) = consider {
             core.consider(&id, m);
         }
+        if touch {
+            core.touch_project(&id);
+        }
+        if forget {
+            core.projects.lock().unwrap().forget(&id);
+        }
     }
     Ok(Response::new(json))
 }
@@ -597,6 +679,59 @@ fn open_link(url: String) -> bool {
         Some(u) => std::process::Command::new("/usr/bin/open").arg(u.as_str()).spawn().is_ok(),
         None => false,
     }
+}
+
+// ---- Projects & the Record step -------------------------------------------------------------------------
+
+/// Opens the Record step on a project: makes its folder, starts the recorder and points it there.
+#[tauri::command]
+fn rec_open(core: State<'_, C>, id: String) -> Value {
+    let core = core.inner().clone();
+    let folder = match core.project_folder(&id) {
+        Ok(f) => f,
+        Err(e) => return json!({ "ok": false, "error": e }),
+    };
+    if let Err(e) = core.recorder.ensure() {
+        return json!({ "ok": false, "error": e, "folder": folder });
+    }
+    core.recorder.set_project(Some(folder.clone()));
+    core.recorder.set_visible(true);
+    json!({ "ok": true, "folder": folder, "rec": core.recorder.cached() })
+}
+
+/// Left the Record step: the preview stops and the mic is released (unless a take is recording).
+#[tauri::command]
+fn rec_close(core: State<'_, C>) {
+    core.recorder.set_visible(false);
+}
+
+#[tauri::command]
+fn rec_send(core: State<'_, C>, cmd: Value) {
+    core.recorder.send(cmd);
+}
+
+#[tauri::command]
+fn rec_snapshot(core: State<'_, C>) -> Value {
+    core.recorder.cached()
+}
+
+/// Shows the project's folder in Finder (making it if needed).
+#[tauri::command]
+fn reveal_project(core: State<'_, C>, id: String) -> Value {
+    match core.project_folder(&id) {
+        Ok(f) => {
+            let _ = std::process::Command::new("/usr/bin/open").arg(&f).spawn();
+            json!({ "ok": true, "folder": f })
+        }
+        Err(e) => json!({ "ok": false, "error": e }),
+    }
+}
+
+/// The project's folder if it has one (doesn't make it).
+#[tauri::command]
+fn project_info(core: State<'_, C>, id: String) -> Value {
+    let p = core.projects.lock().unwrap();
+    json!({ "folder": p.folder(&id), "root": p.root() })
 }
 
 #[tauri::command]
@@ -749,8 +884,8 @@ fn start_drag(core: State<'_, C>, window: tauri::WebviewWindow, what: Value) {
 fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     let item = |id: &str, label: &str, accel: Option<&str>| MenuItem::with_id(app, id, label, true, accel);
     let sep = || PredefinedMenuItem::separator(app);
-    let app_menu = Submenu::with_items(app, "Writing Desk", true, &[
-        &PredefinedMenuItem::about(app, Some("About Writing Desk"), None)?,
+    let app_menu = Submenu::with_items(app, "Content Desk", true, &[
+        &PredefinedMenuItem::about(app, Some("About Content Desk"), None)?,
         &sep()?,
         &item("sync", "Sync Settings…", Some("CmdOrCtrl+Comma"))?,
         &sep()?,
@@ -761,7 +896,7 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         &PredefinedMenuItem::quit(app, None)?,
     ])?;
     let file = Submenu::with_items(app, "File", true, &[
-        &item("new", "New Piece", Some("CmdOrCtrl+N"))?,
+        &item("new", "New Project", Some("CmdOrCtrl+N"))?,
         &item("covers", "Generate Covers…", Some("CmdOrCtrl+K"))?,
         &sep()?,
         &item("check-inbox", "Check Inbox", Some("Shift+CmdOrCtrl+I"))?,
@@ -791,8 +926,20 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         &item("insert-hr", "Insert Divider", Some("Alt+CmdOrCtrl+Minus"))?,
         &item("insert-image", "Insert Image…", Some("Alt+CmdOrCtrl+I"))?,
     ])?;
+    let record = Submenu::with_items(app, "Record", true, &[
+        &item("record-toggle", "Record / Stop", Some("CmdOrCtrl+R"))?,
+        &sep()?,
+        &item("show-project", "Show Project Folder", Some("Shift+CmdOrCtrl+F"))?,
+        &sep()?,
+        &item("open-tethercam", "Open TetherCam on iPhone", None)?,
+        &item("reinstall-tethercam", "Re-sign and Reinstall TetherCam", None)?,
+    ])?;
     let view = Submenu::with_items(app, "View", true, &[
-        &item("articles", "Your Writing", Some("CmdOrCtrl+O"))?,
+        &item("step-write", "Write", Some("CmdOrCtrl+Digit1"))?,
+        &item("step-record", "Record", Some("CmdOrCtrl+Digit2"))?,
+        &item("step-edit", "Edit & Export", Some("CmdOrCtrl+Digit3"))?,
+        &sep()?,
+        &item("articles", "Projects", Some("CmdOrCtrl+O"))?,
         &item("prompts", "Sparks", Some("CmdOrCtrl+I"))?,
         &item("momentum", "Momentum", Some("CmdOrCtrl+J"))?,
         &item("focus", "Focus", Some("CmdOrCtrl+Period"))?,
@@ -808,9 +955,9 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         &PredefinedMenuItem::minimize(app, None)?,
         &PredefinedMenuItem::maximize(app, None)?,
         &sep()?,
-        &item("show-window", "Writing Desk", None)?,
+        &item("show-window", "Content Desk", None)?,
     ])?;
-    Menu::with_items(app, &[&app_menu, &file, &edit, &format, &view, &window])
+    Menu::with_items(app, &[&app_menu, &file, &edit, &format, &record, &view, &window])
 }
 
 fn on_menu(app: &AppHandle, id: &str) {
@@ -838,6 +985,16 @@ fn on_menu(app: &AppHandle, id: &str) {
         "zoom-in" => zoom(&|z| z * 1.1),
         "zoom-out" => zoom(&|z| z / 1.1),
         "show-window" => core.focus_window(),
+        "open-tethercam" => {
+            if core.recorder.ensure().is_ok() {
+                core.recorder.send(json!({ "c": "openOnPhone" }));
+            }
+        }
+        "reinstall-tethercam" => {
+            if core.recorder.ensure().is_ok() {
+                core.recorder.send(json!({ "c": "reinstall" }));
+            }
+        }
         other => {
             core.focus_window();
             let _ = app.emit("desk:command", other);
@@ -849,7 +1006,7 @@ fn on_menu(app: &AppHandle, id: &str) {
 
 fn create_window(app: &AppHandle) -> tauri::Result<()> {
     let w = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("renderer/index.html".into()))
-        .title("Writing Desk")
+        .title("Content Desk")
         .inner_size(1280.0, 860.0)
         .min_inner_size(720.0, 520.0)
         .title_bar_style(tauri::TitleBarStyle::Overlay)
@@ -895,6 +1052,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             init, op, check_inbox, open_link, set_sync, sync_now, export_cover, reveal, select_cover, cover_settings, consider_covers, suggest_covers,
             cover_image, read_image, save_image, pick_images, clipboard_write, clipboard_image, drag_prepare, start_drag,
+            rec_open, rec_close, rec_send, rec_snapshot, reveal_project, project_info,
             harness::harness_report
         ])
         // The system serif, for the page's @font-face (the window can't read file: URLs).
@@ -909,6 +1067,23 @@ fn main() {
                 Some(bytes) => b.header("Content-Type", "font/ttf").header("Cache-Control", "max-age=31536000").body(bytes).unwrap(),
                 None => b.status(404).body(Vec::new()).unwrap(),
             }
+        })
+        // The Record step's live preview: the newest JPEG from the iPhone. `?after=<n>` waits (up to 1 s) for a
+        // newer frame than n, so the window pulls frames as fast as it can draw them.
+        .register_asynchronous_uri_scheme_protocol("cdcam", |ctx, req, responder| {
+            let core = ctx.app_handle().state::<C>().inner().clone();
+            let after: u64 = req.uri().query().and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("after="))).and_then(|v| v.parse().ok()).unwrap_or(0);
+            tauri::async_runtime::spawn(async move {
+                let b = tauri::http::Response::builder()
+                    .header("Access-Control-Allow-Origin", "*")
+                    .header("Access-Control-Expose-Headers", "X-Seq")
+                    .header("Cache-Control", "no-store");
+                let r = match core.recorder.next_frame(after).await {
+                    Some((seq, jpeg)) => b.header("Content-Type", "image/jpeg").header("X-Seq", seq.to_string()).body(jpeg.as_ref().clone()),
+                    None => b.status(204).body(Vec::new()),
+                };
+                responder.respond(r.unwrap());
+            });
         })
         .menu(build_menu)
         .on_menu_event(|app, e| on_menu(app, e.id().as_ref()))
@@ -927,9 +1102,10 @@ fn main() {
             // Window first: WebKit starts its processes and loads the page while the workspace loads.
             create_window(&handle)?;
             mark("window created");
-            let drag_dir = std::env::temp_dir().join("Writing Desk drag");
+            let drag_dir = std::env::temp_dir().join("Content Desk drag");
             let _ = std::fs::remove_dir_all(&drag_dir); // covers rendered for earlier drags
-            let desk = Desk::open(store::default_root());
+            let data_root = store::default_root();
+            let desk = Desk::open(data_root.clone());
             mark("workspace loaded");
             let icon = app.path().resource_dir().map(|d| d.join("icon.icns")).unwrap_or_default();
             let core: C = Arc::new(Core {
@@ -949,6 +1125,9 @@ fn main() {
                 watcher: Mutex::new(None),
                 drag_dir,
                 icon,
+                projects: Mutex::new(Projects::load(&data_root)),
+                recorder: Recorder::new(handle.clone()),
+                touched: Mutex::new(HashMap::new()),
             });
             app.manage(core.clone());
 
@@ -995,15 +1174,25 @@ fn main() {
             Ok(())
         })
         .build(tauri::generate_context!())
-        .expect("error while building Writing Desk");
+        .expect("error while building Content Desk");
 
     app.run(|app, event| match event {
         RunEvent::Reopen { .. } => {
             app.state::<C>().focus_window();
         }
+        RunEvent::ExitRequested { api, .. } => {
+            // Quitting mid-take would lose the Mac audio (the iPhone keeps its video) or stop a copy halfway.
+            let core = app.state::<C>().inner().clone();
+            if core.recorder.busy() {
+                api.prevent_exit();
+                core.focus_window();
+                core.toast("error", "A take is still recording, copying or syncing. Quit again once it’s done.");
+            }
+        }
         RunEvent::Exit => {
             let core = app.state::<C>().inner().clone();
             core.flush_now();
+            core.recorder.shutdown();
             let bridge = core.bridge.lock().unwrap().take();
             if let Some(b) = bridge {
                 b.close();

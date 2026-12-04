@@ -4,3 +4,9 @@ build/
 .DS_Store
 app/target/
 !app/desktop/icons/*.png
+
+# Recorder (Swift helper) build output; the signed TetherCam build lives in recorder/build (ignored above)
+recorder/.build/
+!recorder/iOS/Assets.xcassets/**/*.png
+recorder/TetherCam.xcodeproj/xcuserdata/
+recorder/TetherCam.xcodeproj/project.xcworkspace/xcuserdata/

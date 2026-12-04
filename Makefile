@@ -10,18 +10,19 @@ test-app:
 test-server:
 	swift run WritingDeskChecks
 
-# Builds "app/target/bundle/Writing Desk.app" (needs Rust: https://rustup.rs)
+# Builds "app/target/bundle/Content Desk.app" (needs Rust: https://rustup.rs, and Xcode's tools for the recorder)
 app:
 	app/scripts/bundle.sh
 
 install: app
+	-osascript -e 'quit app "Content Desk"' 2>/dev/null
 	-osascript -e 'quit app "Writing Desk"' 2>/dev/null
-	@for i in 1 2 3 4 5 6 7 8 9 10; do pgrep -xq "writing-desk|Writing Desk" || break; sleep 0.5; done
-	rm -rf "/Applications/Writing Desk.app"
-	ditto "app/target/bundle/Writing Desk.app" "/Applications/Writing Desk.app"
+	@for i in 1 2 3 4 5 6 7 8 9 10; do pgrep -xq "content-desk|writing-desk|Writing Desk" || break; sleep 0.5; done
+	rm -rf "/Applications/Content Desk.app" "/Applications/Writing Desk.app"
+	ditto "app/target/bundle/Content Desk.app" "/Applications/Content Desk.app"
 	@if [ -f "$$HOME/Library/LaunchAgents/local.writingdesk.server.plist" ]; then ./scripts/install-server.sh; fi
-	@if [ -x "$$HOME/.local/bin/writing-desk" ]; then ./scripts/install-cli.sh >/dev/null; fi
-	open "/Applications/Writing Desk.app"
+	@if [ -x "$$HOME/.local/bin/content-desk" ]; then ./scripts/install-cli.sh >/dev/null; fi
+	open "/Applications/Content Desk.app"
 
 install-cli:
 	./scripts/install-cli.sh
@@ -29,19 +30,20 @@ install-cli:
 install-server:
 	./scripts/install-server.sh
 
-# Run from source (for development; uses your real data folder unless WRITING_DESK_HOME is set)
+# Run from source (for development; uses your real data folder unless CONTENT_DESK_HOME is set; build the
+# recorder first for the Record step: cd recorder && swift build -c release)
 run:
-	cd app && cargo run -p writing-desk-app
+	cd app && cargo run -p content-desk-app
 
 # Benchmarks a release build on a 200-piece workspace (needs node)
 bench:
-	cd app && cargo build --release -p writing-desk-app && bench/run.sh /tmp/wd-bench
+	cd app && cargo build --release -p content-desk-app && bench/run.sh /tmp/wd-bench
 
 # Screenshots of every view from a seeded workspace (needs node)
 shots:
-	cd app && cargo build --release -p writing-desk-app
+	cd app && cargo build --release -p content-desk-app
 	rm -rf /tmp/wd-shots-home && node app/bench/seed.js /tmp/wd-shots-home
-	WRITING_DESK_HOME=/tmp/wd-shots-home WD_SHOTS=/tmp/wd-shots app/target/release/writing-desk
+	CONTENT_DESK_HOME=/tmp/wd-shots-home WD_SHOTS=/tmp/wd-shots app/target/release/content-desk
 
 clean:
 	rm -rf .build app/target

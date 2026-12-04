@@ -1,0 +1,337 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		2E5BD76389D6A512165D16C4 /* FramedConnection.swift in Sources */ = {isa = PBXBuildFile; fileRef = DDC54A50A8FE41A436631E51 /* FramedConnection.swift */; };
+		2F7E8334924B986677C0C26F /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 6937399B67F4EB8F7F2257BE /* Assets.xcassets */; };
+		5E20864E2CFB42464D520D81 /* MotionSource.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3AAFFB64AD5CEC4C88CEC2E9 /* MotionSource.swift */; };
+		81028C147E0F8458979481A2 /* TetherCamApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3F26CB3CA3CD9C4362FDADED /* TetherCamApp.swift */; };
+		CD77712423B843DA7E73AF8C /* PhoneServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = EEE7CFD28F568ED0109A3DF3 /* PhoneServer.swift */; };
+		DA00B543C083949AD84E7943 /* CameraController.swift in Sources */ = {isa = PBXBuildFile; fileRef = BFC0531F15269CBE14B92F90 /* CameraController.swift */; };
+		FC02D9139582769E509978B1 /* Protocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7111D6A8726202C26D283F1C /* Protocol.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		3AAFFB64AD5CEC4C88CEC2E9 /* MotionSource.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MotionSource.swift; sourceTree = "<group>"; };
+		3F26CB3CA3CD9C4362FDADED /* TetherCamApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TetherCamApp.swift; sourceTree = "<group>"; };
+		421B289D1CDA6DABB97149B6 /* TetherCam.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = TetherCam.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		551F4546B68697428472E738 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		6937399B67F4EB8F7F2257BE /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		7111D6A8726202C26D283F1C /* Protocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Protocol.swift; sourceTree = "<group>"; };
+		BFC0531F15269CBE14B92F90 /* CameraController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CameraController.swift; sourceTree = "<group>"; };
+		DDC54A50A8FE41A436631E51 /* FramedConnection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FramedConnection.swift; sourceTree = "<group>"; };
+		EEE7CFD28F568ED0109A3DF3 /* PhoneServer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneServer.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXGroup section */
+		11B6AB96356CEFF6430DFADC /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				421B289D1CDA6DABB97149B6 /* TetherCam.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		21F27FB60FCD330699E89F73 = {
+			isa = PBXGroup;
+			children = (
+				279A2B6A5DE7B28CD39149E8 /* iOS */,
+				27DCF1400EA1C0EFF5AD3298 /* Shared */,
+				11B6AB96356CEFF6430DFADC /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		279A2B6A5DE7B28CD39149E8 /* iOS */ = {
+			isa = PBXGroup;
+			children = (
+				6937399B67F4EB8F7F2257BE /* Assets.xcassets */,
+				BFC0531F15269CBE14B92F90 /* CameraController.swift */,
+				551F4546B68697428472E738 /* Info.plist */,
+				3AAFFB64AD5CEC4C88CEC2E9 /* MotionSource.swift */,
+				EEE7CFD28F568ED0109A3DF3 /* PhoneServer.swift */,
+				3F26CB3CA3CD9C4362FDADED /* TetherCamApp.swift */,
+			);
+			path = iOS;
+			sourceTree = "<group>";
+		};
+		27DCF1400EA1C0EFF5AD3298 /* Shared */ = {
+			isa = PBXGroup;
+			children = (
+				DDC54A50A8FE41A436631E51 /* FramedConnection.swift */,
+				7111D6A8726202C26D283F1C /* Protocol.swift */,
+			);
+			path = Shared;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		14F2646AA4886E2FFCDCAB5B /* TetherCam */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = DDBD28A24A2FF955E7AD63C6 /* Build configuration list for PBXNativeTarget "TetherCam" */;
+			buildPhases = (
+				C8C4380025E5CAED25BDAAA3 /* Sources */,
+				C9C0B5B4E1E97E731CBD75D4 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = TetherCam;
+			packageProductDependencies = (
+			);
+			productName = TetherCam;
+			productReference = 421B289D1CDA6DABB97149B6 /* TetherCam.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		5470863C2F34F4A3BFBC3CF0 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1600;
+				TargetAttributes = {
+					14F2646AA4886E2FFCDCAB5B = {
+						DevelopmentTeam = 988UCY3267;
+						ProvisioningStyle = Automatic;
+					};
+				};
+			};
+			buildConfigurationList = CD7E83B0F3545FFE2324711A /* Build configuration list for PBXProject "TetherCam" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				en,
+			);
+			mainGroup = 21F27FB60FCD330699E89F73;
+			minimizedProjectReferenceProxies = 1;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = 11B6AB96356CEFF6430DFADC /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				14F2646AA4886E2FFCDCAB5B /* TetherCam */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		C9C0B5B4E1E97E731CBD75D4 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				2F7E8334924B986677C0C26F /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		C8C4380025E5CAED25BDAAA3 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				DA00B543C083949AD84E7943 /* CameraController.swift in Sources */,
+				2E5BD76389D6A512165D16C4 /* FramedConnection.swift in Sources */,
+				5E20864E2CFB42464D520D81 /* MotionSource.swift in Sources */,
+				CD77712423B843DA7E73AF8C /* PhoneServer.swift in Sources */,
+				FC02D9139582769E509978B1 /* Protocol.swift in Sources */,
+				81028C147E0F8458979481A2 /* TetherCamApp.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		393E68984CF8B859D268C218 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				DEVELOPMENT_TEAM = 988UCY3267;
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.2;
+				MARKETING_VERSION = 1.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+		92CACF8C114702DC743B1ED4 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				CODE_SIGN_STYLE = Automatic;
+				INFOPLIST_FILE = iOS/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = dev.wj.tethercam;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Debug;
+		};
+		D70B196D83FBD3A646A5F180 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				CODE_SIGN_STYLE = Automatic;
+				INFOPLIST_FILE = iOS/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = dev.wj.tethercam;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Release;
+		};
+		EA0A713DB4125100FC193E36 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				DEVELOPMENT_TEAM = 988UCY3267;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.2;
+				MARKETING_VERSION = 1.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		CD7E83B0F3545FFE2324711A /* Build configuration list for PBXProject "TetherCam" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				EA0A713DB4125100FC193E36 /* Debug */,
+				393E68984CF8B859D268C218 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		DDBD28A24A2FF955E7AD63C6 /* Build configuration list for PBXNativeTarget "TetherCam" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				92CACF8C114702DC743B1ED4 /* Debug */,
+				D70B196D83FBD3A646A5F180 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = 5470863C2F34F4A3BFBC3CF0 /* Project object */;
+}

@@ -1,11 +1,11 @@
-//! Writing Desk CLI & MCP server. Installed as `writing-desk` (scripts/install-cli.sh); ships inside the app
-//! bundle as `writing-desk-cli`.
+//! Content Desk CLI & MCP server. Installed as `content-desk` (scripts/install-cli.sh); ships inside the app
+//! bundle as `content-desk-cli`.
 //!
-//!   writing-desk mcp                         Start the MCP stdio server
-//!   writing-desk tools    [--json]           List tools (with JSON Schemas)
-//!   writing-desk call    <tool> [json-args]  Call a tool ("-" or piped stdin for args)
-//!   writing-desk status                      Shortcut for `call get_status`
-//!   writing-desk setup                       Print MCP setup snippets
+//!   content-desk mcp                         Start the MCP stdio server
+//!   content-desk tools    [--json]           List tools (with JSON Schemas)
+//!   content-desk call    <tool> [json-args]  Call a tool ("-" or piped stdin for args)
+//!   content-desk status                      Shortcut for `call get_status`
+//!   content-desk setup                       Print MCP setup snippets
 
 use serde_json::{json, Value};
 use std::io::{IsTerminal, Read};
@@ -13,38 +13,38 @@ use wd_core::{bridge, mcp, store, tools};
 
 fn help() {
     print!(
-        "Writing Desk — agent CLI & MCP server
+        "Content Desk — agent CLI & MCP server
 
 Usage:
-  writing-desk mcp                         Start the MCP server over stdio
-  writing-desk tools    [--json]           List all tools (add --json for full JSON Schemas)
-  writing-desk call    <tool> [json-args]  Call a tool directly (pass JSON arg, \"-\" for stdin, or omit for {{}})
-  writing-desk status                      Show workspace status, streak, counts, and live-app state
-  writing-desk setup                       Show copy-paste MCP setup snippets for popular agent clients
+  content-desk mcp                         Start the MCP server over stdio
+  content-desk tools    [--json]           List all tools (add --json for full JSON Schemas)
+  content-desk call    <tool> [json-args]  Call a tool directly (pass JSON arg, \"-\" for stdin, or omit for {{}})
+  content-desk status                      Show workspace status, streak, counts, and live-app state
+  content-desk setup                       Show copy-paste MCP setup snippets for popular agent clients
 
 Environment:
-  WRITING_DESK_HOME                        Override data folder (default: ~/Library/Application Support/WritingDesk)
+  CONTENT_DESK_HOME                        Override data folder (default: ~/Library/Application Support/WritingDesk)
 "
     );
 }
 
 fn setup() {
-    let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "writing-desk".into());
-    let cfg = json!({ "mcpServers": { "writing-desk": { "command": exe, "args": ["mcp"] } } });
+    let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_else(|_| "content-desk".into());
+    let cfg = json!({ "mcpServers": { "content-desk": { "command": exe, "args": ["mcp"] } } });
     print!(
-        "Writing Desk MCP setup
+        "Content Desk MCP setup
 ======================
 
 1. Claude Code:
-   claude mcp add writing-desk -- \"{exe}\" mcp
+   claude mcp add content-desk -- \"{exe}\" mcp
 
 2. Codex CLI:
-   codex mcp add writing-desk -- \"{exe}\" mcp
+   codex mcp add content-desk -- \"{exe}\" mcp
 
 3. Generic MCP JSON config:
 {}
 
-Tip: Keep Writing Desk open while your agent works — drafts, covers, and sparks appear live in the window and sync automatically. If the app is closed, tools read and write your local workspace directly.
+Tip: Keep Content Desk open while your agent works — drafts, covers, and sparks appear live in the window and sync automatically. If the app is closed, tools read and write your local workspace directly.
 ",
         serde_json::to_string_pretty(&cfg).unwrap()
     );
@@ -80,7 +80,7 @@ fn main() {
         "status" => out(bridge::dispatch_tool(&root, "get_status", &json!({}))),
         "call" => {
             let Some(name) = args.get(2) else {
-                eprintln!("Usage: writing-desk call    <tool-name> [json-args]");
+                eprintln!("Usage: content-desk call    <tool-name> [json-args]");
                 std::process::exit(2);
             };
             let mut raw = args.get(3).cloned();
@@ -102,7 +102,7 @@ fn main() {
             out(bridge::dispatch_tool(&root, name, &parsed))
         }
         other => {
-            eprintln!("Unknown command: {other}\nRun \"writing-desk --help\" for usage.");
+            eprintln!("Unknown command: {other}\nRun \"content-desk --help\" for usage.");
             std::process::exit(2);
         }
     }

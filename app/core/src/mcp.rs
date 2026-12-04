@@ -41,7 +41,7 @@ pub fn handle(root: &Path, msg: &Value, out: &mut impl Write) {
                 result(&mut emit, &id, json!({
                     "protocolVersion": v,
                     "capabilities": { "tools": { "listChanged": false }, "resources": { "subscribe": false, "listChanged": false } },
-                    "serverInfo": { "name": "writing-desk", "version": env!("CARGO_PKG_VERSION") },
+                    "serverInfo": { "name": "content-desk", "version": env!("CARGO_PKG_VERSION") },
                     "instructions": tools::SERVER_INSTRUCTIONS,
                 }));
             }

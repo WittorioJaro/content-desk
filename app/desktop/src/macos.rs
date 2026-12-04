@@ -81,7 +81,7 @@ pub fn save_png(mtm: MainThreadMarker, dir: &Path, name: &str) -> Option<PathBuf
 define_class!(
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
-    #[name = "WritingDeskDragSource"]
+    #[name = "ContentDeskDragSource"]
     #[ivars = ()]
     struct DragSource;
 

@@ -1,0 +1,41 @@
+# TetherCam: the iPhone half of Content Desk's Record step. `xcodegen generate` writes TetherCam.xcodeproj.
+# Content Desk re-signs and installs it on its own (see Engine/PhoneInstaller.swift); Xcode is only needed
+# for your Apple ID (Xcode › Settings › Accounts).
+name: TetherCam
+options:
+  bundleIdPrefix: dev.wj
+  deploymentTarget:
+    iOS: "18.2"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    DEVELOPMENT_TEAM: 988UCY3267
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+targets:
+  TetherCam:
+    type: application
+    platform: iOS
+    sources: [iOS, Shared]
+    info:
+      path: iOS/Info.plist
+      properties:
+        CFBundleDisplayName: TetherCam
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        NSCameraUsageDescription: TetherCam records video with the camera.
+        NSMicrophoneUsageDescription: TetherCam records a reference audio track (used to sync your external mic).
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        UIRequiresFullScreen: true
+        UILaunchScreen: {}
+        UIApplicationSupportsIndirectInputEvents: true
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight, UIInterfaceOrientationPortraitUpsideDown]
+        UIStatusBarHidden: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.wj.tethercam
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        TARGETED_DEVICE_FAMILY: "1"
+        CODE_SIGN_STYLE: Automatic
