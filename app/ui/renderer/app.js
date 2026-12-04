@@ -16,8 +16,9 @@ const el = {
   goal: $('#goal-line'), goalFill: $('#goal-line .fill'),
   pieceWords: $('#piece-words'), pieceRead: $('#piece-read'),
   chipRing: $('#momentum-chip .prog'), chipToday: $('#chip-today'), chipGoal: $('#chip-goal'), chipStreak: $('#chip-streak'), chipEmber: $('#chip-ember'),
-  drawerA: $('#drawer-articles'), drawerP: $('#drawer-prompts'), list: $('#article-list'), filter: $('#filter'),
-  ideas: $('#idea-list'), ideasDone: $('#idea-done'), doneWrap: $('#done-wrap'), doneCount: $('#done-count'), ideaInput: $('#idea-input'), badge: $('#prompts-badge'),
+  drawerA: $('#drawer-articles'), drawerP: $('#drawer-sparks'), list: $('#article-list'), filter: $('#filter'),
+  sparkList: $('#spark-list'), spTabs: $('#sp-tabs'), spFoot: $('#sp-foot'), noteInput: $('#note-input'), badge: $('#sparks-badge'), pageSpark: $('#page-spark'),
+  tastePane: $('#taste-pane'), tasteText: $('#taste-text'), tasteMeta: $('#taste-meta'), tasteSave: $('#taste-save'), tasteState: $('#taste-state'),
   toast: $('#toast'), syncDot: $('#sync-dot'), syncDot2: $('#sync-dot-2'), syncMsg: $('#sync-msg'), syncUrl: $('#sync-url'),
 };
 
@@ -165,6 +166,7 @@ function setMode(mode, { focus = false } = {}) {
 
 function fillEditor() {
   renderHero();
+  renderPageSpark();
   const d = draftOf(article());
   el.title.value = d.title;
   editor.setText(d.body);
@@ -611,65 +613,284 @@ function renderArticles() {
 }
 el.filter.addEventListener('input', renderArticles);
 
-// ---------- Ideas drawer ----------
-function ideaLi(i, fresh) {
-  const li = document.createElement('li');
+// ---------- Sparks drawer ----------
+// Sparks are tensions to react to (delivered by an agent, or your own half-thoughts). Rate them fast
+// (fire / meh / no, one line why); fire goes to the backlog, and a writing session starts from there.
+const SP_TYPES = { contrarian: 'Contrarian', 'data-vs-story': 'Data vs story', disagreement: 'Disagreement', 'quietly-changed': 'Quietly changed', 'niche-take': 'Niche take', 'my-own-note': 'Your note', other: 'Spark' };
+const RATE_LABEL = { fire: '🔥', meh: 'Meh', no: 'No' };
+const RATE_ASK = { fire: 'What makes you want to write it?', meh: 'Near miss. What’s off?', no: 'Why not?' };
+const STATUS_LABEL = { new: 'To rate', backlog: 'Backlog', written: 'Writing', published: 'Published', dropped: 'Passed' };
+const SP_TABS = ['rate', 'backlog', 'log', 'taste'];
+const sp = { tab: SP_TABS.includes(store.get('sparkTab', 'rate')) ? store.get('sparkTab', 'rate') : 'rate', deferred: false, tasteBase: null };
+const sparkOf = (i) => i.spark || { status: i.done ? 'written' : 'backlog', sparkType: 'my-own-note' };
+const byLabel = (i) => (i.source === 'added in app' ? 'You' : i.source);
+const dayOf = (ref) => A.dayKey(A.refToDate(ref));
+function hostOf(src) {
+  try { const u = new URL(src); return /^https?:$/.test(u.protocol) && u.hostname ? u.hostname.replace(/^www\./, '') : null; } catch { return null; }
+}
+function h(tag, cls, text) {
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (text != null) n.textContent = text;
+  return n;
+}
+function sparkGroups() {
+  const g = { rate: [], backlog: [], log: [] };
+  for (const i of snap.state.ideas) {
+    const st = sparkOf(i).status;
+    (st === 'new' ? g.rate : st === 'backlog' ? g.backlog : g.log).push(i);
+  }
+  // Newest batch first, each batch in the order it was delivered.
+  g.rate.sort((a, b) => (dayOf(a.added) === dayOf(b.added) ? a.added - b.added : b.added - a.added));
+  g.backlog.sort((a, b) => (sparkOf(b).ratedAt ?? b.added) - (sparkOf(a).ratedAt ?? a.added));
+  g.log.sort((a, b) => (b.updated ?? b.added) - (a.updated ?? a.added));
+  return g;
+}
+// Fold a card away before the list re-renders (no jump).
+function foldAway(li) {
+  li.animate([{ height: `${li.offsetHeight}px`, opacity: 1 }, { height: '0px', opacity: 0, paddingTop: '0px', paddingBottom: '0px', marginBottom: '0px' }],
+    { duration: 340, easing: 'cubic-bezier(.32,.72,0,1)', fill: 'forwards' });
+  return new Promise((r) => setTimeout(r, 340));
+}
+function verdict(s) {
+  if (!s.rating) return null;
+  const v = h('div', `sp-verdict r-${s.rating}`);
+  v.append(h('b', null, RATE_LABEL[s.rating]));
+  if (s.reason) v.append(h('span', null, s.reason));
+  if (s.makeItFire) v.append(h('span', 'sp-fire-if', `🔥 if: ${s.makeItFire}`));
+  return v;
+}
+function sparkCard(i, tab, fresh) {
+  const s = sparkOf(i);
+  const li = h('li', `sp-card s-${s.status}${s.wildcard ? ' wild' : ''}${fresh ? ' fresh' : ''}`);
   li.dataset.id = i.id;
-  if (i.done) li.classList.add('done');
-  if (fresh) li.classList.add('fresh');
-  const chk = document.createElement('button');
-  chk.className = 'check';
-  chk.setAttribute('aria-label', i.done ? 'Mark not done' : 'Mark done');
-  chk.innerHTML = '<svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>';
-  chk.addEventListener('click', () => {
-    li.classList.toggle('done');
-    if (!i.done) field.puff({ ...center(chk), count: 18, spread: 60 });
-    // Let the check draw, then fold the row away before the list re-renders (no jump).
-    setTimeout(() => {
-      li.animate([{ height: `${li.offsetHeight}px`, opacity: 1 }, { height: '0px', opacity: 0, paddingTop: '0px', paddingBottom: '0px' }],
-        { duration: 340, easing: 'cubic-bezier(.32,.72,0,1)', fill: 'forwards' });
-    }, 420);
-    setTimeout(async () => { await op('toggleIdea', i.id); renderIdeas(); }, 780);
-  });
-  const body = document.createElement('div');
-  const text = document.createElement('div'); text.className = 'i-text'; text.textContent = i.text;
-  const meta = document.createElement('div'); meta.className = 'i-meta';
-  meta.textContent = `${i.source === 'added in app' ? 'Added here' : i.source} · ${relDay(i.added)}`;
-  body.append(text, meta);
-  li.append(chk, body);
+  const top = h('div', 'sp-top');
+  top.append(h('span', 'sp-type', SP_TYPES[s.sparkType] || s.sparkType || 'Spark'));
+  if (s.wildcard) top.append(h('span', 'sp-tag wild', 'Wildcard'));
+  if (s.theme) top.append(h('span', 'sp-tag', s.theme));
+  if (s.series) top.append(h('span', 'sp-tag series', s.series));
+  if (tab === 'log') top.append(h('span', `sp-tag st-${s.status}`, STATUS_LABEL[s.status]));
+  top.append(h('span', 'sp-by', `${byLabel(i)} · ${relDay(i.added)}`));
+  li.append(top, h('div', 'sp-tension', i.text));
+  if (s.context && tab !== 'log') li.append(h('div', 'sp-context', s.context));
+  if (s.question) li.append(h('div', 'sp-question', s.question));
+  if (s.source && tab !== 'log') {
+    const host = hostOf(s.source);
+    if (host) {
+      const a = h('button', 'sp-source', host);
+      a.title = s.source;
+      a.append(h('span', 'arrow', '↗'));
+      a.addEventListener('click', () => desk.openLink(s.source));
+      li.append(a);
+    } else li.append(h('div', 'sp-source plain', s.source));
+  }
+  if (tab !== 'rate') { const v = verdict(s); if (v) li.append(v); }
+  if (tab === 'rate') li.append(rateRow(i, li));
+  if (tab === 'backlog') li.append(backlogRow(i, li));
+  if (tab === 'log') li.append(logRow(i, s));
   return li;
 }
-
-function renderIdeas() {
-  const open = snap.state.ideas.filter((i) => !i.done).sort((a, b) => b.added - a.added);
-  const done = snap.state.ideas.filter((i) => i.done).sort((a, b) => (b.updated ?? b.added) - (a.updated ?? a.added));
-  const unseen = open.filter((i) => !seen.has(i.id));
-  el.badge.hidden = unseen.length === 0;
-  if (!el.drawerP.classList.contains('open')) return;
-  el.ideas.innerHTML = '';
-  if (!open.length) el.ideas.innerHTML = '<li class="empty">No open prompts. Drop a .txt or .md file in the inbox and it lands here.</li>';
-  open.forEach((i) => el.ideas.append(ideaLi(i, !seen.has(i.id))));
-  el.ideasDone.innerHTML = '';
-  done.forEach((i) => el.ideasDone.append(ideaLi(i, false)));
-  el.doneWrap.hidden = done.length === 0;
-  el.doneCount.textContent = done.length ? `· ${done.length}` : '';
+function rateRow(i, li) {
+  const wrap = h('div', 'sp-rate');
+  const btns = h('div', 'sp-rate-btns');
+  const why = h('div', 'sp-why');
+  why.hidden = true;
+  const reason = h('input', 'field small');
+  reason.maxLength = 300;
+  const fire = h('input', 'field small sp-fire-input');
+  fire.maxLength = 300;
+  fire.placeholder = 'What would make it 🔥? (optional)';
+  const save = h('button', 'primary small', 'Save');
+  let rating = null, done = false;
+  for (const r of ['fire', 'meh', 'no']) {
+    const b = h('button', `rate r-${r}`, RATE_LABEL[r]);
+    b.setAttribute('aria-label', `Rate ${r === 'fire' ? 'fire' : r}`);
+    b.addEventListener('click', () => {
+      rating = r;
+      btns.querySelectorAll('.rate').forEach((x) => x.classList.toggle('on', x === b));
+      li.classList.add('rating');
+      why.hidden = false;
+      reason.placeholder = `${RATE_ASK[r]} One line, or skip.`;
+      fire.hidden = r === 'fire';
+      if (r === 'fire') field.puff({ ...center(b), count: 16, spread: 55 });
+      reason.focus();
+    });
+    btns.append(b);
+  }
+  const commit = async () => {
+    if (!rating || done) return;
+    done = true;
+    document.activeElement?.blur();
+    seen.add(i.id);
+    await foldAway(li);
+    await op('rateSpark', i.id, rating, reason.value, fire.hidden ? null : fire.value);
+    if (rating === 'fire') field.puff({ ...center(el.spTabs.querySelector('[data-v="backlog"]')), count: 12, spread: 40 });
+  };
+  for (const f of [reason, fire]) {
+    f.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); commit(); }
+      if (e.key === 'Escape') { e.stopPropagation(); f.blur(); }
+    });
+  }
+  save.addEventListener('click', commit);
+  const row = h('div', 'sp-why-row');
+  row.append(reason, save);
+  why.append(row, fire);
+  wrap.append(btns, why);
+  return wrap;
 }
-function markIdeasSeen() {
+function backlogRow(i, li) {
+  const row = h('div', 'sp-acts');
+  const write = h('button', 'primary small', 'Write it');
+  write.title = 'Start a new piece from this spark. You write it.';
+  write.addEventListener('click', async () => {
+    if (!snap.writable) return;
+    const id = await op('sparkToPiece', i.id);
+    if (!id) return;
+    createdHere.add(id); // left empty, it's cleaned up and the spark returns to the backlog
+    closeAll();
+    switchTo(id);
+  });
+  const drop = h('button', 'ghost small', 'Pass');
+  drop.title = 'Not going to write this one';
+  drop.addEventListener('click', async () => { await foldAway(li); op('setSparkStatus', i.id, 'dropped'); });
+  row.append(write, drop);
+  return row;
+}
+function inlineField(placeholder, value, onSave, { multi = false } = {}) {
+  const f = h(multi ? 'textarea' : 'input', `field small${multi ? ' area' : ''}`);
+  f.placeholder = placeholder;
+  f.value = value || '';
+  f.maxLength = multi ? 1000 : 300;
+  let last = f.value;
+  const commit = () => { if (f.value.trim() !== last.trim()) { last = f.value; onSave(f.value); } };
+  f.addEventListener('change', commit);
+  f.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && (!multi || !e.shiftKey)) { e.preventDefault(); f.blur(); }
+    if (e.key === 'Escape') { e.stopPropagation(); f.value = last; f.blur(); }
+  });
+  return f;
+}
+function logRow(i, s) {
+  const row = h('div', 'sp-log');
+  const piece = s.piece && article(s.piece);
+  if (s.status === 'written' || s.status === 'published') {
+    if (piece) {
+      const open = h('button', 'sp-piece', piece.title.trim() || 'Untitled piece');
+      open.title = 'Open the piece';
+      open.addEventListener('click', () => { closeAll(); switchTo(piece.id, { focus: false }); });
+      row.append(open);
+    }
+    row.append(inlineField('Post link, once it’s live', s.publishedLink, (v) => op('setSparkField', i.id, 'publishedLink', v)));
+  }
+  if (s.status === 'published') {
+    if (hostOf(s.publishedLink || '')) {
+      const a = h('button', 'sp-source', 'Open post');
+      a.append(h('span', 'arrow', '↗'));
+      a.addEventListener('click', () => desk.openLink(s.publishedLink));
+      row.append(a);
+    }
+    row.append(inlineField('How did it do? Views, replies, your own feeling.', s.result, (v) => op('setSparkField', i.id, 'result', v), { multi: true }));
+  }
+  if (s.status === 'dropped') {
+    const back = h('button', 'ghost small', 'Back to backlog');
+    back.addEventListener('click', () => op('setSparkStatus', i.id, 'backlog'));
+    row.append(back);
+  }
+  return row;
+}
+function renderTaste() {
+  const t = snap.state.taste;
+  const rated = snap.state.ideas.filter((i) => i.spark?.ratedAt != null);
+  const since = t ? rated.filter((i) => i.spark.ratedAt > t.updated).length : rated.length;
+  el.tasteMeta.textContent = t
+    ? `Last edited by ${t.by === 'you' ? 'you' : t.by} · ${relDay(t.updated)} · ${plural(since, 'spark')} rated since`
+    : `No rules yet · ${plural(rated.length, 'spark')} rated so far`;
+  const text = t?.text ?? '';
+  const dirty = sp.tasteBase !== null && el.tasteText.value !== sp.tasteBase;
+  if (!dirty) { el.tasteText.value = text; sp.tasteBase = text; el.tasteState.textContent = ''; }
+  else if (text !== sp.tasteBase) el.tasteState.textContent = `${t?.by === 'you' ? 'Changed' : `${t?.by || 'Your agent'} changed them`} while you were editing. Saving keeps yours.`;
+  el.tasteSave.disabled = !snap.writable || el.tasteText.value === (sp.tasteBase ?? '');
+}
+el.tasteText.addEventListener('input', () => { el.tasteSave.disabled = !snap.writable || el.tasteText.value === (sp.tasteBase ?? ''); });
+el.tasteSave.addEventListener('click', async () => {
+  const text = el.tasteText.value;
+  sp.tasteBase = text;
+  await op('setTaste', text);
+  el.tasteState.textContent = 'Saved. Your edits are final.';
+  el.tasteSave.disabled = true;
+});
+
+function renderSparks() {
+  const g = sparkGroups();
+  const unseen = g.rate.filter((i) => !seen.has(i.id));
+  el.badge.hidden = unseen.length === 0;
+  for (const b of el.spTabs.querySelectorAll('button')) {
+    const n = g[b.dataset.v]?.length;
+    const i = b.querySelector('i');
+    if (i) i.textContent = n ? String(n) : '';
+    b.classList.toggle('on', b.dataset.v === sp.tab);
+    b.setAttribute('aria-selected', String(b.dataset.v === sp.tab));
+  }
+  if (!el.drawerP.classList.contains('open')) return;
+  // Never pull a half-typed reason or link out from under you: re-render when you're done.
+  const a = document.activeElement;
+  if (el.sparkList.contains(a) && a.matches('input, textarea')) { sp.deferred = true; return; }
+  sp.deferred = false;
+  const taste = sp.tab === 'taste';
+  el.tastePane.hidden = !taste;
+  el.sparkList.hidden = taste;
+  el.spFoot.hidden = !(sp.tab === 'rate' || sp.tab === 'backlog');
+  if (taste) { renderTaste(); return; }
+  const list = g[sp.tab];
+  el.sparkList.innerHTML = '';
+  if (!list.length) {
+    el.sparkList.append(h('li', 'empty', {
+      rate: 'Nothing to rate. New sparks from your agent land here, and your inbox notes go straight to the backlog.',
+      backlog: 'The backlog is empty. Rate a spark 🔥, or add a half-thought below.',
+      log: 'Sparks you write, publish or pass on end up here, with your reasons.',
+    }[sp.tab]));
+    return;
+  }
+  list.forEach((i) => el.sparkList.append(sparkCard(i, sp.tab, sp.tab === 'rate' && !seen.has(i.id))));
+}
+el.sparkList.addEventListener('focusout', () => setTimeout(() => { if (sp.deferred) renderSparks(); }, 0));
+el.spTabs.addEventListener('click', (e) => {
+  const b = e.target.closest('button[data-v]');
+  if (!b || b.dataset.v === sp.tab) return;
+  sp.tab = b.dataset.v;
+  store.set('sparkTab', sp.tab);
+  document.activeElement?.blur();
+  renderSparks();
+});
+function markSparksSeen() {
+  if (sp.tab !== 'rate') return;
   for (const i of snap.state.ideas) seen.add(i.id);
   store.set('seenIdeas', [...seen].slice(-2000));
   el.badge.hidden = true;
 }
-el.ideaInput.addEventListener('keydown', async (e) => {
-  if (e.key !== 'Enter' || !el.ideaInput.value.trim()) return;
-  const id = await op('addIdea', el.ideaInput.value);
+el.noteInput.addEventListener('keydown', async (e) => {
+  if (e.key !== 'Enter' || !el.noteInput.value.trim()) return;
+  const id = await op('addNote', el.noteInput.value);
   if (id) seen.add(id);
-  el.ideaInput.value = '';
-  renderIdeas();
+  el.noteInput.value = '';
+  if (sp.tab !== 'backlog') { sp.tab = 'backlog'; store.set('sparkTab', sp.tab); }
+  renderSparks();
 });
 $('#btn-inbox').addEventListener('click', async () => {
   const r = await desk.checkInbox();
   if (!r.added && !r.errors.length) toast('Inbox checked. Nothing new.');
 });
+
+// The spark a piece is written from, above its title.
+function renderPageSpark() {
+  const node = el.pageSpark;
+  const i = currentId && snap.state.ideas.find((x) => x.spark?.piece === currentId);
+  node.hidden = !i;
+  if (!i) return;
+  node.querySelector('.ps-tension').textContent = i.text;
+  node.querySelector('.ps-question').textContent = i.spark.question || '';
+}
 
 // ---------- Covers & YouTube thumbnails ----------
 // A "choice" is either a drawn cover {kind:'gen', style, variant, seed} (the seed is frozen when chosen,
@@ -1139,7 +1360,12 @@ function openDrawer(which) {
   el.body.classList.remove('writing');
   if (!opening) return;
   if (which === 'articles') { el.list.innerHTML = ''; renderArticles(); }
-  else { renderIdeas(); setTimeout(markIdeasSeen, 2500); }
+  else {
+    // New sparks waiting: open on them.
+    if (sparkGroups().rate.some((i) => !seen.has(i.id))) { sp.tab = 'rate'; store.set('sparkTab', sp.tab); }
+    renderSparks();
+    setTimeout(markSparksSeen, 2500);
+  }
 }
 function closeDrawers() {
   el.drawerA.classList.remove('open'); el.drawerP.classList.remove('open');
@@ -1178,7 +1404,7 @@ document.querySelectorAll('[data-close]').forEach((b) => b.addEventListener('cli
 document.querySelectorAll('[data-reveal]').forEach((b) => b.addEventListener('click', () => desk.reveal(b.dataset.reveal)));
 $('#scrim').addEventListener('click', closeDrawers);
 $('#btn-articles').addEventListener('click', () => openDrawer('articles'));
-$('#btn-prompts').addEventListener('click', () => openDrawer('prompts'));
+$('#btn-sparks').addEventListener('click', () => openDrawer('sparks'));
 $('#btn-new').addEventListener('click', newPiece);
 $('#btn-new-2').addEventListener('click', newPiece);
 $('#btn-covers').addEventListener('click', () => openOverlay('covers'));
@@ -1203,7 +1429,7 @@ addEventListener('mousemove', (e) => {
 });
 
 desk.onCommand((c) => {
-  ({ new: newPiece, articles: () => openDrawer('articles'), prompts: () => openDrawer('prompts'),
+  ({ new: newPiece, articles: () => openDrawer('articles'), prompts: () => openDrawer('sparks'),
      covers: () => openOverlay('covers'), momentum: () => openOverlay('momentum'), sync: () => openOverlay('sync'),
      mode: () => setMode(isYT() ? 'x' : 'youtube'),
      'copy-article': copyArticle, 'copy-title': copyTitle, 'copy-cover': copyCover,
@@ -1216,7 +1442,8 @@ desk.onCommand((c) => {
 function afterChange() {
   updateMomentum();
   renderArticles();
-  renderIdeas();
+  renderSparks();
+  renderPageSpark();
 }
 
 let refreshTimer = null;
@@ -1261,9 +1488,9 @@ desk.onSync((s) => renderSync(s));
 desk.onToast((t) => toast(t.text, t.kind));
 desk.onInbox((r) => {
   if (r.added) {
-    toast(`${plural(r.added, 'new prompt')}`);
-    field.puff({ ...center($('#btn-prompts')), count: 30 });
-    renderIdeas();
+    toast(`${plural(r.added, 'note')} added to your backlog`);
+    field.puff({ ...center($('#btn-sparks')), count: 30 });
+    renderSparks();
   }
   if (r.errors?.length) toast(`Inbox: ${r.errors[0]}`, 'error');
 });
@@ -1292,7 +1519,7 @@ async function boot() {
   const a = A.wordsOn(acc());
   prevMet = acc().dailyGoal > 0 && a >= acc().dailyGoal;
   updateMomentum({ initial: true });
-  renderIdeas();
+  renderSparks();
   renderSync(snap.sync);
   coversState = snap.covers;
   $('#btn-covers').classList.toggle('drawing', !!coversState.running);

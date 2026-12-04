@@ -55,7 +55,20 @@ fn idea_a_wins(a: &Idea, b: &Idea) -> bool {
     if a.done != b.done {
         return a.done;
     }
+    // A copy from a build (or server) that doesn't know sparks yet must not erase the spark record.
+    if a.spark.is_some() != b.spark.is_some() {
+        return a.spark.is_some();
+    }
     jsstr::ge(&a.text, &b.text)
+}
+
+/// Taste rules: the newest edit wins (ties broken by text, so every Mac agrees).
+pub fn merge_taste(a: Option<&TasteRules>, b: Option<&TasteRules>) -> Option<TasteRules> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(if x.updated != y.updated { if x.updated > y.updated { x } else { y } } else if jsstr::ge(&x.text, &y.text) { x } else { y }.clone()),
+        (Some(x), None) | (None, Some(x)) => Some(x.clone()),
+        (None, None) => None,
+    }
 }
 
 /// Canonical ordering: newest articles first, ideas in the order they arrived.
@@ -249,7 +262,8 @@ pub fn merge(x: &AppState, y: &AppState) -> AppState {
         }
     }
 
-    let mut out = AppState { articles: live, ideas: ideas.items, accountability: acc, tombstones, covers };
+    let taste = merge_taste(x.taste.as_ref(), y.taste.as_ref());
+    let mut out = AppState { articles: live, ideas: ideas.items, accountability: acc, tombstones, covers, taste };
     normalize(&mut out);
     out
 }

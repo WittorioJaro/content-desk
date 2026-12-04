@@ -167,6 +167,20 @@ pub fn sync_once(shared: &Shared, timeout: Duration) -> Result<SyncResult> {
     if !supports_covers {
         response.covers = sent_state.covers.clone();
     }
+    if !caps.contains("sparks") {
+        // An older server drops spark records and taste rules; keep ours.
+        let sent_sparks: HashMap<&str, &model::Idea> = sent_state.ideas.iter().map(|i| (i.id.as_str(), i)).collect();
+        for r in response.ideas.iter_mut() {
+            if r.spark.is_none() {
+                if let Some(s) = sent_sparks.get(r.id.as_str()).filter(|s| s.last_change() >= r.last_change()) {
+                    r.spark = s.spark.clone();
+                }
+            }
+        }
+        if response.taste.is_none() {
+            response.taste = sent_state.taste.clone();
+        }
+    }
     let mut base_overrides: Option<BTreeMap<String, u64>> = None;
     if !supports_posted || !supports_youtube {
         // Older servers drop fields they don't know; keep ours locally and keep each article's base at the

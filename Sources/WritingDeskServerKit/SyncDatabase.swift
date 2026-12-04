@@ -12,7 +12,7 @@ public struct DatabaseError: Error, LocalizedError {
 ///     docs(kind, id, json)   kind = article | idea | cover | meta
 ///
 /// Articles, ideas and cover records are one row each, so the file is easy to inspect: `sqlite3 writing-desk.sqlite "select ..."`.
-/// `meta` holds the goal + per-Mac word history (`accountability`) and deletion markers (`tombstones`).
+/// `meta` holds the goal + per-Mac word history (`accountability`), deletion markers (`tombstones`) and the Sparks taste rules (`taste`).
 public final class SyncDatabase {
     private var db: OpaquePointer?
     public let url: URL
@@ -58,6 +58,7 @@ public final class SyncDatabase {
             case ("cover", _): s.covers[id] = try dec.decode(ArticleCover.self, from: json)
             case ("meta", "accountability"): s.accountability = try dec.decode(Accountability.self, from: json)
             case ("meta", "tombstones"): s.tombstones = try dec.decode([String: Date].self, from: json)
+            case ("meta", "taste"): s.taste = try dec.decode(TasteRules.self, from: json)
             default: break
             }
         }
@@ -73,6 +74,7 @@ public final class SyncDatabase {
         for (id, cov) in s.covers where !cov.isEmpty { rows.append(("cover", id, String(decoding: try enc.encode(cov), as: UTF8.self))) }
         rows.append(("meta", "accountability", String(decoding: try enc.encode(s.accountability), as: UTF8.self)))
         rows.append(("meta", "tombstones", String(decoding: try enc.encode(s.tombstones), as: UTF8.self)))
+        if let t = s.taste { rows.append(("meta", "taste", String(decoding: try enc.encode(t), as: UTF8.self))) }
 
         try exec("BEGIN IMMEDIATE")
         do {

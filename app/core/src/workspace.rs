@@ -9,6 +9,7 @@
 use crate::doc;
 use crate::inbox::{self, ImportResult};
 use crate::model::{self, *};
+use crate::spark::{self, NewSpark, Rating, Spark, Status as SparkStatus};
 use crate::store::{write_atomic, Store, SyncConfig, SyncState};
 use anyhow::{anyhow, bail, Result};
 use chrono::NaiveDate;
@@ -183,6 +184,15 @@ impl Workspace {
             if mode.is_yt() { p.youtube = v } else { p.x = v }
             a.posted = if p.is_empty() { None } else { Some(p) };
             a.updated = now();
+            if on {
+                // The spark this piece was written from is now published.
+                for i in s.ideas.iter_mut() {
+                    if let Some(sp) = i.spark.as_mut().filter(|sp| sp.piece.as_deref() == Some(id) && sp.status == SparkStatus::Written) {
+                        sp.status = SparkStatus::Published;
+                        i.updated = Some(now());
+                    }
+                }
+            }
         })
     }
 
@@ -216,6 +226,17 @@ impl Workspace {
             s.articles.retain(|a| a.id != id);
             s.tombstones.insert(id.to_string(), now());
             s.covers.remove(id);
+            // A piece deleted before it was posted gives its spark back to the backlog.
+            for i in s.ideas.iter_mut() {
+                if let Some(sp) = i.spark.as_mut().filter(|sp| sp.piece.as_deref() == Some(id)) {
+                    sp.piece = None;
+                    if sp.status == SparkStatus::Written {
+                        sp.status = SparkStatus::Backlog;
+                        i.done = false;
+                    }
+                    i.updated = Some(now());
+                }
+            }
         })
     }
 
@@ -278,35 +299,89 @@ impl Workspace {
         })
     }
 
+    /// A line you wrote yourself (in the app): straight to the backlog as your own note.
     pub fn add_idea(&mut self, text: &str, source: &str) -> Result<Option<String>> {
-        let t = crate::jsstr::trim(text);
-        if t.is_empty() {
-            return Ok(None);
-        }
+        let Some(t) = spark::clean(text) else { return Ok(None) };
         let id = new_id();
-        let idea = Idea { id: id.clone(), text: t.to_string(), source: if source.is_empty() { "added in app".into() } else { source.to_string() }, added: now(), done: false, updated: None };
+        let source = if source.is_empty() { "added in app".to_string() } else { source.to_string() };
+        let idea = Idea { id: id.clone(), text: t, source, added: now(), done: false, updated: None, spark: Some(Spark::own_note()) };
         self.mutate(|s, _| s.ideas.push(idea))?;
         Ok(Some(id))
     }
 
-    pub fn toggle_idea(&mut self, id: &str) -> Result<()> {
-        self.mutate(|s, _| {
-            if let Some(i) = s.ideas.iter_mut().find(|i| i.id == id) {
-                i.done = !i.done;
-                i.updated = Some(now());
+    /// Delivers a checked spark (see [`spark::validate_new`]) as `new`, waiting for a rating.
+    pub fn add_spark(&mut self, n: &NewSpark, added_by: &str) -> Result<String> {
+        spark::validate_new(n).map_err(|e| anyhow!(e))?;
+        let id = new_id();
+        let sp = Spark {
+            context: n.context.clone(),
+            question: n.question.clone(),
+            source: n.source.clone(),
+            spark_type: Some(n.spark_type.clone()),
+            theme: n.theme.clone(),
+            series: n.series.clone(),
+            wildcard: n.wildcard,
+            ..Spark::with_status(SparkStatus::New)
+        };
+        let idea = Idea { id: id.clone(), text: n.tension.clone(), source: added_by.to_string(), added: now(), done: false, updated: None, spark: Some(sp) };
+        self.mutate(|s, _| s.ideas.push(idea))?;
+        Ok(id)
+    }
+
+    /// Changes one spark and stamps it, keeping `done` in step with its status. Errors if it doesn't exist.
+    pub fn edit_spark(&mut self, id: &str, f: impl FnOnce(&mut Idea)) -> Result<()> {
+        self.guard()?;
+        let Some(i) = self.state.ideas.iter_mut().find(|i| i.id == id) else { bail!("Spark not found: {id}") };
+        f(i);
+        i.done = i.status().is_done();
+        i.updated = Some(now());
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Your rating. A new spark moves on: fire to the backlog, meh and no out of the way. A dropped spark
+    /// rated fire comes back to the backlog. `reason` / `make_it_fire` of None leave what's there.
+    pub fn rate_spark(&mut self, id: &str, rating: Rating, reason: Option<String>, make_it_fire: Option<String>) -> Result<()> {
+        self.edit_spark(id, |i| {
+            let sp = i.spark_mut();
+            sp.rating = Some(rating);
+            sp.rated_at = Some(now());
+            if reason.is_some() {
+                sp.reason = reason.filter(|r| !r.is_empty());
             }
+            if make_it_fire.is_some() {
+                sp.make_it_fire = make_it_fire.filter(|r| !r.is_empty());
+            }
+            sp.status = match (sp.status, rating) {
+                (SparkStatus::New | SparkStatus::Dropped, Rating::Fire) => SparkStatus::Backlog,
+                (SparkStatus::New, _) => SparkStatus::Dropped,
+                (s, _) => s,
+            };
         })
     }
 
-    pub fn set_idea_done(&mut self, id: &str, done: bool) -> Result<()> {
-        self.mutate(|s, _| {
-            if let Some(i) = s.ideas.iter_mut().find(|i| i.id == id) {
-                if i.done != done {
-                    i.done = done;
-                    i.updated = Some(now());
-                }
-            }
-        })
+    pub fn set_spark_status(&mut self, id: &str, status: SparkStatus) -> Result<()> {
+        self.edit_spark(id, |i| i.spark_mut().status = status)
+    }
+
+    /// Starts an empty piece from a spark (you write it) and links the two.
+    pub fn spark_to_piece(&mut self, id: &str) -> Result<String> {
+        if !self.state.ideas.iter().any(|i| i.id == id) {
+            bail!("Spark not found: {id}");
+        }
+        let piece = self.new_article()?;
+        self.edit_spark(id, |i| {
+            let sp = i.spark_mut();
+            sp.piece = Some(piece.clone());
+            sp.status = SparkStatus::Written;
+        })?;
+        Ok(piece)
+    }
+
+    /// Taste rules, as edited by you ("you") or proposed by an agent.
+    pub fn set_taste(&mut self, text: &str, by: &str) -> Result<()> {
+        let t = TasteRules { by: by.to_string(), text: text.trim().to_string(), updated: now() };
+        self.mutate(|s, _| s.taste = Some(t))
     }
 
     /// Imports the inbox, saving before any file is archived.

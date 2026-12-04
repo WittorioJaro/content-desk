@@ -1,5 +1,5 @@
 'use strict';
-// Seeds a demo workspace (a 6-day streak, three pieces, inbox prompts) for screenshots and traces.
+// Seeds a demo workspace (a 6-day streak, three pieces, sparks and taste rules) for screenshots and traces.
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
@@ -32,10 +32,25 @@ module.exports = function seed(home, { covers = true } = {}) {
       { id: 'A0000000-0000-4000-8000-000000000003', title: '', created: ref(t - 864e5 * 9), updated: ref(t - 864e5 * 8), body: 'Half an idea about cities and walking.' },
     ],
     ideas: [
-      { id: 'B0000000-0000-4000-8000-000000000001', text: 'Why do streaks fail after week two?', source: 'ideas-2026-11-21.md', added: ref(t - 864e5), done: false },
-      { id: 'B0000000-0000-4000-8000-000000000002', text: 'Think about what “minimal” means for a cover', source: 'ideas-2026-11-21.md', added: ref(t - 864e5), done: false },
-      { id: 'B0000000-0000-4000-8000-000000000003', text: 'Write about the cost of context switching', source: 'added in app', added: ref(t - 864e5 * 4), done: true, updated: ref(t - 864e5 * 2) },
+      { id: 'B0000000-0000-4000-8000-000000000001', text: 'Amazon cut 14,000 jobs and the stock went up.', source: 'Elon', added: ref(t - 3600e3), done: false,
+        spark: { status: 'new', sparkType: 'data-vs-story', theme: 'Work', context: 'Investors increasingly reward layoffs as a sign of “efficiency”, even at profitable companies.',
+          question: 'Have layoffs become something companies announce to please investors? Do you buy that?', source: 'https://www.reuters.com/business/amazon-layoffs' } },
+      { id: 'B0000000-0000-4000-8000-000000000002', text: 'Zapier’s own docs quietly stopped calling it “no-code”.', source: 'Elon', added: ref(t - 3600e3 + 1), done: false,
+        spark: { status: 'new', sparkType: 'quietly-changed', theme: 'Automation', wildcard: true, context: 'The 2023 docs said anyone could build without code. This year’s pages talk about “builders” and code steps.',
+          question: 'Was no-code ever real, or just a phase of the marketing?', source: 'https://zapier.com/blog' } },
+      { id: 'B0000000-0000-4000-8000-000000000003', text: 'Agencies are dead.', source: 'ideas-2026-11-21.md', added: ref(t - 864e5 * 2), done: false,
+        spark: { status: 'backlog', sparkType: 'my-own-note' } },
+      { id: 'B0000000-0000-4000-8000-000000000004', text: 'Two founders say AI agents replaced their ops hire; their job boards say otherwise.', source: 'Elon', added: ref(t - 864e5 * 2), done: false, updated: ref(t - 864e5),
+        spark: { status: 'backlog', sparkType: 'disagreement', theme: 'AI agents at work', rating: 'fire', ratedAt: ref(t - 864e5), reason: 'I’ve seen both sides of this in client work',
+          context: 'Both posted the same week. One hired two ops people a month later.', question: 'Who’s telling the truth, the post or the job board?', source: 'https://news.ycombinator.com/item?id=1' } },
+      { id: 'B0000000-0000-4000-8000-000000000005', text: 'Most “AI automation” demos break on the second real invoice.', source: 'Elon', added: ref(t - 864e5 * 5), done: true, updated: ref(t - 864e5 * 3),
+        spark: { status: 'dropped', sparkType: 'niche-take', rating: 'meh', ratedAt: ref(t - 864e5 * 4), reason: 'good topic, boring angle', makeItFire: 'a specific demo with a name',
+          question: 'Have you seen one survive a month?', context: 'Practitioners on r/automation keep posting the same failure.', source: 'https://reddit.com/r/automation' } },
+      { id: 'B0000000-0000-4000-8000-000000000006', text: 'Logging every hour made me write less.', source: 'Elon', added: ref(t - 864e5 * 13), done: true, updated: ref(t - 864e5 * 5),
+        spark: { status: 'published', sparkType: 'my-own-note', rating: 'fire', ratedAt: ref(t - 864e5 * 12), reason: 'personal stakes', piece: 'A0000000-0000-4000-8000-000000000004',
+          question: 'Last month you wrote “tracking is procrastination”. Want to argue that?', publishedLink: 'https://x.com/i/status/1', result: '8.2k views, 31 replies. Easy to write.' } },
     ],
+    taste: { by: 'Elon', updated: ref(t - 864e5 * 6), text: '- Prefers personal stakes over industry news.\n- Rejects anything that needs a chart to make sense.\n- Contrarian takes only work when there’s a clear villain.' },
     accountability: { dailyGoal: 500, byDevice: { 'SHOT-DEVICE': history } },
     tombstones: {},
   }));

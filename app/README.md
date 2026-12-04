@@ -7,7 +7,7 @@ data from the Electron version carries over unchanged.
 - **`ui/`**: the window, HTML/CSS/JS (the UI, the editor, motion and covers). `ui/renderer/desk.js` is the
   `window.desk` API that `app.js` uses, backed by Tauri commands.
 - **`core/`** (`wd-core`): everything behind the window: the data model, saving, the sync merge rules, the
-  network sync, the ideas inbox, smart covers (Codex), the 15 agent tools, the loopback bridge and the MCP
+  network sync, sparks and the inbox, smart covers (Codex), the 18 agent tools, the loopback bridge and the MCP
   server. Also the `writing-desk-cli` binary (CLI and MCP server; installed as `writing-desk`).
 - **`desktop/`**: the Tauri shell: window, menus, clipboard, file panels, drag-out, the `wdfont:` font
   scheme, and the review harness (`WD_SHOTS`, `WD_BENCH`).

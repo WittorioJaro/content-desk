@@ -10,7 +10,12 @@ const STEPS: &[(&str, u64, Option<&str>)] = &[
     ("", 1800, Some("1-editor")),
     ("document.body.classList.add('writing')", 900, Some("2-writing")),
     ("document.body.classList.remove('writing'); document.querySelector('#btn-articles').click()", 900, Some("3-articles")),
-    ("window.__desk.closeAll(); document.querySelector('#btn-prompts').click()", 900, Some("4-prompts")),
+    ("window.__desk.closeAll(); localStorage.setItem('sparkTab', '\"rate\"'); document.querySelector('#btn-sparks').click(); document.querySelector('#sp-tabs [data-v=\"rate\"]').click()", 900, Some("4-sparks-rate")),
+    ("document.querySelector('#spark-list li.sp-card .rate.r-meh').click()", 700, Some("4b-sparks-rating")),
+    ("document.activeElement.blur(); document.querySelector('#sp-tabs [data-v=\"backlog\"]').click()", 700, Some("4c-sparks-backlog")),
+    ("document.querySelector('#sp-tabs [data-v=\"log\"]').click()", 700, Some("4d-sparks-log")),
+    ("document.querySelector('#sp-tabs [data-v=\"taste\"]').click()", 700, Some("4e-sparks-taste")),
+    ("document.querySelector('#sp-tabs [data-v=\"rate\"]').click(); window.__desk.closeAll()", 400, None),
     ("window.__desk.openOverlay('momentum')", 2200, Some("5-momentum")),
     ("window.__desk.openOverlay('covers')", 1500, Some("6-covers")),
     ("window.__desk.openOverlay('sync')", 900, Some("7-sync")),
@@ -30,6 +35,11 @@ const STEPS: &[(&str, u64, Option<&str>)] = &[
     ("document.querySelector('#blk-plus').click()", 500, Some("15-block-menu")),
     ("document.querySelector('#blk-menu').classList.remove('open'); document.querySelector('#scroller').scrollTop = 700", 400, Some("16-image-divider")),
     ("document.querySelector('#scroller').scrollTop = 0; document.querySelector('#btn-copy').click()", 900, Some("17-copy-tray")),
+    // A full spark round: rate the first one fire with a reason, then start writing it from the backlog.
+    ("window.__desk.closeAll(); document.querySelector('#btn-sparks').click(); document.querySelector('#sp-tabs [data-v=\"rate\"]').click()", 900, None),
+    ("document.querySelector('#spark-list li.sp-card .rate.r-fire').click(); document.activeElement.value = 'I lived this at my last job'; document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))", 1200, Some("18-rated-fire")),
+    ("document.querySelector('#sp-tabs [data-v=\"backlog\"]').click()", 700, Some("19-backlog-after-rating")),
+    ("document.querySelector('#spark-list li.sp-card .primary').click()", 1400, Some("20-writing-from-spark")),
 ];
 
 fn window_number(app: &AppHandle) -> Option<isize> {

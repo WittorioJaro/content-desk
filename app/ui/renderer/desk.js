@@ -43,6 +43,7 @@
     syncNow: () => invoke('sync_now'),
     exportCover: (bytes, name) => raw('export_cover', bytes, { 'x-name': encodeURIComponent(name || '') }),
     reveal: (which) => invoke('reveal', { which: String(which) }),
+    openLink: (url) => invoke('open_link', { url: String(url) }),
     selectCover: (id, choice, mode = 'x') => invoke('select_cover', { id, choice: choice || null, mode }),
     coverSettings: (s) => invoke('cover_settings', { settings: s || {} }),
     suggestCovers: (id, mode = 'x') => invoke('suggest_covers', { id, mode }),

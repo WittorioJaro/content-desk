@@ -55,6 +55,8 @@ public struct Idea: Codable, Identifiable, Equatable {
     public var done: Bool
     /// Last change (e.g. ticking it done). Used to pick the newest version when syncing.
     public var updated: Date?
+    /// The spark record (tension context, question, rating, status…). Kept as-is: the app owns its shape.
+    public var spark: JSONValue?
 
     public init(id: UUID = UUID(), text: String, source: String, added: Date = Date(), done: Bool = false) {
         self.id = id
@@ -65,6 +67,69 @@ public struct Idea: Codable, Identifiable, Equatable {
     }
 
     var lastChange: Date { updated ?? added }
+}
+
+/// Taste rules for the Sparks panel. Newest edit wins.
+public struct TasteRules: Codable, Equatable {
+    public var by: String
+    public var text: String
+    public var updated: Date
+
+    public init(by: String, text: String, updated: Date) {
+        self.by = by
+        self.text = text
+        self.updated = updated
+    }
+}
+
+/// Any JSON value, kept exactly as received (for records only the app interprets).
+public enum JSONValue: Codable, Equatable {
+    case null
+    case bool(Bool)
+    case number(Double)
+    case string(String)
+    case array([JSONValue])
+    case object([String: JSONValue])
+
+    struct Key: CodingKey {
+        var stringValue: String
+        var intValue: Int? { nil }
+        init(stringValue: String) { self.stringValue = stringValue }
+        init?(intValue: Int) { nil }
+    }
+
+    public init(from decoder: Decoder) throws {
+        if let c = try? decoder.container(keyedBy: Key.self) {
+            var o: [String: JSONValue] = [:]
+            for k in c.allKeys { o[k.stringValue] = try c.decode(JSONValue.self, forKey: k) }
+            self = .object(o)
+            return
+        }
+        if var a = try? decoder.unkeyedContainer() {
+            var out: [JSONValue] = []
+            while !a.isAtEnd { out.append(try a.decode(JSONValue.self)) }
+            self = .array(out)
+            return
+        }
+        let c = try decoder.singleValueContainer()
+        if c.decodeNil() { self = .null }
+        else if let b = try? c.decode(Bool.self) { self = .bool(b) }
+        else if let n = try? c.decode(Double.self) { self = .number(n) }
+        else { self = .string(try c.decode(String.self)) }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        switch self {
+        case .null: var c = encoder.singleValueContainer(); try c.encodeNil()
+        case .bool(let b): var c = encoder.singleValueContainer(); try c.encode(b)
+        case .number(let n): var c = encoder.singleValueContainer(); try c.encode(n)
+        case .string(let s): var c = encoder.singleValueContainer(); try c.encode(s)
+        case .array(let a): var c = encoder.unkeyedContainer(); for v in a { try c.encode(v) }
+        case .object(let o):
+            var c = encoder.container(keyedBy: Key.self)
+            for (k, v) in o { try c.encode(v, forKey: Key(stringValue: k)) }
+        }
+    }
 }
 
 public struct CoverSeedData: Codable, Equatable {
@@ -188,9 +253,11 @@ public struct AppState: Codable, Equatable {
     public var tombstones: [String: Date] = [:]
     /// Article id -> chosen cover & Codex suggestions (PNG bytes sync separately via /v1/blobs).
     public var covers: [String: ArticleCover] = [:]
+    /// Taste rules for the Sparks panel.
+    public var taste: TasteRules?
     public init() {}
 
-    enum CodingKeys: String, CodingKey { case articles, ideas, accountability, tombstones, covers }
+    enum CodingKeys: String, CodingKey { case articles, ideas, accountability, tombstones, covers, taste }
 
     // Every field is optional on decode so files written by older versions still load.
     public init(from decoder: Decoder) throws {
@@ -200,6 +267,7 @@ public struct AppState: Codable, Equatable {
         accountability = try c.decodeIfPresent(Accountability.self, forKey: .accountability) ?? Accountability()
         tombstones = try c.decodeIfPresent([String: Date].self, forKey: .tombstones) ?? [:]
         covers = try c.decodeIfPresent([String: ArticleCover].self, forKey: .covers) ?? [:]
+        taste = try? c.decodeIfPresent(TasteRules.self, forKey: .taste)
     }
 
     public var referencedBlobHashes: Set<String> {

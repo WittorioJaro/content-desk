@@ -44,7 +44,7 @@ fn setup() {
 3. Generic MCP JSON config:
 {}
 
-Tip: Keep Writing Desk open while your agent works — drafts, covers, and prompts appear live in the window and sync automatically. If the app is closed, tools read and write your local workspace directly.
+Tip: Keep Writing Desk open while your agent works — drafts, covers, and sparks appear live in the window and sync automatically. If the app is closed, tools read and write your local workspace directly.
 ",
         serde_json::to_string_pretty(&cfg).unwrap()
     );

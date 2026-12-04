@@ -3,6 +3,7 @@
 //! Dates are raw numbers: seconds since 2001-01-01 (Apple's reference date), exactly as the Swift side
 //! writes them. UUIDs are upper-case strings.
 
+use crate::spark::{self, Spark, Status as SparkStatus};
 use crate::{doc, jsnum};
 use anyhow::{anyhow, bail, Result};
 use chrono::{Datelike, Duration, Local, NaiveDate, TimeZone};
@@ -122,7 +123,12 @@ pub struct Idea {
     pub added: f64,
     pub done: bool,
     pub id: String,
+    /// Who added it: an agent's name, "added in app", or the inbox file it came from.
     pub source: String,
+    /// The spark record (see [`crate::spark`]). Older ideas have none and read as your own notes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spark: Option<Spark>,
+    /// For a spark, its one-line tension.
     pub text: String,
     #[serde(skip_serializing_if = "Option::is_none", serialize_with = "jsnum::opt")]
     pub updated: Option<f64>,
@@ -131,7 +137,31 @@ impl Idea {
     pub fn last_change(&self) -> f64 {
         self.updated.unwrap_or(self.added)
     }
+    pub fn status(&self) -> SparkStatus {
+        match &self.spark {
+            Some(s) => s.status,
+            None if self.done => SparkStatus::Written,
+            None => SparkStatus::Backlog,
+        }
+    }
+    /// The spark record, creating the "own note" reading of an older idea on first change.
+    pub fn spark_mut(&mut self) -> &mut Spark {
+        let status = self.status();
+        self.spark.get_or_insert_with(|| Spark { status, ..Spark::own_note() })
+    }
 }
+
+/// Taste rules: what makes the writer want to write, distilled from ratings. An agent proposes them; the
+/// writer's edits are final (agents must pass the version they read, see `set_taste_rules`).
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct TasteRules {
+    /// "you" when edited in the app, otherwise the agent's name.
+    pub by: String,
+    pub text: String,
+    #[serde(serialize_with = "jsnum::num")]
+    pub updated: f64,
+}
+pub const BY_YOU: &str = "you";
 
 pub type Days = BTreeMap<String, i64>;
 
@@ -240,6 +270,8 @@ pub struct AppState {
     pub articles: Vec<Article>,
     pub covers: BTreeMap<String, ArticleCover>,
     pub ideas: Vec<Idea>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub taste: Option<TasteRules>,
     #[serde(serialize_with = "jsnum::map")]
     pub tombstones: BTreeMap<String, f64>,
 }
@@ -348,6 +380,16 @@ fn decode_idea(v: &Value) -> Result<Idea> {
             Some(u) => Some(decode_date(u, "idea.updated")?),
             None => None,
         },
+        spark: present(i.get("spark")).and_then(spark::decode),
+    })
+}
+
+fn decode_taste(v: &Value) -> Option<TasteRules> {
+    let t = v.as_object()?;
+    Some(TasteRules {
+        by: t.get("by").and_then(|b| b.as_str()).unwrap_or(BY_YOU).to_string(),
+        text: t.get("text")?.as_str()?.to_string(),
+        updated: decode_date(t.get("updated")?, "taste.updated").ok()?,
     })
 }
 
@@ -503,6 +545,7 @@ pub fn decode_state(raw: &Value) -> Result<AppState> {
     if let Some(a) = present(r.get("ideas")) {
         st.ideas = a.as_array().ok_or_else(|| anyhow!("ideas is not an array"))?.iter().map(decode_idea).collect::<Result<_>>()?;
     }
+    st.taste = present(r.get("taste")).and_then(decode_taste);
     st.accountability = decode_accountability(r.get("accountability"))?;
     Ok(st)
 }

@@ -6,11 +6,13 @@ use crate::desk::{lock, CoverNotify, Desk, Shared};
 use crate::doc;
 use crate::model::{self, *};
 use crate::seed::{seed_from, STYLES};
+use crate::spark::{self, Rating, Spark, Status as SparkStatus};
+use chrono::TimeZone;
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Map, Value};
 use std::sync::Arc;
 
-pub const SERVER_INSTRUCTIONS: &str = "Writing Desk is a local macOS writing app for drafting X Articles (long-form posts with 5:2 covers) and YouTube videos (scripts/descriptions with 16:9 thumbnails), plus a separate Prompts/Ideas panel and daily word-count Momentum tracking.
+pub const SERVER_INSTRUCTIONS: &str = "Writing Desk is a local macOS writing app for drafting X Articles (long-form posts with 5:2 covers) and YouTube videos (scripts/descriptions with 16:9 thumbnails), plus a separate Sparks panel (things to react to, never text) and daily word-count Momentum tracking.
 
 Key concepts:
 - **Pieces** are drafted posts. Each piece can hold an X article (title + body + 5:2 cover) and/or a YouTube video draft (youtube_title + youtube_body + 16:9 thumbnail). A piece is \"open\" until its active formats are marked posted, at which point it \"settles\".
@@ -21,7 +23,7 @@ Key concepts:
   - `![alt](wd-image:<sha256>.<ext>)` for an embedded image (import images first with `attach_image`)
   - Blank lines separate paragraphs. Never wrap plain prose in bold/italic markdown if unnecessary; keep it clean and readable.
 - **Covers**: Every piece can have a cover (X: 5:2, YouTube: 16:9). The fastest way to give a new draft a great-looking cover immediately is an offline drawn cover via `cover: { style: \"Horizon\" }` (styles: Bloom, Horizon, Orbit, Rhythm, Mosaic, Waves, optional integer `variant`). You can also set a custom PNG/image via `image_path`, or ask Codex to paint 3 covers with `generate_covers`.
-- **Ideas / Prompts**: Short 1-line prompts kept in the Prompts panel (\"From the inbox\"), separate from drafted pieces. Use `add_ideas` when the user wants to capture raw ideas for later, or `create_piece` (in parallel for multiple posts!) when the user wants actual drafts created.
+- **Sparks**: The Sparks panel holds short provocations for the writer to react to, never drafts. A spark is a *tension* (one plain line: a contradiction, a belief that might be wrong, a \"wait, why?\"), *context* (1-2 sentences, enough to have an opinion without research), a direct *question* to the writer, and a *source* (link or reference). The writer rates each one fire / meh / no with a one-line reason; fire goes to the backlog, which writing sessions start from. Deliver with `add_sparks`, read ratings and reasons with `list_sparks` (the reasons are the taste signal), record outcomes with `update_spark`, and keep the distilled taste rules with `get_taste_rules` / `set_taste_rules` (the writer's edits are final). Never put post wording, hooks, titles or drafts in a spark. The writer writes everything.
 - **Word count & streak**: Agent-written edits default to `count_toward_goal: false` so AI drafts don't inflate the user's personal daily writing streak unless explicitly requested.";
 
 /// What the tools can ask of whoever runs them (the live app, or nothing when offline).
@@ -230,8 +232,75 @@ fn format_detail(d: &Desk, a: &Article) -> Value {
     out
 }
 
-fn format_idea(i: &Idea) -> Value {
-    json!({ "id": i.id, "text": i.text, "source": i.source, "done": i.done, "added": iso(Some(i.added)), "updated": iso(i.updated) })
+fn format_spark(st: &AppState, i: &Idea) -> Value {
+    let sp = i.spark.clone().unwrap_or_else(|| Spark { status: i.status(), ..Spark::own_note() });
+    let piece = sp.piece.as_deref().map(|pid| match st.article(pid) {
+        Some(a) => json!({ "id": pid, "title": a.title, "posted_x": a.is_posted(Mode::X), "posted_youtube": a.is_posted(Mode::Youtube) }),
+        None => json!({ "id": pid, "deleted": true }),
+    });
+    json!({
+        "id": i.id, "tension": i.text, "context": sp.context, "question": sp.question, "source": sp.source,
+        "spark_type": sp.spark_type, "theme": sp.theme, "series": sp.series, "wildcard": sp.wildcard,
+        "status": sp.status.as_str(), "rating": sp.rating.map(|r| r.as_str()), "reason": sp.reason, "make_it_fire": sp.make_it_fire,
+        "rated_at": iso(sp.rated_at), "piece": piece, "published_link": sp.published_link, "result": sp.result,
+        "added_by": i.source, "delivered": iso(Some(i.added)), "updated": iso(i.updated),
+    })
+}
+
+fn rated_since(st: &AppState, since: Option<f64>) -> usize {
+    st.ideas.iter().filter_map(|i| i.spark.as_ref()?.rated_at).filter(|t| since.map_or(true, |s| *t > s)).count()
+}
+
+fn spark_summary(st: &AppState) -> Value {
+    let mut by_status = Map::new();
+    for status in SparkStatus::ALL {
+        by_status.insert(status.as_str().into(), json!(st.ideas.iter().filter(|i| i.status() == status).count()));
+    }
+    let mut by_rating = Map::new();
+    for r in [Rating::Fire, Rating::Meh, Rating::No] {
+        by_rating.insert(r.as_str().into(), json!(st.ideas.iter().filter(|i| i.spark.as_ref().and_then(|s| s.rating) == Some(r)).count()));
+    }
+    let rules_at = st.taste.as_ref().map(|t| t.updated);
+    json!({
+        "by_status": by_status, "by_rating": by_rating, "rated_total": rated_since(st, None),
+        "taste_rules_updated": iso(rules_at), "rated_since_taste_rules_update": rated_since(st, rules_at),
+    })
+}
+
+fn format_taste(st: &AppState) -> Value {
+    let rules_at = st.taste.as_ref().map(|t| t.updated);
+    match &st.taste {
+        Some(t) => json!({ "text": t.text, "updated_by": t.by, "edited_by_writer": t.by == BY_YOU, "updated": iso(Some(t.updated)), "rated_total": rated_since(st, None), "rated_since_update": rated_since(st, rules_at) }),
+        None => json!({ "text": Value::Null, "updated_by": Value::Null, "edited_by_writer": false, "updated": Value::Null, "rated_total": rated_since(st, None), "rated_since_update": rated_since(st, None) }),
+    }
+}
+
+/// `since` as a local day ("2026-12-01") or an ISO time.
+fn parse_since(v: &str) -> Result<f64> {
+    let v = v.trim();
+    if let Ok(d) = chrono::NaiveDate::parse_from_str(v, "%Y-%m-%d") {
+        let t = chrono::Local.from_local_datetime(&d.and_hms_opt(0, 0, 0).unwrap()).earliest().ok_or_else(|| anyhow!("Invalid day \"{v}\""))?;
+        return Ok(from_unix_ms(t.timestamp_millis() as f64));
+    }
+    match chrono::DateTime::parse_from_rfc3339(v) {
+        Ok(t) => Ok(from_unix_ms(t.timestamp_millis() as f64)),
+        Err(_) => bail!("\"since\" must be a day (2026-12-01) or an ISO time."),
+    }
+}
+
+fn opt_text(args: &Map<String, Value>, k: &str, max: usize) -> Result<Option<String>> {
+    match args.get(k) {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(String::new())),
+        Some(Value::String(x)) => {
+            let t = if k == "result" { x.trim().to_string() } else { spark::clean(x).unwrap_or_default() };
+            if t.chars().count() > max {
+                bail!("\"{k}\" is too long (max {max} characters).");
+            }
+            Ok(Some(t))
+        }
+        Some(_) => bail!("\"{k}\" must be a string."),
+    }
 }
 
 fn resolve_style(v: &Value) -> Result<i64> {
@@ -455,27 +524,60 @@ pub fn tool_defs() -> Vec<ToolDef> {
                 "piece_id": { "type": "string", "description": "Optional piece UUID to append the image block to." },
                 "mode": mode_prop("Draft body to append to when piece_id is given (default \"x\")."),
             }), &["file_path"]) },
-        ToolDef { name: "list_ideas", mutates: false, annotations: ann(true, false, true, false),
-            description: "List prompt ideas in the Prompts panel (\"From the inbox\"), separate from drafted pieces.".into(),
+        ToolDef { name: "list_sparks", mutates: false, annotations: ann(true, false, true, false),
+            description: "List sparks in the Sparks panel, newest first, with the writer's ratings (fire/meh/no), one-line reasons and \"make it fire\" notes, plus a summary (counts by status and rating, how many were rated since the taste rules last changed). Read this before delivering a batch so you don't repeat a tension, and when updating the taste rules. Reasons on meh are the most useful near-misses.".into(),
             input_schema: obj(json!({
-                "status": { "type": "string", "enum": ["open", "done", "all"], "description": "Filter by completion: \"open\" (default), \"done\", or \"all\"." },
-                "query": { "type": "string", "description": "Optional case-insensitive substring filter on idea text." },
+                "status": { "type": "string", "enum": ["all", "new", "backlog", "written", "published", "dropped", "rated", "unrated"], "description": "Filter: \"new\" (delivered, not rated yet), \"backlog\" (rated fire or the writer's own notes), \"written\", \"published\", \"dropped\", \"rated\", \"unrated\", or \"all\" (default)." },
+                "rating": { "type": "string", "enum": ["fire", "meh", "no"], "description": "Only sparks with this rating." },
+                "since": { "type": "string", "description": "Only sparks delivered on or after this local day (\"2026-12-01\") or ISO time." },
+                "query": { "type": "string", "description": "Case-insensitive search across tension, context, question, theme, series and reason." },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 1000, "description": "Maximum sparks to return (default 100)." },
             }), &[]) },
-        ToolDef { name: "add_ideas", mutates: true, annotations: ann(false, false, true, false),
-            description: "Add one or more short prompt ideas to the Prompts panel (separate from drafted pieces). Useful for capturing raw post ideas or prompts for later; use create_piece to actually draft posts.".into(),
+        ToolDef { name: "add_sparks", mutates: true, annotations: ann(false, false, false, false),
+            description: "Deliver sparks (a daily batch is 10-15, about 20% wildcards) to the Sparks panel, where the writer rates them. Each spark must be a tension packaged as an invitation to argue, not a topic or a data point: \"tension\" (one plain line, specific: a name, a number or a moment, something a smart person could disagree with), \"context\" (1-2 sentences, no jargon), \"question\" (asks the writer directly for a reaction, ends with \"?\"), \"source\" (link or reference), \"spark_type\". Never include post wording, hooks, titles or drafts: the writer writes everything. Sparks that break the rules are rejected with the reason; tensions already in the library are skipped.".into(),
             input_schema: obj(json!({
-                "ideas": { "type": "array", "minItems": 1, "items": { "type": "string" }, "description": "List of idea/prompt strings to add." },
-                "source": { "type": "string", "description": "Optional source label shown under each idea (defaults to \"added by agent\")." },
-                "dedupe": { "type": "boolean", "description": "If true (default), skip ideas that already exist (case-insensitive)." },
-            }), &["ideas"]) },
-        ToolDef { name: "update_idea", mutates: true, annotations: ann(false, false, true, false),
-            description: "Mark a prompt idea in the Prompts panel as done (true) or open/not done (false). Useful after turning an idea into a draft piece.".into(),
+                "sparks": { "type": "array", "minItems": 1, "maxItems": 30, "items": {
+                    "type": "object", "additionalProperties": false,
+                    "properties": {
+                        "tension": { "type": "string", "maxLength": spark::MAX_TENSION, "description": "One line in plain language: the contradiction, the belief that might be wrong, the \"wait, why?\". E.g. \"Amazon cut 14,000 jobs and the stock went up.\"" },
+                        "context": { "type": "string", "maxLength": spark::MAX_CONTEXT, "description": "1-2 sentences, enough to form an opinion without researching. Optional only for my-own-note." },
+                        "question": { "type": "string", "maxLength": spark::MAX_QUESTION, "description": "A direct question inviting a reaction, ending with \"?\". E.g. \"Do you buy that?\", \"Have you seen this in your own work?\"" },
+                        "source": { "type": "string", "description": "Link or reference (primary sources welcome as raw material). Optional only for my-own-note, where it can name the note." },
+                        "spark_type": { "type": "string", "enum": spark::SPARK_TYPES, "description": "contrarian (everyone says X, evidence shows Y), data-vs-story (a real number that contradicts the common story), disagreement (two smart people completely disagree), quietly-changed (used to be true, quietly stopped), niche-take (a practitioner take that would anger the mainstream), my-own-note (something the writer said earlier and never followed up), other." },
+                        "theme": { "type": "string", "description": "Topic area, e.g. \"AI agents at work\"." },
+                        "series": { "type": "string", "description": "Recurring series this spark is meant for, if any." },
+                        "wildcard": { "type": "boolean", "description": "True for the ~20% outside the writer's usual pattern (keeps the feed out of a bubble)." },
+                    },
+                    "required": ["tension", "question", "spark_type"],
+                }, "description": "The sparks to deliver." },
+                "added_by": { "type": "string", "description": "Your name as shown on each spark (e.g. \"Elon\"). Defaults to \"agent\"." },
+            }), &["sparks"]) },
+        ToolDef { name: "update_spark", mutates: true, annotations: ann(false, false, true, false),
+            description: "Update one spark: record a rating and reason the writer gave you in chat (fire moves a new spark to the backlog, meh/no drop it), change its status, link the piece it became, or log the published link and how it performed (views, likes, replies, the writer's own feeling). Only the fields you pass change; pass null to clear a text field.".into(),
             input_schema: obj(json!({
-                "id": { "type": "string", "description": "UUID of the idea (from list_ideas or add_ideas)." },
-                "done": { "type": "boolean", "description": "true to mark done, false to reopen." },
-            }), &["id", "done"]) },
+                "id": { "type": "string", "description": "UUID of the spark (from list_sparks or add_sparks)." },
+                "rating": { "type": "string", "enum": ["fire", "meh", "no"], "description": "The writer's rating. Only record what the writer actually said." },
+                "reason": { "type": ["string", "null"], "description": "The writer's one-line reason, in the writer's words." },
+                "make_it_fire": { "type": ["string", "null"], "description": "What would turn it into a fire, in the writer's words." },
+                "status": { "type": "string", "enum": ["new", "backlog", "written", "published", "dropped"], "description": "Move the spark." },
+                "piece_id": { "type": ["string", "null"], "description": "UUID of the piece written from this spark." },
+                "published_link": { "type": ["string", "null"], "description": "Link to the published post. Setting it marks the spark published unless you pass a status." },
+                "result": { "type": ["string", "null"], "description": "How it performed: numbers you verified plus the writer's own take." },
+                "theme": { "type": ["string", "null"], "description": "Retag the topic area." },
+                "series": { "type": ["string", "null"], "description": "Retag the series." },
+            }), &["id"]) },
+        ToolDef { name: "get_taste_rules", mutates: false, annotations: ann(true, false, true, false),
+            description: "Read the taste rules: the short, plain-language rules distilled from the writer's ratings, reasons and make-it-fire notes, used to filter future batches. Says who changed them last and how many sparks were rated since. Pass the returned \"updated\" to set_taste_rules.".into(),
+            input_schema: obj(json!({}), &[]) },
+        ToolDef { name: "set_taste_rules", mutates: true, annotations: ann(false, false, false, false),
+            description: "Replace the taste rules (every 1-2 weeks or ~100 rated sparks). Read them first with get_taste_rules and keep every rule the writer wrote or edited: the writer's edits are final. Rules are concrete and plain (\"Prefers personal stakes over industry news.\"). Fails if the rules changed since you read them.".into(),
+            input_schema: obj(json!({
+                "text": { "type": "string", "minLength": 1, "maxLength": 8000, "description": "The full rules, one per line (Markdown bullets are fine)." },
+                "expected_updated": { "type": ["string", "null"], "description": "The \"updated\" value get_taste_rules returned (null if there were no rules yet)." },
+                "by": { "type": "string", "description": "Your name (e.g. \"Elon\"). Defaults to \"agent\"." },
+            }), &["text", "expected_updated"]) },
         ToolDef { name: "import_inbox", mutates: true, annotations: ann(false, false, true, false),
-            description: "Import any pending .txt or .md files from the Writing Desk inbox/ folder into the Prompts panel and archive processed files to inbox/imported/.".into(),
+            description: "Import any pending .txt or .md files from the Writing Desk inbox/ folder (the writer's quick notes and memo lines, one per line) into the Sparks backlog as the writer's own notes, and archive processed files to inbox/imported/.".into(),
             input_schema: obj(json!({}), &[]) },
         ToolDef { name: "set_daily_goal", mutates: true, annotations: ann(false, false, true, false),
             description: "Set the daily writing word-count goal (minimum 50 words).".into(),
@@ -498,7 +600,8 @@ pub fn list_resources() -> Value {
     json!([
         { "uri": "writing-desk://status", "name": "Workspace Status", "description": "Overview of Writing Desk counts, daily writing streak/momentum, sync status, and cover settings.", "mimeType": "application/json" },
         { "uri": "writing-desk://pieces", "name": "All Pieces", "description": "Summary list of all drafted pieces (X articles and YouTube videos), newest updated first.", "mimeType": "application/json" },
-        { "uri": "writing-desk://ideas", "name": "Open Prompts / Ideas", "description": "All open prompt ideas currently in the Prompts panel.", "mimeType": "application/json" },
+        { "uri": "writing-desk://sparks", "name": "Sparks to rate and backlog", "description": "Sparks waiting for a rating and the backlog writing sessions start from.", "mimeType": "application/json" },
+        { "uri": "writing-desk://taste", "name": "Taste rules", "description": "The writer's current taste rules.", "mimeType": "application/json" },
     ])
 }
 
@@ -506,7 +609,12 @@ pub fn read_resource(shared: &Shared, host: &dyn Host, uri: &str) -> Result<Valu
     match uri {
         "writing-desk://status" => call_tool(shared, host, "get_status", &json!({})),
         "writing-desk://pieces" => call_tool(shared, host, "list_pieces", &json!({ "limit": 500 })),
-        "writing-desk://ideas" => call_tool(shared, host, "list_ideas", &json!({ "status": "open" })),
+        "writing-desk://sparks" => {
+            let mut v = call_tool(shared, host, "list_sparks", &json!({ "status": "new", "limit": 1000 }))?;
+            v["backlog"] = call_tool(shared, host, "list_sparks", &json!({ "status": "backlog", "limit": 1000 }))?["sparks"].take();
+            Ok(v)
+        }
+        "writing-desk://taste" => call_tool(shared, host, "get_taste_rules", &json!({})),
         _ => {
             if let Some(id) = uri.strip_prefix("writing-desk://pieces/") {
                 if !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
@@ -545,14 +653,13 @@ pub fn call_tool(shared: &Shared, host: &dyn Host, name: &str, args: &Value) -> 
             let today = model::today();
             let tw = words_on(acc, today);
             let open = st.articles.iter().filter(|a| !is_settled(&d, a, "all")).count();
-            let open_ideas = st.ideas.iter().filter(|i| !i.done).count();
             let recent: Vec<Value> = recent(acc, 14, today).into_iter().map(|(day, words)| json!({ "day": day, "words": words })).collect();
             let st_paths = &d.ws.store;
             Ok(json!({
                 "live_app_connected": live,
                 "writable": d.ws.writable(),
                 "load_error": d.ws.load_error,
-                "counts": { "pieces_total": st.articles.len(), "pieces_open": open, "pieces_settled": st.articles.len() - open, "ideas_open": open_ideas, "ideas_done": st.ideas.len() - open_ideas },
+                "counts": { "pieces_total": st.articles.len(), "pieces_open": open, "pieces_settled": st.articles.len() - open, "sparks_to_rate": st.ideas.iter().filter(|i| i.status() == SparkStatus::New).count(), "sparks_backlog": st.ideas.iter().filter(|i| i.status() == SparkStatus::Backlog).count(), "sparks_total": st.ideas.len() },
                 "momentum": {
                     "today_words": tw, "daily_goal": acc.daily_goal, "goal_met": goal_met(acc, today),
                     "words_remaining": (acc.daily_goal - tw).max(0), "streak_days": streak(acc, today),
@@ -806,64 +913,163 @@ pub fn call_tool(shared: &Shared, host: &dyn Host, name: &str, args: &Value) -> 
             }
             Ok(out)
         }
-        "list_ideas" => {
+        "list_sparks" => {
             let d = lock(shared);
-            let status = s(args, "status").filter(|k| ["open", "done", "all"].contains(k)).unwrap_or("open");
+            let st = &d.ws.state;
+            let status = s(args, "status").unwrap_or("all");
+            if !["all", "rated", "unrated"].contains(&status) && SparkStatus::parse(status).is_none() {
+                bail!("Unknown status \"{status}\".");
+            }
+            let rating = match s(args, "rating") {
+                Some(r) => Some(Rating::parse(r).ok_or_else(|| anyhow!("\"rating\" must be fire, meh or no."))?),
+                None => None,
+            };
+            let since = s(args, "since").map(parse_since).transpose()?;
             let q = s(args, "query").map(|q| crate::jsstr::trim(q).to_lowercase()).unwrap_or_default();
-            let mut ideas: Vec<&Idea> = d.ws.state.ideas.iter().filter(|i| {
-                !(status == "open" && i.done || status == "done" && !i.done || !q.is_empty() && !i.text.to_lowercase().contains(&q))
+            let limit = json_int(args.get("limit")).unwrap_or(100).clamp(1, 1000) as usize;
+            let mut list: Vec<&Idea> = st.ideas.iter().filter(|i| {
+                let sp = i.spark.as_ref();
+                let r = sp.and_then(|x| x.rating);
+                let ok_status = match status {
+                    "all" => true,
+                    "rated" => r.is_some(),
+                    "unrated" => r.is_none(),
+                    other => SparkStatus::parse(other) == Some(i.status()),
+                };
+                let ok_q = q.is_empty() || {
+                    let hay = [Some(i.text.as_str()), sp.and_then(|x| x.context.as_deref()), sp.and_then(|x| x.question.as_deref()), sp.and_then(|x| x.theme.as_deref()), sp.and_then(|x| x.series.as_deref()), sp.and_then(|x| x.reason.as_deref())];
+                    hay.iter().flatten().any(|h| h.to_lowercase().contains(&q))
+                };
+                ok_status && ok_q && rating.map_or(true, |want| r == Some(want)) && since.map_or(true, |t| i.added >= t)
             }).collect();
-            ideas.sort_by(|a, b| b.last_change().partial_cmp(&a.last_change()).unwrap_or(std::cmp::Ordering::Equal));
-            Ok(json!({ "total": ideas.len(), "ideas": ideas.into_iter().map(format_idea).collect::<Vec<_>>() }))
+            list.sort_by(|a, b| b.added.partial_cmp(&a.added).unwrap_or(std::cmp::Ordering::Equal));
+            let total = list.len();
+            list.truncate(limit);
+            Ok(json!({ "total": total, "sparks": list.into_iter().map(|i| format_spark(st, i)).collect::<Vec<_>>(), "summary": spark_summary(st) }))
         }
-        "add_ideas" => {
-            let list = args.get("ideas").and_then(|v| v.as_array()).filter(|l| !l.is_empty()).ok_or_else(|| anyhow!("\"ideas\" must be a non-empty array of strings."))?;
-            let source = s(args, "source").map(crate::jsstr::trim).filter(|s| !s.is_empty()).unwrap_or("added by agent").to_string();
-            let dedupe = args.get("dedupe") != Some(&Value::Bool(false));
-            let (added, skipped) = {
+        "add_sparks" => {
+            let list = args.get("sparks").and_then(|v| v.as_array()).filter(|l| !l.is_empty()).ok_or_else(|| anyhow!("\"sparks\" must be a non-empty array of spark objects."))?;
+            if list.len() > 30 {
+                bail!("Send at most 30 sparks per call (got {}).", list.len());
+            }
+            let by = s(args, "added_by").and_then(spark::clean).unwrap_or_else(|| "agent".into());
+            let (added, rejected, skipped) = {
                 let mut d = lock(shared);
                 let mut seen: std::collections::HashSet<String> = d.ws.state.ideas.iter().map(|i| i.text.to_lowercase()).collect();
-                let (mut added, mut skipped) = (vec![], vec![]);
-                for raw in list {
-                    let text = match raw {
-                        Value::String(s) => crate::jsstr::trim(s).to_string(),
-                        Value::Null => String::new(),
-                        other => other.to_string(),
-                    };
-                    if text.is_empty() {
-                        continue;
-                    }
-                    if dedupe && seen.contains(&text.to_lowercase()) {
-                        skipped.push(json!(text));
-                        continue;
-                    }
-                    seen.insert(text.to_lowercase());
-                    if let Some(id) = d.ws.add_idea(&text, &source)? {
-                        if let Some(i) = d.ws.state.ideas.iter().find(|x| x.id == id) {
-                            added.push(format_idea(i));
+                let (mut added, mut rejected, mut skipped) = (vec![], vec![], vec![]);
+                for (index, raw) in list.iter().enumerate() {
+                    let n = match spark::parse_new(raw).and_then(|n| spark::validate_new(&n).map(|_| n)) {
+                        Ok(n) => n,
+                        Err(error) => {
+                            rejected.push(json!({ "index": index, "tension": raw.get("tension"), "error": error }));
+                            continue;
                         }
+                    };
+                    if !seen.insert(n.tension.to_lowercase()) {
+                        skipped.push(json!({ "index": index, "tension": n.tension, "reason": "already in the spark library" }));
+                        continue;
                     }
+                    let id = d.ws.add_spark(&n, &by)?;
+                    let st = &d.ws.state;
+                    added.push(format_spark(st, st.ideas.iter().find(|x| x.id == id).unwrap()));
                 }
-                (added, skipped)
+                (added, rejected, skipped)
             };
             if !added.is_empty() {
                 host.state_changed();
             }
-            Ok(json!({ "added": added, "skipped": skipped, "live_app_updated": live }))
+            Ok(json!({ "added": added, "rejected": rejected, "skipped": skipped, "live_app_updated": live }))
         }
-        "update_idea" => {
+        "update_spark" => {
             let id = norm_id(args.get("id"))?;
+            let rating = match s(args, "rating") {
+                Some(r) => Some(Rating::parse(r).ok_or_else(|| anyhow!("\"rating\" must be fire, meh or no."))?),
+                None if args.get("rating").map_or(false, |v| !v.is_null()) => bail!("\"rating\" must be fire, meh or no."),
+                None => None,
+            };
+            let status = match s(args, "status") {
+                Some(x) => Some(SparkStatus::parse(x).ok_or_else(|| anyhow!("Unknown status \"{x}\"."))?),
+                None => None,
+            };
+            let reason = opt_text(args, "reason", spark::MAX_LINE)?;
+            let fire = opt_text(args, "make_it_fire", spark::MAX_LINE)?;
+            let link = opt_text(args, "published_link", spark::MAX_LINE)?;
+            let result = opt_text(args, "result", spark::MAX_RESULT)?;
+            let theme = opt_text(args, "theme", spark::MAX_LINE)?;
+            let series = opt_text(args, "series", spark::MAX_LINE)?;
+            let piece = match args.get("piece_id") {
+                None => None,
+                Some(Value::Null) => Some(None),
+                Some(v) => Some(Some(norm_id(Some(v))?)),
+            };
             let out = {
                 let mut d = lock(shared);
                 if !d.ws.state.ideas.iter().any(|i| i.id == id) {
-                    bail!("Idea not found: {id}");
+                    bail!("Spark not found: {id}");
                 }
-                let done = b(args, "done").ok_or_else(|| anyhow!("\"done\" must be a boolean."))?;
-                d.ws.set_idea_done(&id, done)?;
-                format_idea(d.ws.state.ideas.iter().find(|i| i.id == id).unwrap())
+                if let Some(Some(p)) = &piece {
+                    if d.ws.state.article(p).is_none() {
+                        bail!("Piece not found: {p}");
+                    }
+                }
+                match rating {
+                    Some(r) => d.ws.rate_spark(&id, r, reason.clone(), fire.clone())?,
+                    None if reason.is_some() || fire.is_some() => d.ws.edit_spark(&id, |i| {
+                        let sp = i.spark_mut();
+                        if let Some(r) = reason.clone() { sp.reason = Some(r).filter(|r| !r.is_empty()); }
+                        if let Some(f) = fire.clone() { sp.make_it_fire = Some(f).filter(|r| !r.is_empty()); }
+                    })?,
+                    None => {}
+                }
+                let link_set = matches!(&link, Some(l) if !l.is_empty());
+                d.ws.edit_spark(&id, |i| {
+                    let sp = i.spark_mut();
+                    let nz = |v: String| Some(v).filter(|v| !v.is_empty());
+                    if let Some(v) = link { sp.published_link = nz(v); }
+                    if let Some(v) = result { sp.result = nz(v); }
+                    if let Some(v) = theme { sp.theme = nz(v); }
+                    if let Some(v) = series { sp.series = nz(v); }
+                    if let Some(p) = piece {
+                        if p.is_some() && matches!(sp.status, SparkStatus::New | SparkStatus::Backlog) { sp.status = SparkStatus::Written; }
+                        sp.piece = p;
+                    }
+                    if link_set && status.is_none() { sp.status = SparkStatus::Published; }
+                    if let Some(st) = status { sp.status = st; }
+                })?;
+                let st = &d.ws.state;
+                format_spark(st, st.ideas.iter().find(|i| i.id == id).unwrap())
             };
             host.state_changed();
-            Ok(json!({ "idea": out, "live_app_updated": live }))
+            Ok(json!({ "spark": out, "live_app_updated": live }))
+        }
+        "get_taste_rules" => Ok(format_taste(&lock(shared).ws.state)),
+        "set_taste_rules" => {
+            let text = s(args, "text").map(str::trim).filter(|t| !t.is_empty()).ok_or_else(|| anyhow!("\"text\" is required."))?.to_string();
+            if text.chars().count() > 8000 {
+                bail!("\"text\" is too long (max 8000 characters). Keep the rules short.");
+            }
+            let expected = match args.get("expected_updated") {
+                Some(Value::Null) => None,
+                Some(Value::String(x)) => Some(x.trim().to_string()),
+                _ => bail!("\"expected_updated\" is required: pass the \"updated\" value from get_taste_rules (null if there were none)."),
+            };
+            let by = s(args, "by").and_then(spark::clean).unwrap_or_else(|| "agent".into());
+            if by.eq_ignore_ascii_case(BY_YOU) {
+                bail!("\"by\" must be your own name.");
+            }
+            let out = {
+                let mut d = lock(shared);
+                let cur = d.ws.state.taste.as_ref().map(|t| (iso(Some(t.updated)), t.by.clone()));
+                let cur_at = cur.as_ref().and_then(|(u, _)| u.as_str().map(str::to_string));
+                if cur_at != expected {
+                    let who = match cur.as_ref().map(|(_, b)| b.as_str()) { Some(BY_YOU) => "the writer".to_string(), Some(b) => b.to_string(), None => "someone".into() };
+                    bail!("The taste rules changed since you read them (last edited by {who}). Call get_taste_rules again and keep the writer's edits.");
+                }
+                d.ws.set_taste(&text, &by)?;
+                format_taste(&d.ws.state)
+            };
+            host.state_changed();
+            Ok(json!({ "taste_rules": out, "live_app_updated": live }))
         }
         "import_inbox" => {
             let r = lock(shared).ws.import_inbox()?;

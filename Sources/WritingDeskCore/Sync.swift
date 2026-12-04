@@ -5,7 +5,7 @@ import Foundation
 public enum Sync {
     /// Sync features this build persists and hashes. Sent in `SyncResponse.capabilities` so newer
     /// clients can keep newer fields intact when talking to an older server.
-    public static let capabilities = ["covers", "youtube", "posted"]
+    public static let capabilities = ["covers", "youtube", "posted", "sparks"]
 
     /// Stable content fingerprint (title + body, plus optional YouTube draft and posted marks) used to tell whether an article changed.
     public static func fingerprint(_ a: Article) -> UInt64 {
@@ -33,6 +33,8 @@ public enum Sync {
     static func newer(_ a: Idea, _ b: Idea) -> Idea {
         if a.lastChange != b.lastChange { return a.lastChange > b.lastChange ? a : b }
         if a.done != b.done { return a.done ? a : b }
+        // A copy from a build that doesn't know sparks must not erase the spark record.
+        if (a.spark == nil) != (b.spark == nil) { return a.spark != nil ? a : b }
         return a.text >= b.text ? a : b
     }
 
@@ -129,6 +131,12 @@ public enum Sync {
         default: (acc.dailyGoal, acc.goalUpdated) = (max(gx.dailyGoal, gy.dailyGoal), gx.goalUpdated)
         }
         out.accountability = acc
+        switch (x.taste, y.taste) {
+        case let (a?, b?): out.taste = a.updated != b.updated ? (a.updated > b.updated ? a : b) : (a.text >= b.text ? a : b)
+        case let (a?, nil): out.taste = a
+        case let (nil, b?): out.taste = b
+        case (nil, nil): break
+        }
         return normalized(out)
     }
 

@@ -548,6 +548,36 @@ struct SyncTests {
         expect(capResp.state.articles.first?.posted == bothPosted.posted, "posted marks survive /v1/sync")
     }
 
+    func sparksAndTasteSurviveTheServer() throws {
+        // The spark record comes from the app as JSON the server doesn't interpret; it must come back intact.
+        let raw = #"{"ideas":[{"id":"C0000000-0000-4000-8000-000000000001","text":"Amazon cut 14,000 jobs and the stock went up.","source":"Elon","added":786000000.5,"done":false,"updated":786000100.25,"spark":{"status":"backlog","rating":"fire","ratedAt":786000100.25,"reason":"personal stakes","question":"Do you buy that?","sparkType":"data-vs-story","wildcard":true,"piece":null}}],"taste":{"by":"you","text":"- No charts.","updated":786000200}}"#
+        let state = try JSONCoding.decoder().decode(AppState.self, from: Data(raw.utf8))
+        guard case .object(let sp)? = state.ideas.first?.spark else { expect(false, "spark decoded as an object"); return }
+        expect(sp["rating"] == .string("fire") && sp["wildcard"] == .bool(true) && sp["ratedAt"] == .number(786000100.25), "spark fields kept")
+        expect(state.taste?.text == "- No charts.", "taste decoded")
+
+        // A copy without the record (an older build) never wins over one with it, in either order.
+        var bare = state
+        bare.ideas[0].spark = nil
+        expect(Sync.merge(state, bare).ideas.first?.spark != nil && Sync.merge(bare, state).ideas.first?.spark != nil, "merge keeps the spark record")
+        var newer = state
+        newer.taste = TasteRules(by: "Elon", text: "- Personal stakes.", updated: Date(timeIntervalSinceReferenceDate: 786000300))
+        expect(Sync.merge(state, newer).taste == newer.taste && Sync.merge(newer, state).taste == newer.taste, "newest taste rules win")
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("wd-sparks-\(UUID().uuidString)")
+        let db = try SyncDatabase(url: dir.appendingPathComponent("db.sqlite"))
+        try db.save(state)
+        let loaded = try SyncDatabase(url: db.url).load()
+        expect(loaded.ideas == state.ideas && loaded.taste == state.taste, "sparks and taste round-trip through SQLite")
+
+        let server = SyncServer(db: db, allow: [IPv4Range("127.0.0.1")!], backupDir: nil)
+        let port = try server.start(host: "127.0.0.1", port: 0)
+        defer { server.stop() }
+        let resp = try blocking { try await SyncClient.exchange(SyncRequest(state: AppState(), bases: [:]), server: URL(string: "http://127.0.0.1:\(port)")!) }
+        expect(resp.state.ideas == state.ideas && resp.state.taste == state.taste, "sparks and taste come back from /v1/sync")
+        expect(resp.capabilities?.contains("sparks") == true, "server advertises sparks")
+    }
+
     func serverRejectsAddressesOutsideAllowlist() throws {
         expect(IPv4Range("100.64.0.0/10")!.contains("100.100.1.2") && !IPv4Range("100.64.0.0/10")!.contains("192.168.1.5"))
         expect(IPv4Range("127.0.0.1")!.contains("127.0.0.1%lo0") && IPv4Range("nope") == nil)
@@ -599,6 +629,7 @@ let checks: [(String, () throws -> Void)] = [
     ("sync: SQLite round-trip + daily backup", sy.databaseRoundTripAndBackup),
     ("sync: two Macs through a real server (edits, conflicts, deletes, words)", sy.twoMacsSyncThroughServer),
     ("sync: covers merge, SQLite persistence, image blob endpoints, posted marks", sy.coverMergeAndBlobEndpoints),
+    ("sync: spark records and taste rules survive merge, SQLite and the server", sy.sparksAndTasteSurviveTheServer),
     ("sync: server rejects addresses outside the allowlist", sy.serverRejectsAddressesOutsideAllowlist),
 ]
 for (name, fn) in checks { run(name, fn) }

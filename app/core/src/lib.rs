@@ -10,6 +10,7 @@
 //! - [`seed`]       deterministic cover seeds (drawn covers)
 //! - [`merge`]      sync merge rules (port of `Sync.swift` / `sync.js`)
 //! - [`store`]      paths and atomic files
+//! - [`spark`]      sparks (the Sparks panel): status, ratings and the rules for what an agent may deliver
 //! - [`inbox`]      the ideas inbox
 //! - [`workspace`]  the in-memory state and every mutation
 //! - [`syncnet`]    one sync round trip with the server (no lock held during network I/O)
@@ -25,6 +26,7 @@ pub mod doc;
 pub mod seed;
 pub mod merge;
 pub mod store;
+pub mod spark;
 pub mod inbox;
 pub mod workspace;
 pub mod syncnet;

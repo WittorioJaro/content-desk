@@ -46,9 +46,9 @@
       <button class="icon" id="btn-covers" title="Covers (⌘K)" aria-label="Covers">
         <svg viewBox="0 0 24 24"><rect x="2.5" y="7" width="19" height="10" rx="2"/><circle cx="8" cy="12" r="2"/><path d="M12.5 15.5l3-3 3.5 3.5"/></svg>
       </button>
-      <button class="icon" id="btn-prompts" title="Prompts (⌘I)" aria-label="Prompts">
+      <button class="icon" id="btn-sparks" title="Sparks (⌘I)" aria-label="Sparks">
         <svg viewBox="0 0 24 24"><path d="M12 3.5l1.9 5.1 5.1 1.9-5.1 1.9L12 17.5l-1.9-5.1L5 10.5l5.1-1.9z"/><path d="M18.5 16.5l.7 1.8 1.8.7-1.8.7-.7 1.8-.7-1.8-1.8-.7 1.8-.7z"/></svg>
-        <span class="badge" id="prompts-badge" hidden></span>
+        <span class="badge" id="sparks-badge" hidden></span>
       </button>
       <button class="icon" id="btn-sync" title="Sync" aria-label="Sync">
         <span class="sync-dot" id="sync-dot"></span>
@@ -64,6 +64,7 @@
           <span class="pc-hint">Drag into X, or Copy</span>
         </div>
       </figure>
+      <aside id="page-spark" hidden aria-label="Spark this piece is written from"><span class="ps-label">Spark</span><span class="ps-tension"></span><span class="ps-question"></span></aside>
       <textarea id="title" rows="1" placeholder="Untitled" spellcheck="true" aria-label="Title"></textarea>
       <div id="body" class="editor" role="textbox" aria-multiline="true" spellcheck="true" aria-label="Your writing" data-placeholder="Begin anywhere." data-empty></div>
       <div id="blk-handle" aria-hidden="true">
@@ -111,17 +112,24 @@
     <ul id="article-list" class="list lib"></ul>
   </aside>
 
-  <aside class="drawer right" id="drawer-prompts" aria-label="Prompts">
+  <aside class="drawer right sparks" id="drawer-sparks" aria-label="Sparks">
     <div class="drawer-head">
       <div>
-        <h2>Prompts</h2>
-        <p class="caption">Prompts and things to think about. They never touch your text.</p>
+        <h2>Sparks</h2>
+        <p class="caption">Things to argue with. Rate them fast; you write everything.</p>
       </div>
     </div>
-    <ul id="idea-list" class="list ideas"></ul>
-    <details id="done-wrap"><summary>Done <span id="done-count"></span></summary><ul id="idea-done" class="list ideas"></ul></details>
-    <div class="drawer-foot">
-      <input id="idea-input" class="field" placeholder="Add a prompt…">
+    <div class="seg sp-tabs" id="sp-tabs" role="tablist" aria-label="Sparks">
+      <button data-v="rate" role="tab">To rate <i></i></button><button data-v="backlog" role="tab">Backlog <i></i></button><button data-v="log" role="tab">Log <i></i></button><button data-v="taste" role="tab">Taste</button>
+    </div>
+    <ul id="spark-list" class="list sparks-list"></ul>
+    <div id="taste-pane" class="taste-pane" hidden>
+      <p class="caption" id="taste-meta"></p>
+      <textarea id="taste-text" class="field area" spellcheck="true" placeholder="No taste rules yet. Your agent writes them from your ratings and reasons every week or two; you edit them here, and your edits are final."></textarea>
+      <div class="row end"><span class="caption" id="taste-state"></span><button class="primary" id="taste-save" disabled>Save rules</button></div>
+    </div>
+    <div class="drawer-foot" id="sp-foot">
+      <input id="note-input" class="field" placeholder="Add a half-thought…" aria-label="Add a half-thought to the backlog">
       <div class="row">
         <button class="ghost" id="btn-inbox">Check inbox</button>
         <button class="ghost" data-reveal="inbox">Open inbox folder</button>

@@ -22,6 +22,7 @@ use tokio::sync::Notify;
 use wd_core::covers::LocalChoice;
 use wd_core::desk::{lock, CoverNotify, Desk, Shared};
 use wd_core::model::{self, Mode};
+use wd_core::spark::{self, Rating, Status as SparkStatus};
 use wd_core::{bridge, doc, store, tools};
 
 const SAVE_DELAY: Duration = Duration::from_millis(250);
@@ -412,14 +413,48 @@ fn op(core: State<'_, C>, name: String, args: Vec<Value>) -> Result<Response, St
         }
         "setPosted" => {
             let on = args.get(2).map_or(false, |v| v.as_bool().unwrap_or(!v.is_null()));
-            d.ws.set_posted(&id, Mode::parse(args.get(1).and_then(|m| m.as_str())), on).map(|_| (Value::Null, Delta::Article(id.clone())))
+            // Full: posting also publishes the spark the piece was written from.
+            d.ws.set_posted(&id, Mode::parse(args.get(1).and_then(|m| m.as_str())), on).map(|_| (Value::Null, Delta::Full))
         }
         "setGoal" => {
             let g = args.first().and_then(|v| v.as_f64()).unwrap_or(f64::NAN);
             if g.is_finite() { d.ws.set_goal(g).map(|_| (Value::Null, Delta::Full)) } else { Err(anyhow::anyhow!("Goal must be a number")) }
         }
-        "addIdea" => d.ws.add_idea(&s(0), "added in app").map(|id| (json!(id), Delta::Full)),
-        "toggleIdea" => d.ws.toggle_idea(&id).map(|_| (Value::Null, Delta::Full)),
+        "addNote" => d.ws.add_idea(&s(0), "added in app").map(|id| (json!(id), Delta::Full)),
+        "rateSpark" => match Rating::parse(&s(1)) {
+            Some(r) => {
+                let text = |i: usize| args.get(i).and_then(|v| v.as_str()).map(|t| spark::clean(t).unwrap_or_default());
+                d.ws.rate_spark(&id, r, text(2), text(3)).map(|_| (Value::Null, Delta::Full))
+            }
+            None => Err(anyhow::anyhow!("Unknown rating")),
+        },
+        "setSparkStatus" => match SparkStatus::parse(&s(1)) {
+            Some(st) => d.ws.set_spark_status(&id, st).map(|_| (Value::Null, Delta::Full)),
+            None => Err(anyhow::anyhow!("Unknown status")),
+        },
+        "setSparkField" => {
+            let (field, value) = (s(1), s(2));
+            let one = spark::clean(&value);
+            let multi = Some(value.trim().to_string()).filter(|v| !v.is_empty());
+            d.ws.edit_spark(&id, |i| {
+                let sp = i.spark_mut();
+                match field.as_str() {
+                    "reason" => sp.reason = one,
+                    "makeItFire" => sp.make_it_fire = one,
+                    "result" => sp.result = multi,
+                    "publishedLink" => {
+                        if one.is_some() && sp.status != SparkStatus::Dropped {
+                            sp.status = SparkStatus::Published;
+                        }
+                        sp.published_link = one;
+                    }
+                    _ => {}
+                }
+            })
+            .map(|_| (Value::Null, Delta::Full))
+        }
+        "sparkToPiece" => d.ws.spark_to_piece(&id).map(|pid| (json!(pid), Delta::Full)),
+        "setTaste" => d.ws.set_taste(&s(0), model::BY_YOU).map(|_| (Value::Null, Delta::Full)),
         _ => return Err(format!("unknown op {name}")),
     };
     if forget {
@@ -552,6 +587,15 @@ fn reveal(core: State<'_, C>, which: String) {
         "state" => open(&["-R".as_ref(), st.state_file.as_os_str()]),
         w if Path::new(w).starts_with(&st.covers_dir) => open(&["-R".as_ref(), w.as_ref()]),
         _ => {}
+    }
+}
+
+/// Opens a spark's source in the default browser. Only http(s) links with a host.
+#[tauri::command]
+fn open_link(url: String) -> bool {
+    match wd_core::workspace::valid_server_url(&url) {
+        Some(u) => std::process::Command::new("/usr/bin/open").arg(u.as_str()).spawn().is_ok(),
+        None => false,
     }
 }
 
@@ -720,7 +764,7 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         &item("new", "New Piece", Some("CmdOrCtrl+N"))?,
         &item("covers", "Generate Covers…", Some("CmdOrCtrl+K"))?,
         &sep()?,
-        &item("check-inbox", "Check Ideas Inbox", Some("Shift+CmdOrCtrl+I"))?,
+        &item("check-inbox", "Check Inbox", Some("Shift+CmdOrCtrl+I"))?,
         &item("open-inbox", "Open Inbox Folder", None)?,
         &item("show-data", "Show Data in Finder", None)?,
         &sep()?,
@@ -749,7 +793,7 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     ])?;
     let view = Submenu::with_items(app, "View", true, &[
         &item("articles", "Your Writing", Some("CmdOrCtrl+O"))?,
-        &item("prompts", "Prompts", Some("CmdOrCtrl+I"))?,
+        &item("prompts", "Sparks", Some("CmdOrCtrl+I"))?,
         &item("momentum", "Momentum", Some("CmdOrCtrl+J"))?,
         &item("focus", "Focus", Some("CmdOrCtrl+Period"))?,
         &item("mode", "Switch Mode (X / YouTube)", Some("Shift+CmdOrCtrl+Y"))?,
@@ -849,7 +893,7 @@ fn main() {
     mark("main");
     let app = tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
-            init, op, check_inbox, set_sync, sync_now, export_cover, reveal, select_cover, cover_settings, consider_covers, suggest_covers,
+            init, op, check_inbox, open_link, set_sync, sync_now, export_cover, reveal, select_cover, cover_settings, consider_covers, suggest_covers,
             cover_image, read_image, save_image, pick_images, clipboard_write, clipboard_image, drag_prepare, start_drag,
             harness::harness_report
         ])

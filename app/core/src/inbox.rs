@@ -3,6 +3,7 @@
 //! duplicates are skipped. A file is moved to `inbox/imported/` only *after* its ideas were saved.
 
 use crate::model::{self, AppState, Idea};
+use crate::spark::Spark;
 use crate::store::Store;
 use regex::Regex;
 use serde::Serialize;
@@ -78,7 +79,7 @@ pub fn import(store: &Store, state: &mut AppState, persist: &mut dyn FnMut(&AppS
             }
             seen.insert(low);
             let id = model::new_id();
-            next.ideas.push(Idea { id: id.clone(), text: line, source: name.clone(), added: model::now(), done: false, updated: None });
+            next.ideas.push(Idea { id: id.clone(), text: line, source: name.clone(), added: model::now(), done: false, updated: None, spark: Some(Spark::own_note()) });
             ids.push(id);
         }
         if let Err(e) = persist(&next) {
