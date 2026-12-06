@@ -81,28 +81,38 @@ pub fn start_generation(shared: &Shared, id: &str, mode: Mode, auto: bool, notif
     };
     notify(&job.id, "running", mode);
     let shared = shared.clone();
-    Ok(std::thread::spawn(move || {
-        let job = Arc::new(job);
-        let n = covers::directions_for(mode).len();
-        let workers: Vec<_> = (0..n)
-            .map(|i| {
-                let job = job.clone();
-                let shared = shared.clone();
-                let notify = notify.clone();
-                std::thread::spawn(move || {
-                    let r = covers::run_direction(&job, i);
-                    let pending = lock(&shared).smart.finish_one(&job, i, r);
+    std::thread::Builder::new()
+        .name("cover-gen".into())
+        .spawn(move || {
+            let job = Arc::new(job);
+            let n = covers::directions_for(mode).len();
+            let mut workers = Vec::with_capacity(n);
+            for i in 0..n {
+                let job2 = job.clone();
+                let shared2 = shared.clone();
+                let notify2 = notify.clone();
+                match std::thread::Builder::new().name("cover-dir".into()).spawn(move || {
+                    let r = covers::run_direction(&job2, i);
+                    let pending = lock(&shared2).smart.finish_one(&job2, i, r);
                     if pending > 0 {
-                        notify(&job.id, "progress", job.mode);
+                        notify2(&job2.id, "progress", job2.mode);
                     }
-                })
-            })
-            .collect();
-        for w in workers {
-            let _ = w.join();
-        }
-        let status = lock(&shared).smart.finish_generate(&job);
-        notify(&job.id, &status, job.mode);
-        status
-    }))
+                }) {
+                    Ok(h) => workers.push(h),
+                    Err(e) => {
+                        let pending = lock(&shared).smart.finish_one(&job, i, Err(format!("spawn failed: {e}")));
+                        if pending > 0 {
+                            notify(&job.id, "progress", job.mode);
+                        }
+                    }
+                }
+            }
+            for w in workers {
+                let _ = w.join();
+            }
+            let status = lock(&shared).smart.finish_generate(&job);
+            notify(&job.id, &status, job.mode);
+            status
+        })
+        .map_err(|e| anyhow::anyhow!("couldn't start cover generator thread: {e}"))
 }

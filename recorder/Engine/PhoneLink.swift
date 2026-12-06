@@ -247,6 +247,10 @@ final class PhoneLink: ObservableObject {
     private func beginFile(name: String, offset: Int64, size: Int64) {
         guard let a = active, a.job.name == name else { return }
         do {
+            guard offset >= 0, size >= 0, offset <= size else {
+                throw NSError(domain: "Tether", code: 3, userInfo: [NSLocalizedDescriptionKey:
+                    "Invalid transfer range (offset \(offset), size \(size))"])
+            }
             try? a.handle?.close()
             let h = try FileHandle(forWritingTo: a.partURL)
             try h.truncate(atOffset: UInt64(offset))

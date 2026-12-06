@@ -34,9 +34,14 @@ final class TranscriptCenter: ObservableObject {
     private var detector: SoundEventDetector?
     private var transcriber: LiveTranscriber?
     private var backlog: [([Float], Int64, Double)] = []
+    private var backlogSamples = 0
+    private var backlogDegraded = false
+    private var sessionToken = 0
     private var transcriberFailed = false
     private var lastPublish = 0.0
     private var publishedSnaps = 0
+    /// Cap pre-load backlog (~30 s at 48 kHz ≈ 5.7 MB) so a slow/stalled model load can't grow memory unboundedly.
+    private static let maxBacklogSamples = 48_000 * 30
 
     init() {
         enabled = d.object(forKey: "transcribe") as? Bool ?? true
@@ -84,13 +89,17 @@ final class TranscriptCenter: ObservableObject {
         openSpeechStart = nil
         position = 0
         silence = 0
-        queue.async {
+        let token = queue.sync { () -> Int in
+            self.sessionToken += 1
             self.detector = nil
             self.transcriber = nil
             self.backlog = []
+            self.backlogSamples = 0
+            self.backlogDegraded = false
             self.transcriberFailed = !transcribe
             self.publishedSnaps = 0
             self.lastPublish = 0
+            return self.sessionToken
         }
         if transcribe {
             Task {
@@ -99,16 +108,35 @@ final class TranscriptCenter: ObservableObject {
                     t.onFinal = { [weak self] c in DispatchQueue.main.async { self?.data.chunks.append(c) } }
                     t.onVolatile = { [weak self] s in DispatchQueue.main.async { self?.volatileText = s } }
                     t.onError = { [weak self] e in DispatchQueue.main.async { self?.data.transcriptionError = e } }
-                    await MainActor.run { self.data.engine = t.engine.rawValue; self.data.language = t.locale.identifier }
-                    self.queue.async {
-                        // Catch up on audio recorded while the model was loading.
-                        for (m, f, r) in self.backlog { t.append(m, startFrame: f, sampleRate: r) }
-                        self.backlog = []
-                        self.transcriber = t
+                    let attached: Bool = await withCheckedContinuation { cont in
+                        self.queue.async {
+                            guard self.sessionToken == token else { cont.resume(returning: false); return }
+                            // Catch up on audio recorded while the model was loading.
+                            for (m, f, r) in self.backlog { t.append(m, startFrame: f, sampleRate: r) }
+                            self.backlog = []
+                            self.backlogSamples = 0
+                            self.transcriber = t
+                            cont.resume(returning: true)
+                        }
+                    }
+                    if attached {
+                        await MainActor.run { self.data.engine = t.engine.rawValue; self.data.language = t.locale.identifier }
+                    } else {
+                        await t.cancel()
                     }
                 } catch {
-                    await MainActor.run { self.data.transcriptionError = error.localizedDescription }
-                    self.queue.async { self.transcriberFailed = true; self.backlog = [] }
+                    let stillCurrent: Bool = await withCheckedContinuation { cont in
+                        self.queue.async {
+                            guard self.sessionToken == token else { cont.resume(returning: false); return }
+                            self.transcriberFailed = true
+                            self.backlog = []
+                            self.backlogSamples = 0
+                            cont.resume(returning: true)
+                        }
+                    }
+                    if stillCurrent {
+                        await MainActor.run { self.data.transcriptionError = error.localizedDescription }
+                    }
                 }
             }
         }
@@ -118,10 +146,29 @@ final class TranscriptCenter: ObservableObject {
     }
 
     private func ingest(_ mono: [Float], _ frame: Int64, _ rate: Double) {
+        guard rate.isFinite, rate > 0 else { return }
         if detector == nil { detector = SoundEventDetector(sampleRate: rate, snapSensitivity: snapSensitivitySnapshot()) }
         detector?.process(mono)
-        if let t = transcriber { t.append(mono, startFrame: frame, sampleRate: rate) }
-        else if !transcriberFailed { backlog.append((mono, frame, rate)) }
+        if let t = transcriber {
+            t.append(mono, startFrame: frame, sampleRate: rate)
+        } else if !transcriberFailed {
+            backlog.append((mono, frame, rate))
+            backlogSamples += mono.count
+            var dropped = false
+            while backlogSamples > Self.maxBacklogSamples && backlog.count > 1 {
+                let old = backlog.removeFirst()
+                backlogSamples -= old.0.count
+                dropped = true
+            }
+            if dropped && !backlogDegraded {
+                backlogDegraded = true
+                DispatchQueue.main.async {
+                    if self.data.transcriptionError == nil {
+                        self.data.transcriptionError = "Live transcription delayed while loading; earliest audio was skipped (recording unaffected)."
+                    }
+                }
+            }
+        }
 
         let pos = Double(frame + Int64(mono.count)) / rate
         if pos - lastPublish >= 0.2, let det = detector {
@@ -149,11 +196,14 @@ final class TranscriptCenter: ObservableObject {
     func end() async -> TakeAnalysisData {
         let (det, trans): (SoundEventDetector?, LiveTranscriber?) = await withCheckedContinuation { c in
             queue.async {
+                self.sessionToken += 1
                 self.detector?.finish()
                 let r = (self.detector, self.transcriber)
                 self.transcriber = nil
                 self.detector = nil
                 self.backlog = []
+                self.backlogSamples = 0
+                self.backlogDegraded = false
                 c.resume(returning: r)
             }
         }
@@ -171,6 +221,17 @@ final class TranscriptCenter: ObservableObject {
             self.isLive = false
             return self.data
         }
+    }
+
+    /// Marks a mistake at WAV time `t` (live: now, when nil), or removes the mark that's there. True if one was added.
+    @discardableResult
+    func toggleMark(at t: Double?) -> Bool {
+        guard let at = t ?? (isLive ? position : nil) else { return false }
+        let before = data.effectiveSnaps.count
+        data.toggleMark(at: at)
+        let added = data.effectiveSnaps.count > before
+        if added && isLive { lastSnapAt = Date() }
+        return added
     }
 
     /// Nothing to show (a project without takes yet).

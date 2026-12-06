@@ -3,10 +3,11 @@
 <head>
   <meta charset="utf-8">
   <meta http-equiv="Content-Security-Policy"
-        content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' wdfont:; img-src 'self' data: blob:; connect-src ipc: http://ipc.localhost cdcam:">
+        content="default-src 'self'; script-src 'self' blob:; style-src 'self' 'unsafe-inline'; font-src 'self' wdfont: cdmedia: blob: data:; img-src 'self' data: blob: cdmedia:; media-src 'self' blob: cdmedia:; connect-src ipc: http://ipc.localhost cdcam: cdmedia:">
   <title>Content Desk</title>
   <link rel="stylesheet" href="styles.css">
   <link rel="stylesheet" href="record.css">
+  <link rel="stylesheet" href="edit.css">
 </head>
 <body class="booting">
   <svg width="0" height="0" style="position:absolute" aria-hidden="true">
@@ -113,7 +114,7 @@
               <div class="rv-alert" id="rv-alert" hidden><span id="rv-alert-text"></span><button id="rv-alert-close" aria-label="Dismiss">×</button></div>
             </div>
           </div>
-          <div class="rv-snap" id="rv-snap" aria-live="polite"><svg viewBox="0 0 24 24"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M20 4L8.12 15.88M14.47 14.48L20 20M8.12 8.12L12 12"/></svg>Snap · marked</div>
+          <div class="rv-snap" id="rv-snap" aria-live="polite"><svg viewBox="0 0 24 24"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M20 4L8.12 15.88M14.47 14.48L20 20M8.12 8.12L12 12"/></svg>Mistake marked</div>
         </div>
         <div class="rv-connect" id="rv-connect"></div>
       </div>
@@ -124,7 +125,7 @@
           <div class="rv-rec-wrap">
             <span class="rv-tc" id="rv-tc">00:00:00</span>
             <button class="rv-rec" id="rv-rec" title="Record / Stop (⌘R)" aria-label="Record"><span></span></button>
-            <span class="rv-rec-hint" id="rv-rec-hint">⌘R</span>
+            <span class="rv-rec-side"><span class="rv-rec-hint" id="rv-rec-hint">⌘R</span><button class="rv-mark" id="rv-mark" title="Mark the last bit as a mistake (⌘E), like a finger snap" hidden><svg viewBox="0 0 24 24"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M20 4L8.12 15.88M14.47 14.48L20 20M8.12 8.12L12 12"/></svg>Mistake <kbd>⌘E</kbd></button></span>
           </div>
           <div class="rv-meter" id="rv-meter" title="Mac input">
             <div class="rv-meter-bars"><div class="mb"><i></i></div><div class="mb"><i></i></div></div>
@@ -149,14 +150,7 @@
     <div class="rv-pop" id="rv-pop" hidden></div>
   </section>
 
-  <section id="edit-view" aria-label="Edit and export">
-    <div class="ev-card">
-      <span class="ev-step">Step 3</span>
-      <h2>Edit &amp; export</h2>
-      <p>Cutting the A-roll from your takes and exporting is coming next. Everything it needs is already in the project folder: the synced takes and their transcripts, with ✂ snaps and ↺ retakes marked.</p>
-      <button class="ghost" id="ev-folder">Show project folder</button>
-    </div>
-  </section>
+  <section id="edit-view" aria-label="Edit and export"></section>
 
   <footer class="chrome bottom">
     <div class="meta" id="piece-meta"><span id="piece-words">0 words</span><span class="dot">·</span><span id="piece-read">under a minute</span></div>

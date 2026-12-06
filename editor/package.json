@@ -1,0 +1,20 @@
+{
+  "name": "content-desk-editor",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Content Desk step 3: the agentic video editing toolkit (cdedit)",
+  "type": "module",
+  "bin": {
+    "cdedit": "bin/cdedit.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "@napi-rs/canvas": "^0.1.80",
+    "playwright": "^1.56.1"
+  }
+}

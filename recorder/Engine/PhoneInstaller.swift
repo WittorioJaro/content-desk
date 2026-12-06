@@ -37,7 +37,13 @@ final class PhoneInstaller: ObservableObject {
     private let queue = DispatchQueue(label: "tether.installer", qos: .utility)
     private let lock = NSLock()
     private var _connected = false, _busy = false, _udid: String?, _generation = 0
+    private var _lastBusyAt = Date.distantPast
+    private var _graceUntil = Date.distantPast
     private var working = false
+
+    /// Grace window after a disconnect while a take was active: a brief USB blip clears link.state
+    /// before TetherCam reconnects, so auto-reinstall must never kill a take in progress.
+    static let disconnectGrace: TimeInterval = 30
 
     init() {
         // The recorder/ folder of the Content Desk checkout (the app passes it in; see Recorder.swift).
@@ -64,12 +70,29 @@ final class PhoneInstaller: ObservableObject {
     }
 
     func linkChanged(connected: Bool) {
-        lock.withLock { _connected = connected }
+        lock.withLock {
+            if !connected && _connected && (_busy || Date().timeIntervalSince(_lastBusyAt) < 5) {
+                _graceUntil = max(_graceUntil, Date().addingTimeInterval(Self.disconnectGrace))
+            }
+            _connected = connected
+        }
         if connected { setPhase(.ready) }
     }
 
     /// True while recording or copying a take: never replace the app then.
-    func setBusy(_ busy: Bool) { lock.withLock { _busy = busy } }
+    func setBusy(_ busy: Bool) {
+        lock.withLock {
+            if busy {
+                _lastBusyAt = Date()
+            } else if _busy {
+                _lastBusyAt = Date()
+                if !_connected {
+                    _graceUntil = max(_graceUntil, Date().addingTimeInterval(Self.disconnectGrace))
+                }
+            }
+            _busy = busy
+        }
+    }
 
     /// "Open TetherCam" button: one launch attempt (installs/renews first if needed).
     func openOnPhone() {
@@ -87,11 +110,23 @@ final class PhoneInstaller: ObservableObject {
 
     private var connected: Bool { lock.withLock { _connected } }
     private var busy: Bool { lock.withLock { _busy } }
+    private var inGracePeriod: Bool { lock.withLock { Date() < _graceUntil } }
     private func current(_ gen: Int) -> Bool { lock.withLock { gen == _generation && _udid != nil } }
     private var udid: String? { lock.withLock { _udid } }
 
+    private enum InstalledLookup {
+        case installed(String)
+        case notInstalled
+        case failed(String)
+    }
+
     private func run(_ gen: Int, forceBuild: Bool, launch: Bool, userInitiated: Bool = false) {
         guard !working, current(gen), let udid else { return }
+        // Automatic runs must never disturb a connected TetherCam, an active take, or a post-disconnect grace window.
+        if !userInitiated {
+            if connected { setPhase(.ready); return }
+            if busy || inGracePeriod { setPhase(.waitingForIdle); return }
+        }
         working = true
         defer { working = false }
         guard let appURL, let sourceRoot, FileManager.default.fileExists(atPath: sourceRoot.appendingPathComponent("TetherCam.xcodeproj").path) else {
@@ -108,16 +143,35 @@ final class PhoneInstaller: ObservableObject {
             built = true
         }
 
-        // 2. Install if the phone doesn't have exactly this build.
+        // 2. Install if the phone doesn't have exactly this build (never on a lookup error).
         guard current(gen) else { return }
+        if !userInitiated {
+            if connected { setPhase(.ready); return }
+            if busy || inGracePeriod { setPhase(.waitingForIdle); return }
+        }
         let local = bundleVersion(appURL)
-        let installed = installedVersion(udid)
-        if built || installed == nil || installed != local {
-            // Never replace the app in the middle of a take or a file copy.
-            if busy {
-                setPhase(.waitingForIdle)
-                while busy { Thread.sleep(forTimeInterval: 3); guard current(gen) else { return } }
+        let needInstall: Bool
+        switch installedVersion(udid) {
+        case .notInstalled:
+            needInstall = true
+        case .installed(let v):
+            needInstall = built || v != local
+        case .failed(let why):
+            rlog("installer: installedVersion lookup failed (\(why)); skipping install")
+            needInstall = forceBuild
+        }
+        if needInstall {
+            // Automatic runs never replace an already-connected or recently-busy TetherCam.
+            if !userInitiated {
+                if connected { setPhase(.ready); return }
+                if busy || inGracePeriod { setPhase(.waitingForIdle); return }
             }
+            // Never replace the app in the middle of a take or a file copy (even when user-initiated).
+            if busy || inGracePeriod {
+                setPhase(.waitingForIdle)
+                while busy || inGracePeriod { Thread.sleep(forTimeInterval: 3); guard current(gen) else { return } }
+            }
+            guard !(!userInitiated && connected) else { setPhase(.ready); return }
             guard installApp(appURL, udid: udid, gen: gen) else { return }
             lock.withLock { _connected = false }   // the old app instance was replaced
         }
@@ -128,7 +182,7 @@ final class PhoneInstaller: ObservableObject {
             for _ in 0..<6 where !connected { Thread.sleep(forTimeInterval: 0.5) }  // it may already be running
         }
         if connected { setPhase(.ready); return }
-        launchApp(udid: udid, gen: gen, allowRebuild: !built)
+        launchApp(udid: udid, gen: gen, allowRebuild: !built, userInitiated: userInitiated)
     }
 
     private func installApp(_ app: URL, udid: String, gen: Int) -> Bool {
@@ -146,7 +200,7 @@ final class PhoneInstaller: ObservableObject {
         return false
     }
 
-    private func launchApp(udid: String, gen: Int, allowRebuild: Bool) {
+    private func launchApp(udid: String, gen: Int, allowRebuild: Bool, userInitiated: Bool) {
         for attempt in 0..<2 {
             guard current(gen) else { return }
             if connected { setPhase(.ready); return }
@@ -169,11 +223,13 @@ final class PhoneInstaller: ObservableObject {
                 return
             }
             if out.contains("invalid code signature") || out.contains("inadequate entitlements") || out.contains("expired") {
-                // Expired / revoked signature: renew once, then try again once.
-                guard allowRebuild, let sourceRoot, let appURL else { setPhase(.failed(Self.reason(out))); return }
+                // Expired / revoked signature: renew once, then try again once (never while connected/busy/grace).
+                guard allowRebuild, !busy, !inGracePeriod, (userInitiated || !connected),
+                      let sourceRoot, let appURL else { setPhase(.failed(Self.reason(out))); return }
                 setPhase(.building)
-                guard build(sourceRoot), installApp(appURL, udid: udid, gen: gen) else { return }
-                return launchApp(udid: udid, gen: gen, allowRebuild: false)
+                guard build(sourceRoot), !busy, !inGracePeriod, (userInitiated || !connected),
+                      installApp(appURL, udid: udid, gen: gen) else { return }
+                return launchApp(udid: udid, gen: gen, allowRebuild: false, userInitiated: userInitiated)
             }
             if attempt == 0, out.contains("locked") || out.contains("Locked") {
                 guard waitForUnlock(udid: udid, gen: gen, reason: "open TetherCam") else { return }
@@ -239,17 +295,22 @@ final class PhoneInstaller: ObservableObject {
         (NSDictionary(contentsOf: app.appendingPathComponent("Info.plist")) as? [String: Any])?["CFBundleVersion"] as? String
     }
 
-    private func installedVersion(_ udid: String) -> String? {
+    private func installedVersion(_ udid: String) -> InstalledLookup {
         let json = FileManager.default.temporaryDirectory.appendingPathComponent("tether-apps-\(UUID().uuidString).json")
         defer { try? FileManager.default.removeItem(at: json) }
-        _ = devicectl(["device", "info", "apps", "--device", udid, "--bundle-id", Self.bundleID,
-                       "--json-output", json.path, "-q"], timeout: 60)
+        let r = devicectl(["device", "info", "apps", "--device", udid, "--bundle-id", Self.bundleID,
+                           "--json-output", json.path, "-q"], timeout: 60)
+        guard r.ok else { return .failed(Self.reason(r.out)) }
         guard let data = try? Data(contentsOf: json),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let result = obj["result"] as? [String: Any],
-              let apps = result["apps"] as? [[String: Any]],
-              let app = apps.first(where: { ($0["bundleIdentifier"] as? String) == Self.bundleID }) else { return nil }
-        return app["bundleVersion"] as? String ?? "?"
+              let apps = result["apps"] as? [[String: Any]] else {
+            return .failed("malformed devicectl output")
+        }
+        guard let app = apps.first(where: { ($0["bundleIdentifier"] as? String) == Self.bundleID }) else {
+            return .notInstalled
+        }
+        return .installed(app["bundleVersion"] as? String ?? "?")
     }
 
     private func isUnlocked(_ udid: String) -> Bool {
@@ -303,7 +364,7 @@ final class PhoneInstaller: ObservableObject {
         let out = String(decoding: collected, as: UTF8.self)
         if let log {
             let entry = "\n=== \(Date()) \(URL(fileURLWithPath: tool).lastPathComponent) \(args.prefix(4).joined(separator: " ")) → \(p.terminationStatus)\n\(out.suffix(4000))\n"
-            if let h = try? FileHandle(forWritingTo: log) { h.seekToEndOfFile(); h.write(Data(entry.utf8)); try? h.close() }
+            if let h = try? FileHandle(forWritingTo: log) { _ = try? h.seekToEnd(); try? h.write(contentsOf: Data(entry.utf8)); try? h.close() }
             else { try? entry.write(to: log, atomically: true, encoding: .utf8) }
         }
         return (p.terminationStatus == 0, out)

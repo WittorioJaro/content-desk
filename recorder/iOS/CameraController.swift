@@ -108,6 +108,8 @@ final class CameraController: NSObject, ObservableObject {
             session.addInput(input)
             audioInput = input
         }
+        // Write a movie fragment header every 10 s so a power loss or crash never loses the recording.
+        movieOutput.movieFragmentInterval = CMTime(seconds: 10, preferredTimescale: 600)
         if session.canAddOutput(movieOutput) { session.addOutput(movieOutput) }
         dataOutput.alwaysDiscardsLateVideoFrames = true
         dataOutput.setSampleBufferDelegate(self, queue: previewQueue)

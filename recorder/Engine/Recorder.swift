@@ -21,11 +21,10 @@ final class RecorderModel {
             .sink { [weak installer] in installer?.deviceChanged($0) }.store(in: &bag)
         link.$status.receive(on: RunLoop.main)
             .sink { [weak installer] in installer?.linkChanged(connected: $0 == .connected) }.store(in: &bag)
-        // Never replace the phone app while a take is recording or copying.
+        // Never replace the phone app while a take is recording, copying or syncing.
         Publishers.CombineLatest(takes.$takes, link.$state).receive(on: RunLoop.main)
             .sink { [weak installer] takes, state in
-                let busy = (state?.isRecording ?? false)
-                    || takes.contains { $0.status.isActive || $0.status == .downloading }
+                let busy = (state?.isRecording ?? false) || takes.contains { $0.status.isBusy }
                 installer?.setBusy(busy)
             }.store(in: &bag)
     }

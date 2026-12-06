@@ -77,12 +77,37 @@
       onEvent: on('rec:event'),
       onEngine: on('rec:engine'),
     },
+    // The Edit step (editjob.rs): the editing agent, the timeline file, toolkit commands.
+    edit: {
+      open: (id) => invoke('edit_open', { id }),
+      state: (id) => invoke('edit_state', { id }),
+      save: (id, edit, baseRev) => invoke('edit_save', { id, edit, baseRev }),
+      start: (id, brief, resume = false, model = null, quick = false) => invoke('edit_start', { id, brief, resume, quick, model }),
+      cancel: () => invoke('edit_cancel'),
+      run: (id, args, tag) => invoke('edit_run', { id, args, tag }),
+      cancelRun: (tag) => invoke('edit_run_cancel', { tag }),
+      revealPath: (path) => invoke('reveal_path', { path }),
+      onFile: on('edit:file'),
+      onJob: on('edit:job'),
+      onLog: on('edit:log'),
+      onRun: on('edit:run'),
+    },
   };
 
-  // The window drags by its top strip (WebKit has no -webkit-app-region).
+  // The window drags by its top strip (WebKit has no -webkit-app-region): a press on anything in the top 52 px that
+  // isn't a control (the header's empty space, the project name, the strip itself) moves the window; a
+  // double-click there zooms it, like a title bar.
+  const TOP = 52;
+  const CONTROL = 'button, a[href], input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="tab"], [role="button"], .no-drag';
+  addEventListener('mousedown', (e) => {
+    if (e.button !== 0 || e.clientY > TOP || e.target.closest?.(CONTROL)) return;
+    const el = document.elementFromPoint(e.clientX, e.clientY);
+    if (el && el !== e.target && el.closest?.(CONTROL)) return;
+    e.preventDefault();
+    if (e.detail === 2) invoke('plugin:window|internal_toggle_maximize').catch(() => {});
+    else invoke('plugin:window|start_dragging').catch(() => {});
+  }, true);
   addEventListener('DOMContentLoaded', () => {
-    const bar = document.getElementById('dragbar');
-    if (bar) bar.setAttribute('data-tauri-drag-region', '');
     // Title grows with its text (Chromium's field-sizing: content).
     const title = document.getElementById('title');
     if (title && !CSS.supports('field-sizing', 'content')) {
@@ -93,5 +118,13 @@
       Object.defineProperty(title, 'value', { get() { return desc.get.call(this); }, set(v) { desc.set.call(this, v); requestAnimationFrame(fit); } });
       addEventListener('resize', fit);
     }
+  });
+
+  // Never let an unexpected UI error or rejected promise disappear silently or throw from the handler itself.
+  addEventListener('error', (e) => {
+    try { console.error('[ui error]', e?.message || e, e?.filename ? `${e.filename}:${e.lineno}` : ''); } catch {}
+  });
+  addEventListener('unhandledrejection', (e) => {
+    try { console.error('[ui unhandledrejection]', e?.reason?.stack || e?.reason || e); } catch {}
   });
 })();

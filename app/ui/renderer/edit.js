@@ -1,0 +1,2250 @@
+// Step 3, Edit & export. The editing is done by an agent (editjob.rs runs `claude -p` with the content-desk-edit
+// skill and the cdedit toolkit); this step is where you brief it, watch it work, nudge what it made and export.
+//
+// Views:  empty (no takes yet) · brief (what you want) · job (the first edit in progress) · editor.
+// The editor is deliberately small: a live preview (the graded proxies with the overlays composited on top,
+// zooms as transforms, so what you see is what exports) and a timeline where you move and resize overlays and
+// zooms and trim or drop A-roll clips. Everything goes through ../shared/timeline.mjs, the same code the toolkit
+// uses, and lands in Edit/edit.json.
+import * as TL from '../shared/timeline.mjs';
+import * as Host from './scenehost.js';
+
+const desk = window.desk;
+const $ = (s, r = document) => r.querySelector(s);
+const store = {
+  get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch { return d; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} },
+};
+function h(tag, cls, text) {
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (text != null) n.textContent = text;
+  return n;
+}
+const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
+const r3 = (x) => Math.round(x * 1000) / 1000;
+function tc(t, frac = true) {
+  t = Math.max(0, t || 0);
+  const m = Math.floor(t / 60), s = t - m * 60;
+  return frac ? `${m}:${s.toFixed(1).padStart(4, '0')}` : `${m}:${String(Math.floor(s)).padStart(2, '0')}`;
+}
+function ago(iso) {
+  const s = Math.max(0, (Date.now() - Date.parse(iso)) / 1000);
+  if (s < 60) return `${Math.round(s)} s`;
+  if (s < 3600) return `${Math.floor(s / 60)} min ${Math.round(s % 60)} s`;
+  return `${Math.floor(s / 3600)} h ${Math.round((s % 3600) / 60)} min`;
+}
+const ICON = {
+  play: '<path d="M8 5.5v13l10.5-6.5z"/>',
+  pause: '<path d="M7.5 5.5h3v13h-3zM13.5 5.5h3v13h-3z"/>',
+  start: '<path d="M7 5.5v13M18 5.5v13L9 12z"/>',
+  folder: '<path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2.2h7a2 2 0 0 1 2 2v7.8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/>',
+  trash: '<path d="M5 7h14M10 7V5h4v2M7 7l1 12h8l1-12"/>',
+  spark: '<path d="M12 3.5l1.9 5.6 5.6 1.9-5.6 1.9L12 18.5l-1.9-5.6-5.6-1.9 5.6-1.9z"/>',
+  undo: '<path d="M9 7L4.5 11.5 9 16M5 11.5h9a5 5 0 0 1 0 10h-2"/>',
+  redo: '<path d="M15 7l4.5 4.5L15 16M19 11.5h-9a5 5 0 0 0 0 10h2"/>',
+  export: '<path d="M12 15V4M7.5 8.5L12 4l4.5 4.5M5 14v4.5a1.5 1.5 0 0 0 1.5 1.5h11a1.5 1.5 0 0 0 1.5-1.5V14"/>',
+  check: '<path d="M5 12.5l4.5 4.5L19 7.5"/>',
+  x: '<path d="M6.5 6.5l11 11M17.5 6.5l-11 11"/>',
+  note: '<path d="M5 5.5h14a1.5 1.5 0 0 1 1.5 1.5v8.5a1.5 1.5 0 0 1-1.5 1.5H10l-4.5 3.5V17H5a1.5 1.5 0 0 1-1.5-1.5V7A1.5 1.5 0 0 1 5 5.5z"/>',
+};
+const icon = (k, cls = '') => { const s = h('span', `ic ${cls}`); s.innerHTML = `<svg viewBox="0 0 24 24">${ICON[k]}</svg>`; return s; };
+function button(cls, label, onClick, { ic, title, disabled } = {}) {
+  const b = h('button', cls);
+  if (ic) b.append(icon(ic));
+  if (label) b.append(h('span', '', label));
+  if (title) b.title = title;
+  if (disabled) b.disabled = true;
+  b.addEventListener('click', onClick);
+  return b;
+}
+
+const KIND_NAME = { graphic: 'Graphic', title: 'Title', 'lower-third': 'Lower third', broll: 'B-roll', screen: 'Screen recording', image: 'Image' };
+const STYLES = {
+  raw: { name: 'Raw', blurb: 'Only clear mistakes cut, natural pauses. Little or nothing on top.', zooms: false, graphics: false, broll: false, screens: false },
+  standard: { name: 'Standard', blurb: 'Tight cuts, a zoom now and then, graphics and B-roll where they help.', zooms: true, graphics: true, broll: true, screens: true },
+  full: { name: 'Full', blurb: 'Fast and visual: frequent zooms, graphics, B-roll and screen recordings.', zooms: true, graphics: true, broll: true, screens: true },
+};
+const EXTRAS = [['zooms', 'Zooms'], ['graphics', 'Graphics & titles'], ['broll', 'B-roll'], ['screens', 'Screen recordings']];
+
+// ---------- state ----------
+let projectId = null;
+let visible = false;
+let S = null;              // state from editjob.rs
+let edit = null;           // working copy of Edit/edit.json
+let lay = null, ovs = [], zms = [];
+let undoStack = [], redoStack = [];
+let sel = null;            // { type: 'overlay' | 'zoom' | 'clip', id }
+let T = 0;
+let playing = false;
+let raf = 0;
+let pps = null;            // timeline pixels per second (null = fit)
+let forceBrief = false;
+let words = [];            // [{ w, t }] kept words on the output clock (for snapping and the A-roll row)
+let wordsKey = '';
+const rendering = new Set();
+const renderQueue = [];
+let exportState = null;    // { message, progress, file?, error? }
+let codec = store.get('editCodec', 'hevc');
+let toastTimer = 0;
+
+const el = { view: $('#edit-view') };
+el.view.innerHTML = '';
+const panes = {
+  empty: h('div', 'ev-center ev-empty'),
+  brief: h('div', 'ev-center ev-brief'),
+  job: h('div', 'ev-jobview'),
+  editor: h('div', 'ev-editor'),
+};
+for (const p of Object.values(panes)) el.view.append(p);
+const toastEl = h('div', 'ev-toast');
+el.view.append(toastEl);
+
+function toast(text, kind = 'info') {
+  toastEl.textContent = text;
+  toastEl.className = `ev-toast show ${kind}`;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toastEl.classList.remove('show'), kind === 'error' ? 6000 : 2600);
+}
+
+const media = (p, v) => {
+  if (!p || !S) return '';
+  const abs = p.startsWith('/') ? p : `${S.folder}/${p}`;
+  return `cdmedia://localhost${abs.split('/').map(encodeURIComponent).join('/')}${v ? `?v=${encodeURIComponent(v)}` : ''}`;
+};
+const hasClips = () => !!edit?.clips?.length;
+const hasPreviews = () => hasClips() && Object.values(edit.sources || {}).every((s) => s.proxy);
+const locked = () => !!S?.running;
+const fps = () => edit?.fps || 30;
+
+function derive() {
+  lay = TL.layout(edit);
+  ovs = TL.resolveOverlays(edit, lay);
+  zms = TL.resolveZooms(edit, lay);
+  T = clamp(T, 0, Math.max(0, lay.duration - 0.001));
+}
+
+// ---------- loading ----------
+async function load(fresh) {
+  S = fresh;
+  // The agent is changing the timeline: what you could undo no longer applies.
+  if (fresh.running) { undoStack = []; redoStack = []; }
+  const e = fresh.edit && fresh.edit.version ? fresh.edit : null;
+  // Follow changes made elsewhere (the agent, a graphic re-render), never while our own save is in flight.
+  if (e && !pendingSaves && (!edit || e.rev !== edit.rev)) { savedRev = e.rev; adopt(e); }
+  else if (!e) { edit = null; }
+  render();
+}
+
+function adopt(e) {
+  edit = e;
+  derive();
+  if (sel && !findSel()) sel = null;
+  loadWords();
+  if (built) { buildOverlayEls(); renderTimeline(); seek(T); renderSide(); renderExport(); queueRerenders(); }
+}
+
+async function refresh() {
+  if (!projectId) return;
+  const r = await desk.edit.state(projectId);
+  if (r.ok && visible) await load(r.state);
+}
+
+async function loadWords() {
+  if (!edit) return;
+  const key = Object.keys(edit.sources).join(',') + ':' + S.folder;
+  if (key !== wordsKey) {
+    wordsKey = key;
+    loadWords.cache = {};
+    for (const src of Object.keys(edit.sources)) {
+      try {
+        const r = await fetch(media(`Edit/transcripts/${src}.json`));
+        if (r.ok) loadWords.cache[src] = (await r.json()).words || [];
+      } catch {}
+    }
+  }
+  const cache = loadWords.cache || {};
+  words = [];
+  for (const c of lay.clips) {
+    for (const w of cache[c.src] || []) if (w.s >= c.in - 0.02 && w.s < c.out) words.push({ w: w.w, t: c.start + Math.max(0, w.s - c.in), src: c.src, s: w.s });
+  }
+  if (built && curPps() >= 18) renderTimeline();
+}
+
+// ---------- view ----------
+function decideView() {
+  if (!S) return 'empty';
+  if (forceBrief && !S.running) return 'brief';
+  if (hasPreviews() && !(S.running && !S.job?.revision && !S.job?.ready)) return 'editor';
+  if (S.running) return 'job';
+  const st = S.job?.state;
+  if (S.job && !hasPreviews() && (st === 'failed' || st === 'cancelled' || st === 'running')) return 'job';
+  if (!S.takes.length) return 'empty';
+  return 'brief';
+}
+let current = '';
+function render() {
+  if (!visible) return;
+  const v = decideView();
+  if (v !== current) {
+    if (current === 'editor') pause();
+    current = v;
+    for (const [k, p] of Object.entries(panes)) p.classList.toggle('on', k === v);
+  }
+  if (v === 'empty') renderEmpty();
+  if (v === 'brief') renderBrief();
+  if (v === 'job') renderJob();
+  if (v === 'editor') renderEditor();
+}
+
+function renderEmpty() {
+  const p = panes.empty;
+  p.innerHTML = '';
+  const card = h('div', 'ev-card');
+  card.append(h('span', 'ev-kicker', 'Step 3'), h('h2', '', 'Edit & export'),
+    h('p', '', 'Record some takes first. Once they’re in, an editor cuts the pauses and bad takes, adds zooms, graphics, B-roll and screen recordings, grades the picture and levels the sound. You nudge what it made, then export.'));
+  const row = h('div', 'ev-row');
+  row.append(button('ev-btn', 'Go to Record', () => document.querySelector('#steps .step[data-step="record"]')?.click()),
+    button('ev-btn ghost', 'Show project folder', () => desk.revealProject(projectId), { ic: 'folder' }));
+  card.append(row);
+  p.append(card);
+}
+
+// ---------- brief ----------
+function parseBrief(md) {
+  const m = (md || '').match(/## Instructions\n([\s\S]*)$/);
+  return m ? m[1].trim() : '';
+}
+function composeBrief(b) {
+  const st = STYLES[b.style];
+  const yes = (k) => (b[k] ? 'yes' : 'no');
+  return `# Edit brief\n\nStyle: **${b.style}** (${st.blurb})\n\n- Zooms: ${yes('zooms')}\n- Graphics, titles and lower thirds: ${yes('graphics')}\n- B-roll: ${yes('broll')}\n- Screen recordings: ${yes('screens')}\n\n## Instructions\n${b.text.trim() || '(none)'}\n`;
+}
+let briefDraft = null;
+function renderBrief() {
+  const p = panes.brief;
+  if (!briefDraft) {
+    const saved = store.get('editBrief', { style: 'standard', ...STYLES.standard });
+    briefDraft = { style: saved.style || 'standard', zooms: saved.zooms ?? true, graphics: saved.graphics ?? true, broll: saved.broll ?? true, screens: saved.screens ?? true, text: parseBrief(S.brief) };
+  }
+  const b = briefDraft;
+  p.innerHTML = '';
+  const card = h('div', 'ev-card wide');
+  card.append(h('span', 'ev-kicker', `Step 3 · ${S.takes.length} take${S.takes.length === 1 ? '' : 's'}`), h('h2', '', hasClips() ? 'Edit again' : 'How should it be edited?'));
+  const styles = h('div', 'ev-styles');
+  for (const [k, st] of Object.entries(STYLES)) {
+    const c = h('button', `ev-style${b.style === k ? ' on' : ''}`);
+    c.append(h('b', '', st.name), h('span', '', st.blurb));
+    c.addEventListener('click', () => { b.style = k; Object.assign(b, { zooms: st.zooms, graphics: st.graphics, broll: st.broll, screens: st.screens }); renderBrief(); });
+    styles.append(c);
+  }
+  card.append(styles);
+  const extras = h('div', 'ev-extras');
+  for (const [k, label] of EXTRAS) {
+    const t = h('button', `ev-chip${b[k] ? ' on' : ''}`);
+    t.append(icon(b[k] ? 'check' : 'x'), h('span', '', label));
+    t.addEventListener('click', () => { b[k] = !b[k]; renderBrief(); });
+    extras.append(t);
+  }
+  card.append(extras);
+  const ta = h('textarea', 'ev-text');
+  ta.placeholder = 'Anything else? e.g. “keep the intro long”, “show the Notion pricing page when I mention it”, “a graphic for the 3 steps”, “cut the part about school”';
+  ta.value = b.text;
+  ta.rows = 4;
+  ta.addEventListener('input', () => { b.text = ta.value; });
+  card.append(ta);
+  const row = h('div', 'ev-row end');
+  if (S.toolkit && !S.toolkit.ok) row.append(h('span', 'ev-warn', S.toolkit.error));
+  else if (S.busyElsewhere) row.append(h('span', 'ev-warn', 'Another project is being edited right now.'));
+  if (hasClips()) row.append(button('ev-btn ghost', 'Back to the edit', () => { forceBrief = false; render(); }));
+  const go = button('ev-btn primary', hasClips() ? 'Start a new edit' : 'Start editing', start, { ic: 'spark', disabled: !S.toolkit?.ok || S.busyElsewhere });
+  row.append(go);
+  card.append(row);
+  card.append(h('p', 'ev-fine', hasClips() ? 'A new edit replaces the current timeline. To change a few things, use “Ask for changes” in the editor instead.' : 'Takes about 10–25 minutes for a 10-minute take. You can leave this step meanwhile.'));
+  p.append(card);
+  async function start() {
+    store.set('editBrief', { style: b.style, zooms: b.zooms, graphics: b.graphics, broll: b.broll, screens: b.screens });
+    go.disabled = true;
+    const r = await desk.edit.start(projectId, composeBrief(b), false);
+    go.disabled = false;
+    if (!r.ok) { toast(r.error, 'error'); return; }
+    forceBrief = false;
+    await load(r.state);
+  }
+}
+
+// ---------- job ----------
+const PHASE_ICON = { done: 'check', failed: 'x' };
+function phaseList(job) {
+  const list = h('ol', 'ev-phases');
+  for (const ph of job?.phases || []) {
+    const li = h('li', `ph ${ph.state}`);
+    const dot = h('i', 'ph-dot');
+    if (PHASE_ICON[ph.state]) dot.append(icon(PHASE_ICON[ph.state]));
+    li.append(dot, h('span', '', ph.label));
+    list.append(li);
+  }
+  return list;
+}
+function logEntry(e) {
+  const n = h('div', `lg ${e.kind}`);
+  if (e.kind === 'tool') { n.append(h('span', 'lg-mark', '›'), h('span', 'lg-text', e.text)); if (e.detail) n.title = e.detail; }
+  else n.append(h('span', 'lg-text', e.text));
+  return n;
+}
+let logBox = null;
+function renderJob() {
+  const p = panes.job;
+  const job = S.job || {};
+  p.innerHTML = '';
+  const left = h('div', 'ev-job-main');
+  const running = S.running;
+  const st = running ? 'running' : job.state === 'running' ? 'interrupted' : job.state;
+  left.append(h('span', 'ev-kicker', running ? (job.revision ? 'Revising the edit' : 'Editing') : st === 'cancelled' ? 'Stopped' : 'Didn’t finish'));
+  left.append(h('h2', 'ev-job-msg', running ? job.message || 'Working' : st === 'interrupted' ? 'The last edit was interrupted (the app quit while it ran).' : job.message || 'The edit stopped.'));
+  if (running && job.startedAt) {
+    const t = h('p', 'ev-elapsed', `Running for ${ago(job.startedAt)}`);
+    left.append(t);
+    clearInterval(renderJob.timer);
+    renderJob.timer = setInterval(() => { if (!S?.running || current !== 'job') { clearInterval(renderJob.timer); return; } t.textContent = `Running for ${ago(job.startedAt)}`; }, 1000);
+  }
+  left.append(phaseList(job));
+  const row = h('div', 'ev-row');
+  if (running) row.append(button('ev-btn ghost', 'Stop', async () => { await desk.edit.cancel(); }, { ic: 'x' }));
+  else {
+    row.append(button('ev-btn primary', 'Try again', async () => {
+      const r = await desk.edit.start(projectId, S.brief || composeBrief({ style: 'standard', ...STYLES.standard, text: '' }), false);
+      if (!r.ok) toast(r.error, 'error'); else load(r.state);
+    }, { ic: 'spark' }));
+    row.append(button('ev-btn ghost', 'Change the brief', () => { forceBrief = true; render(); }));
+  }
+  row.append(button('ev-btn ghost', 'Project folder', () => desk.revealProject(projectId), { ic: 'folder' }));
+  left.append(row);
+  const right = h('div', 'ev-job-log');
+  right.append(h('h4', '', 'What the editor is doing'));
+  logBox = h('div', 'ev-log');
+  for (const e of S.log || []) logBox.append(logEntry(e));
+  right.append(logBox);
+  p.append(left, right);
+  requestAnimationFrame(() => { logBox.scrollTop = logBox.scrollHeight; });
+}
+
+// ---------- editor: layout ----------
+// The viewer (A-roll, overlays, graphics drawn live, your elements with handles), the transport (play, notes for
+// the agent, export), the side panel (library, or the inspector of what's selected) and the timeline.
+let built = false;
+const E = {};
+let mode = 'select';                          // timeline tool: 'select' (A) | 'blade' (B)
+let snapping = store.get('editSnap', true);   // N
+let marks = { in: null, out: null };          // I / O on the output clock
+let rate = 1;                                 // J / K / L shuttle speed (negative: backwards)
+const keysDown = new Set();
+
+function buildEditor() {
+  const p = panes.editor;
+  p.innerHTML = '';
+  const main = h('div', 'ev-main');
+  const wrap = h('div', 'ev-stage-wrap');
+  E.stage = h('div', 'ev-stage');
+  E.aroll = h('div', 'ev-aroll');
+  E.va = h('video', 'on'); E.vb = h('video');
+  for (const v of [E.va, E.vb]) { v.playsInline = true; v.preload = 'auto'; v.disablePictureInPicture = true; }
+  E.aroll.append(E.va, E.vb);
+  E.ovs = h('div', 'ev-ovs');
+  E.gfxFull = h('canvas', 'ev-gfx full');
+  E.gfxOver = h('canvas', 'ev-gfx over');
+  E.pip = h('div', 'ev-pip');
+  E.pipCanvas = h('canvas');
+  E.pip.append(E.pipCanvas);
+  E.guideX = h('i', 'ev-guide x'); E.guideY = h('i', 'ev-guide y');
+  E.selbox = h('div', 'ev-selbox');
+  for (const c of ['tl', 'tr', 'bl', 'br']) { const k = h('b', `hd ${c}`); k.dataset.h = c; E.selbox.append(k); }
+  E.stage.append(E.aroll, E.ovs, E.gfxFull, E.pip, E.gfxOver, E.guideX, E.guideY, E.selbox);
+  E.stage.addEventListener('pointerdown', onStageDown);
+  E.stage.addEventListener('dblclick', (e) => { if (e.target.closest('.ev-selbox')) focusField('text'); });
+  wrap.append(E.stage);
+  const tr = h('div', 'ev-transport');
+  E.tcNow = h('span', 'ev-tc now', '0:00.0');
+  E.tcDur = h('span', 'ev-tc dur', '/ 0:00');
+  E.playBtn = button('ev-play', '', () => toggle(), { ic: 'play', title: 'Play / pause (Space)' });
+  E.undoBtn = button('ev-icon', '', () => undo(), { ic: 'undo', title: 'Undo (⌘Z)' });
+  E.redoBtn = button('ev-icon', '', () => redo(), { ic: 'redo', title: 'Redo (⇧⌘Z)' });
+  const l = h('div', 'ev-tr-l'); l.append(button('ev-icon', '', () => seek(0), { ic: 'start', title: 'To the start (Home)' }), E.playBtn, E.tcNow, E.tcDur);
+  E.exportBtn = button('ev-btn sm export-btn', 'Export', (e) => { e.stopPropagation(); toggleExport(); }, { ic: 'export', title: 'Export settings and progress' });
+  E.exportPop = h('div', 'ev-pop export');
+  E.exportPop.addEventListener('pointerdown', (e) => e.stopPropagation());
+  const ex = h('div', 'ev-export-wrap'); ex.append(E.exportBtn, E.exportPop);
+  const r = h('div', 'ev-tr-r'); r.append(E.undoBtn, E.redoBtn, ex);
+  tr.append(l, noteBar(), r);
+  main.append(wrap, tr);
+  E.side = h('aside', 'ev-side');
+  E.side.addEventListener('focusout', () => setTimeout(() => { if (sideDirty && !sideFocused()) renderSide(); }, 0));
+  // While you hold a slider (or anything) in the panel, nothing rebuilds it under your pointer.
+  E.side.addEventListener('pointerdown', () => { sideHeld = true; });
+  const letGo = () => { if (!sideHeld) return; sideHeld = false; setTimeout(() => { if (sideDirty && !sideFocused()) renderSide(); }, 0); };
+  addEventListener('pointerup', letGo); addEventListener('pointercancel', letGo); addEventListener('blur', letGo);
+  E.tl = h('div', 'ev-tl');
+  E.keys = h('div', 'ev-keys');
+  E.keys.addEventListener('pointerdown', (e) => { if (e.target === E.keys) toggleKeys(false); });
+  p.append(main, E.side, E.tl, E.keys);
+  buildTimelineShell();
+  for (const v of [E.va, E.vb]) {
+    v.addEventListener('loadedmetadata', () => { if (v._want != null) { v.currentTime = v._want; v._want = null; } });
+    v.addEventListener('seeked', () => { if (!playing) drawPip(); });
+  }
+  new ResizeObserver(() => { if (pps == null) renderTimeline(); else drawAroll(); if (!playing) frame(); }).observe(E.tl);
+  new ResizeObserver(() => { if (!playing) frame(); }).observe(E.stage);
+  document.addEventListener('pointerdown', (e) => {
+    if (E.exportPop.classList.contains('on') && !e.target.closest('.ev-export-wrap')) toggleExport(false);
+    if (E.notesPop?.classList.contains('on') && !e.target.closest('.ev-stash')) E.notesPop.classList.remove('on');
+  });
+  built = true;
+}
+
+let mediaReleased = false;
+function releaseMedia() {
+  if (!built) return;
+  for (const v of [E.va, E.vb]) {
+    if (!v) continue;
+    v.pause();
+    v.removeAttribute('src');
+    v.dataset.src = '';
+    v._want = null;
+    try { v.load(); } catch {}
+  }
+  A = { el: E.va, clip: -1 };
+  B = { el: E.vb, clip: -1 };
+  for (const r of ovEls.values()) {
+    if (r.el.tagName === 'VIDEO') {
+      r.el.pause();
+      r.el.removeAttribute('src');
+      r.el._want = null;
+      try { r.el.load(); } catch {}
+    }
+    r.el.remove();
+  }
+  ovEls.clear();
+  for (const v of panes.editor.querySelectorAll('video')) {
+    if (v === E.va || v === E.vb) continue;
+    v.pause();
+    v.removeAttribute('src');
+    try { v.load(); } catch {}
+  }
+  mediaReleased = true;
+}
+
+function renderEditor() {
+  if (!built) buildEditor();
+  if (!E.loaded || E.loaded !== S.folder) {
+    E.loaded = S.folder;
+    mediaReleased = false;
+    E.va.removeAttribute('src'); E.vb.removeAttribute('src');
+    E.va.dataset.src = E.vb.dataset.src = '';
+    A = { el: E.va, clip: -1 }; B = { el: E.vb, clip: -1 };
+    strips = {}; loadStrips.asked = false; library = null;
+    buildOverlayEls();
+    seek(T);
+  } else if (mediaReleased) {
+    mediaReleased = false;
+    buildOverlayEls();
+    seek(T);
+  }
+  if (S.toolkit?.ok && !Host.ready() && !Host.error()) {
+    Host.init(media, S.toolkit).then(() => { buildOverlayEls(); syncOverlays(true); frame(); renderSide(); }).catch((e) => console.warn('live graphics unavailable', e));
+  }
+  E.stage.style.setProperty('--ar', `${edit.width} / ${edit.height}`);
+  loadStrips();
+  renderTimeline();
+  renderSide();
+  renderTransport();
+  renderExport();
+}
+
+// ---------- player ----------
+let A = { el: null, clip: -1 }, B = { el: null, clip: -1 };
+function srcUrl(src) { return media(edit.sources[src]?.proxy); }
+function setTime(v, t) {
+  if (v.readyState >= 1) { try { v.currentTime = t; } catch {} } else v._want = t;
+}
+function point(p, i, t) {
+  const c = lay.clips[i];
+  if (!c) { p.clip = -1; return; }
+  const url = srcUrl(c.src);
+  if (p.el.dataset.src !== url) { p.el.src = url; p.el.dataset.src = url; }
+  p.clip = i;
+  setTime(p.el, t ?? c.in);
+}
+function clipAt(t) {
+  const cs = lay.clips;
+  let lo = 0, hi = cs.length - 1;
+  while (lo < hi) { const m = (lo + hi + 1) >> 1; if (cs[m].start <= t) lo = m; else hi = m - 1; }
+  return lo;
+}
+function show(p) { p.el.classList.add('on'); (p === A ? B : A).el.classList.remove('on'); }
+function seek(t) {
+  if (!built || !lay?.clips.length) return;
+  T = clamp(t, 0, Math.max(0, lay.duration - 0.001));
+  const i = clipAt(T), c = lay.clips[i];
+  if (B.clip === i && A.clip !== i) { const o = A; A = B; B = o; }
+  point(A, i, c.in + (T - c.start));
+  show(A);
+  if (B.clip !== i + 1) point(B, i + 1);
+  B.el.pause();
+  if (playing && rate > 0) A.el.play().catch(() => {});
+  syncOverlays(true);
+  frame();
+}
+function setRate(v) {
+  rate = v;
+  for (const x of [E.va, E.vb]) x.playbackRate = Math.abs(v) || 1;
+  for (const r of ovEls.values()) if (r.el.tagName === 'VIDEO') r.el.playbackRate = Math.abs(v) || 1;
+}
+function play(r = 1) {
+  if (!lay?.clips.length) return;
+  if (playing && r === rate) return;
+  if (r > 0 && T >= lay.duration - 0.05) seek(0);
+  setRate(r);
+  playing = true;
+  if (r > 0) A.el.play().catch(() => {}); else A.el.pause();
+  syncOverlays(true);
+  cancelAnimationFrame(raf);
+  last = performance.now();
+  raf = requestAnimationFrame(tick);
+  renderTransport();
+}
+function pause() {
+  if (!playing) return;
+  playing = false;
+  setRate(1);
+  cancelAnimationFrame(raf);
+  A.el?.pause(); B.el?.pause();
+  for (const r of ovEls.values()) if (r.el.tagName === 'VIDEO') r.el.pause();
+  renderTransport();
+  frame();
+}
+function toggle() { playing ? pause() : play(); }
+let last = 0;
+function tick(now) {
+  if (!playing) return;
+  if (rate < 0) {
+    // Backwards (J): browsers can't play video in reverse, so step the playhead and let the frames follow.
+    const dt = Math.min(0.1, (now - last) / 1000) * -rate;
+    last = now;
+    if (T <= 0.001) { pause(); return; }
+    seek(T - dt);
+    raf = requestAnimationFrame(tick);
+    return;
+  }
+  last = now;
+  let c = lay.clips[A.clip];
+  if (!c) { pause(); return; }
+  const half = 0.5 / fps();
+  if (A.el.currentTime >= c.out - half) {
+    const n = A.clip + 1;
+    if (n >= lay.clips.length) { pause(); T = lay.duration - 0.001; frame(); return; }
+    const nc = lay.clips[n];
+    if (nc.src === c.src && Math.abs(nc.in - c.out) < 0.02) A.clip = n;
+    else {
+      const old = A; A = B; B = old;
+      if (A.clip !== n) point(A, n);
+      A.el.playbackRate = Math.abs(rate) || 1;
+      A.el.play().catch(() => {});
+      show(A);
+      B.el.pause();
+      point(B, n + 1);
+    }
+    c = lay.clips[A.clip];
+  }
+  T = clamp(c.start + Math.max(0, A.el.currentTime - c.in), c.start, c.end);
+  syncOverlays(false);
+  frame();
+  raf = requestAnimationFrame(tick);
+}
+
+/** A scene overlay drawn live in the viewer (not from its preview file): yours, the "over" ones, or stale ones. */
+function isLive(o) {
+  if (!o.scene || !Host.ready() || Host.sceneError(o)) return false;
+  return o.layer === 'over' || !!o.user || TL.needsRender(o) || !o.preview;
+}
+const liveScene = (o) => (isLive(o) ? Host.scene(o, S.folder, media, onSceneLoaded) : null);
+function onSceneLoaded() { syncOverlays(true); if (!playing) frame(); if (sel?.type === 'overlay') renderSide(); }
+
+const ovEls = new Map();
+function buildOverlayEls() {
+  if (!built) return;
+  const keep = new Set();
+  for (const o of edit.overlays || []) {
+    const f = o.preview || o.file;
+    if (!f) continue;
+    const src = media(f, o.rendered ? `${o.rendered}-${o.preview}` : o.preview);
+    keep.add(o.id);
+    const cur = ovEls.get(o.id);
+    if (cur && cur.src === src) continue;
+    if (cur) cur.el.remove();
+    const isImg = /\.(jpe?g|png|webp|heic)(\?|$)/i.test(f);
+    const n = isImg ? h('img', 'ov') : h('video', 'ov');
+    if (!isImg) { n.muted = !(o.volume > 0); n.playsInline = true; n.preload = 'auto'; n.addEventListener('loadedmetadata', () => { if (n._want != null) { n.currentTime = n._want; n._want = null; } }); }
+    n.src = src;
+    E.ovs.append(n);
+    ovEls.set(o.id, { el: n, src, on: false });
+  }
+  for (const [id, r] of ovEls) if (!keep.has(id)) { r.el.remove(); ovEls.delete(id); }
+}
+function syncOverlays(hard) {
+  for (const o of ovs) {
+    const r = ovEls.get(o.id);
+    if (!r) continue;
+    const syncT = o.sync ? TL.syncTime(o, lay, T) : null;
+    const on = T >= o.start && T < o.end && (!o.sync || syncT != null) && !liveScene(o);
+    if (!on) {
+      if (r.on) { r.on = false; r.el.classList.remove('on'); if (r.el.tagName === 'VIDEO') r.el.pause(); }
+      continue;
+    }
+    const local = T - o.start;
+    const v = r.el;
+    if (v.tagName === 'VIDEO') {
+      const want = o.sync ? syncT : (o.trim || 0) + local;
+      if (!r.on || hard || Math.abs(v.currentTime - want) > (o.sync ? 0.12 : 0.2) * Math.max(1, Math.abs(rate))) setTime(v, want);
+      if (playing && rate > 0 && v.paused) v.play().catch(() => {});
+      if ((!playing || rate < 0) && !v.paused) v.pause();
+      v.volume = o.sync ? 0 : clamp(o.volume || 0, 0, 1);
+    }
+    let a = 1;
+    if (o.fadeIn) a = Math.min(a, local / o.fadeIn);
+    if (o.fadeOut) a = Math.min(a, (o.dur - local) / o.fadeOut);
+    v.style.opacity = String(clamp(a, 0, 1));
+    v.style.zIndex = o.layer === 'over' ? '4' : '2';
+    v.style.objectFit = o.fit === 'contain' ? 'contain' : 'cover';
+    if (o.motion === 'push') v.style.transform = crop(1 + 0.06 * clamp(local / Math.max(0.5, o.dur), 0, 1), o.focus || [0.5, 0.5]);
+    else v.style.transform = '';
+    if (!r.on) { r.on = true; v.classList.add('on'); }
+  }
+}
+/** The export's crop toward a focus point as a CSS transform (origin top left). */
+function crop(z, [fx, fy]) {
+  if (z <= 1.0001) return '';
+  const l = clamp(fx - 1 / (2 * z), 0, 1 - 1 / z), t = clamp(fy - 1 / (2 * z), 0, 1 - 1 / z);
+  return `scale(${z}) translate(${(-l * 100).toFixed(3)}%, ${(-t * 100).toFixed(3)}%)`;
+}
+function frame() {
+  if (!built || !lay) return;
+  const f = TL.framingAt(edit, lay, zms, T);
+  E.aroll.style.transform = crop(f.scale, f.focus);
+  const g = lay.clips[A.clip]?.gain || 0;
+  if (A.el) A.el.volume = clamp(10 ** (g / 20), 0, 1);
+  E.tcNow.textContent = tc(T);
+  if (E.noteAt && document.activeElement !== E.noteIn) E.noteAt.textContent = tc(T, false);
+  drawGfx();
+  drawPip();
+  playhead();
+}
+/** Scene graphics drawn live: "full" ones under the speaker's circle, "over" ones on top of everything. */
+function drawGfx() {
+  const dpr = window.devicePixelRatio || 1;
+  const w = Math.round(E.stage.clientWidth * dpr), hh = Math.round(E.stage.clientHeight * dpr);
+  const ctxs = {};
+  for (const [layer, cv] of [['full', E.gfxFull], ['over', E.gfxOver]]) {
+    if (cv.width !== w || cv.height !== hh) { cv.width = w; cv.height = hh; }
+    const c = cv.getContext('2d');
+    c.setTransform(1, 0, 0, 1, 0, 0);
+    c.clearRect(0, 0, w, hh);
+    ctxs[layer] = c;
+  }
+  if (Host.ready() && w > 0) {
+    const scale = w / 1920;
+    for (const o of ovs) {
+      if (T < o.start || T >= o.end) continue;
+      const sc = liveScene(o);
+      if (sc) Host.draw(ctxs[o.layer === 'over' ? 'over' : 'full'], o, sc, T - o.start, scale, media, fps(), () => { if (!playing) frame(); });
+    }
+  }
+  placeSelBox();
+}
+/** The speaker in a circle over a "pip" overlay: the A-roll that's playing, cropped around the face (as the export). */
+function drawPip() {
+  if (!E.pip) return;
+  const o = ovs.find((x) => x.style === 'pip' && T >= x.start && T < x.end && (!x.sync || TL.syncTime(x, lay, T) != null));
+  E.pip.classList.toggle('on', !!o);
+  if (!o) return;
+  const v = A.el, c = lay.clips[A.clip];
+  if (!v || v.readyState < 2 || !v.videoWidth) return;
+  const cv = E.pipCanvas, px = Math.round(E.pip.clientWidth * (window.devicePixelRatio || 1));
+  if (cv.width !== px) { cv.width = px; cv.height = px; }
+  const k = TL.pipCrop(edit, o, c?.src), vw = v.videoWidth, vh = v.videoHeight, q = k.q * vh;
+  const sx = clamp(k.x * vw - q / 2, 0, vw - q), sy = clamp(k.y * vh - q / 2, 0, vh - q);
+  cv.getContext('2d').drawImage(v, sx, sy, q, q, 0, 0, px, px);
+}
+function renderTransport() {
+  if (!built) return;
+  E.playBtn.replaceChildren(icon(playing ? 'pause' : 'play'));
+  E.tcDur.textContent = `/ ${tc(lay?.duration || 0, false)}`;
+  E.undoBtn.disabled = !undoStack.length || locked();
+  E.redoBtn.disabled = !redoStack.length || locked();
+  renderStash();
+}
+
+// ---------- your elements on the picture: select, move, resize from a corner ----------
+/** The selected overlay when it's an element you can move on the picture (a live "over" graphic). */
+function stageElement() {
+  if (sel?.type !== 'overlay') return null;
+  const o = ovs.find((x) => x.id === sel.id);
+  return o && o.layer === 'over' && liveScene(o) ? o : null;
+}
+/** Where an element is on the picture (logical px, after its transform), or null. */
+function elemRect(o) {
+  const sc = liveScene(o);
+  if (!sc) return null;
+  const b = Host.box(o, sc, media, fps());
+  if (!b) return null;
+  const tr = { x: 0, y: 0, scale: 1, ...(o.transform || {}) };
+  return { x: b.x * tr.scale + tr.x, y: b.y * tr.scale + tr.y, w: b.w * tr.scale, h: b.h * tr.scale, box: b, tr };
+}
+function placeSelBox() {
+  const o = stageElement();
+  const r = o && T >= o.start && T < o.end ? elemRect(o) : null;
+  E.selbox.classList.toggle('on', !!r && !playing);
+  if (!r) return;
+  const k = E.stage.clientWidth / 1920;
+  Object.assign(E.selbox.style, { left: `${r.x * k}px`, top: `${r.y * k}px`, width: `${r.w * k}px`, height: `${r.h * k}px` });
+}
+/** The topmost element under a point of the stage (logical px). */
+function elementAt(x, y) {
+  for (const o of [...ovs].reverse()) {
+    if (o.layer !== 'over' || T < o.start || T >= o.end) continue;
+    const r = elemRect(o);
+    if (r && x >= r.x - 6 && x <= r.x + r.w + 6 && y >= r.y - 6 && y <= r.y + r.h + 6) return o;
+  }
+  return null;
+}
+function onStageDown(e) {
+  if (e.button !== 0) return;
+  const rect = E.stage.getBoundingClientRect(), k = 1920 / rect.width;
+  const x = (e.clientX - rect.left) * k, y = (e.clientY - rect.top) * k;
+  const handle = e.target.dataset?.h;
+  const cur = stageElement();
+  if (handle && cur) return dragElement(e, cur, handle);
+  if (cur && e.target.closest('.ev-selbox')) return dragElement(e, cur, 'move');
+  if (!playing) {
+    const o = elementAt(x, y);
+    if (o) { select({ type: 'overlay', id: o.id }); placeSelBox(); return dragElement(e, o, 'move'); }
+  }
+  if (cur) { select(null); placeSelBox(); return; }
+  toggle();
+}
+function dragElement(e, o, handle) {
+  e.preventDefault(); e.stopPropagation();
+  pause();
+  const r0 = elemRect(o);
+  if (!r0 || locked()) return;
+  const base = JSON.stringify(edit);
+  const k = 1920 / E.stage.clientWidth, x0 = e.clientX, y0 = e.clientY;
+  let draft = null, moved = false;
+  const onMove = (ev) => {
+    if (!moved && Math.hypot(ev.clientX - x0, ev.clientY - y0) < 3) return;
+    moved = true;
+    const dx = (ev.clientX - x0) * k, dy = (ev.clientY - y0) * k;
+    draft = JSON.parse(base);
+    const d = draft.overlays.find((q) => q.id === o.id);
+    let tr = { ...r0.tr };
+    let gx = false, gy = false;
+    if (handle === 'move') {
+      tr.x = r0.tr.x + dx; tr.y = r0.tr.y + dy;
+      if (snapping !== ev.altKey) {
+        // The element's center snaps to the middle of the frame.
+        const cx = r0.x + r0.w / 2 + dx, cy = r0.y + r0.h / 2 + dy, tol = 10 * k;
+        if (Math.abs(cx - 960) < tol) { tr.x += 960 - cx; gx = true; }
+        if (Math.abs(cy - 540) < tol) { tr.y += 540 - cy; gy = true; }
+      }
+    } else {
+      // A corner: scale about the opposite one, keeping the proportions.
+      const left = handle.includes('l'), top = handle.includes('t');
+      const ax = left ? r0.x + r0.w : r0.x, ay = top ? r0.y + r0.h : r0.y;
+      const px = (left ? r0.x : r0.x + r0.w) + dx, py = (top ? r0.y : r0.y + r0.h) + dy;
+      const w = Math.max(0, left ? ax - px : px - ax), hgt = Math.max(0, top ? ay - py : py - ay);
+      const ratio = (w * r0.w + hgt * r0.h) / (r0.w * r0.w + r0.h * r0.h);
+      const s = clamp(r0.tr.scale * ratio, 0.1, 8);
+      const ux = left ? r0.box.x + r0.box.w : r0.box.x, uy = top ? r0.box.y + r0.box.h : r0.box.y;
+      tr = { x: ax - ux * s, y: ay - uy * s, scale: s };
+    }
+    d.transform = { x: Math.round(tr.x), y: Math.round(tr.y), scale: Math.round(tr.scale * 1000) / 1000 };
+    E.guideX.classList.toggle('on', gx); E.guideY.classList.toggle('on', gy);
+    stagePreview(draft);
+  };
+  const onUp = () => {
+    removeEventListener('pointermove', onMove); removeEventListener('pointerup', onUp);
+    E.guideX.classList.remove('on'); E.guideY.classList.remove('on');
+    if (moved && draft) commit(draft, { base });
+  };
+  addEventListener('pointermove', onMove); addEventListener('pointerup', onUp);
+}
+/** Shows a draft on the picture only (while dragging on it or typing in the inspector). */
+function stagePreview(draft) {
+  const keep = edit;
+  edit = draft; derive();
+  drawGfx();
+  edit = keep; derive();
+}
+function focusField(key) {
+  const n = E.side.querySelector(`[data-field="${key}"]`);
+  if (n) { n.focus(); n.select?.(); }
+}
+
+// ---------- notes for the agent: pinned to a moment, stashed, sent together ----------
+let notes = []; // [{ id, at: { src, t }, text }] (anchored to the source, like everything else on the timeline)
+const notesKey = () => `editNotes:${projectId}`;
+function loadNotes() { notes = store.get(notesKey(), []) || []; }
+function saveNotes() { store.set(notesKey(), notes); }
+const noteT = (n) => (lay ? TL.srcToOut(lay, n.at).t : 0);
+function addNote(text, t) {
+  const at = TL.outToSrc(lay, t);
+  if (!at) return;
+  notes.push({ id: `n${Date.now().toString(36)}${Math.random().toString(36).slice(2, 5)}`, at: { src: at.src, t: at.t }, text });
+  notes.sort((a, b) => noteT(a) - noteT(b));
+  saveNotes();
+  renderTimeline(); renderStash();
+}
+function removeNote(id) { notes = notes.filter((n) => n.id !== id); saveNotes(); renderTimeline(); renderStash(); }
+/** The words said around output time t, for the agent to find the moment. */
+function wordsAround(t) {
+  return words.filter((w) => w.t >= t - 2 && w.t <= t + 3).map((w) => w.w).join(' ');
+}
+function noteBar() {
+  const bar = h('div', 'ev-notebar');
+  const wrap = h('label', 'ev-note');
+  E.noteAt = h('span', 'ev-note-at', '0:00');
+  E.noteIn = h('input');
+  E.noteIn.placeholder = 'Ask for a change here, e.g. “more B-roll”… (Enter to add)';
+  E.noteIn.title = 'Pinned to this moment of the video. Enter adds it to your notes; move elsewhere and add more, then Send them all.';
+  let at = 0;
+  E.noteIn.addEventListener('focus', () => { pause(); at = T; E.noteAt.textContent = tc(at, false); wrap.classList.add('on'); });
+  E.noteIn.addEventListener('blur', () => { wrap.classList.remove('on'); E.noteAt.textContent = tc(T, false); });
+  E.noteIn.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') { E.noteIn.blur(); return; }
+    if (e.key !== 'Enter') return;
+    e.preventDefault();
+    const text = E.noteIn.value.trim();
+    if (!text) return;
+    addNote(text, at);
+    E.noteIn.value = '';
+    if (e.metaKey || e.ctrlKey) { E.noteIn.blur(); sendRevision(); return; }
+    E.noteIn.blur();
+    flash(E.stashBtn);
+  });
+  wrap.append(icon('note'), E.noteAt, E.noteIn);
+  const stash = h('div', 'ev-stash');
+  E.stashBtn = button('ev-stash-n', '', (e) => { e.stopPropagation(); E.notesPop.classList.toggle('on'); renderNotesPop(); }, { title: 'Your notes' });
+  E.sendBtn = button('ev-btn sm primary', 'Send', async () => { E.sendBtn.disabled = true; await sendRevision(); E.sendBtn.disabled = false; }, { ic: 'spark', title: 'Send all your notes to the editor (⌘Enter in the box)' });
+  E.notesPop = h('div', 'ev-pop notes');
+  stash.append(E.stashBtn, E.sendBtn, E.notesPop);
+  bar.append(wrap, stash);
+  return bar;
+}
+function flash(n) { n.classList.remove('flash'); void n.offsetWidth; n.classList.add('flash'); }
+function renderStash() {
+  if (!E.stashBtn) return;
+  const n = notes.length;
+  E.stashBtn.parentElement.classList.toggle('on', n > 0);
+  E.stashBtn.textContent = `${n} note${n === 1 ? '' : 's'}`;
+  E.sendBtn.disabled = !n || locked() || !S?.toolkit?.ok || !!S?.busyElsewhere;
+  E.sendBtn.title = locked() ? 'The editor is working on the video: send when it’s done' : 'Send all your notes to the editor (⌘Enter in the box)';
+  if (E.notesPop.classList.contains('on')) renderNotesPop();
+}
+function renderNotesPop() {
+  const p = E.notesPop;
+  p.innerHTML = '';
+  p.append(h('h4', '', 'Your notes'));
+  if (!notes.length) { p.append(h('p', 'ev-hint', 'Nothing yet. Pause where you want a change, type it in the box and press Enter.')); return; }
+  const list = h('div', 'ev-notes-list');
+  for (const n of notes) {
+    const row = h('div', 'ev-note-row');
+    row.append(button('ev-note-t', tc(noteT(n), false), () => { pause(); seek(noteT(n)); }, { title: 'Go there' }), h('span', 'ev-note-text', n.text),
+      button('ev-icon sm', '', () => removeNote(n.id), { ic: 'x', title: 'Remove this note' }));
+    list.append(row);
+  }
+  p.append(list, h('p', 'ev-hint', 'The editor gets each note with its moment and the words said there. ⌘Enter in the box sends at once.'));
+}
+/** Sends every note as a revision to the same editing session. */
+async function sendRevision() {
+  if (!notes.length) return false;
+  if (locked()) { toast('The editor is working on the video. Send your notes when it’s done.', 'error'); return false; }
+  pause();
+  await saving;
+  const lines = notes.map((n, i) => {
+    const t = noteT(n), said = wordsAround(t);
+    return `${i + 1}. At ${tc(t)} (${n.at.src}@${n.at.t}${said ? `, around “${said}”` : ''}): ${n.text}`;
+  });
+  const parts = ['**Revision** of the existing edit (keep everything else as it is, and keep my own cuts and the elements I made or changed by hand).'];
+  parts.push(`Notes on moments in the video (time on the current cut, then the source moment, which stays right if cuts change):\n${lines.join('\n')}`);
+  parts.push(`Current playhead: ${tc(T)}${sel ? `, selected: ${sel.type} ${sel.id}` : ''}.`);
+  const original = (S.job?.brief || S.brief || '').replace(/^\*\*Revision\*\*[\s\S]*?---\nThe original brief:\n\n/, '');
+  const brief = `${parts.join('\n\n')}\n\n---\nThe original brief:\n\n${original}`;
+  // A quick change: a fresh, small agent session that does only these notes (QUICK.md), not the whole workflow.
+  const r = await desk.edit.start(projectId, brief, true, null, true);
+  if (!r.ok) { toast(r.error, 'error'); return false; }
+  notes = []; saveNotes();
+  E.notesPop.classList.remove('on');
+  load(r.state);
+  toast('Sent. The editor is on it.');
+  return true;
+}
+
+// ---------- timeline ----------
+const ROWS = [
+  ['over', 'Titles & text', 'On top of the picture: titles, text, lower thirds, your logos'],
+  ['full', 'B-roll & graphics', 'Full-frame: B-roll, animations, screen recordings'],
+  ['zoom', 'Zooms', 'Push-ins and punch-ins on the A-roll'],
+  ['aroll', 'A-roll', 'Your takes, cut. Drag a clip’s edge to trim it; B for the blade'],
+];
+const LANE = 28;
+// ---------- the timeline's height: drag its top edge (double-click: default / tall) ----------
+// The extra height goes mostly to the A-roll (bigger frames and waveform), then the B-roll and title rows.
+const TL_KEY = 'editTimelineExtra';
+let tlExtra = clamp(Number(store.get(TL_KEY, 0)) || 0, 0, 2000);
+/** Row heights for `nLanes` title lanes: { rows (grid template), lane (one title lane's height) }. */
+function tlRows(nLanes) {
+  const n = Math.max(1, nLanes), e = tlExtra;
+  const over = n * LANE + 6 + Math.round(e * 0.15), full = 34 + Math.round(e * 0.25), aroll = 64 + Math.round(e * 0.6);
+  return { rows: `24px ${over}px ${full}px 22px ${aroll}px`, lane: (over - 6) / n };
+}
+/** The most the timeline can grow and still leave room for the picture. */
+function tlMaxExtra() {
+  const total = panes.editor.clientHeight, tl = E.tl.offsetHeight - tlExtra;
+  return Math.max(0, total - tl - 260);
+}
+function setTlExtra(v, save) {
+  tlExtra = clamp(Math.round(v), 0, tlMaxExtra());
+  renderTimeline();
+  if (save) store.set(TL_KEY, tlExtra);
+}
+function timelineGrip() {
+  const g = h('div', 'tl-grip');
+  g.title = 'Drag to make the timeline taller or shorter (double-click: switch between the default and tall)';
+  g.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    const y0 = e.clientY, x0 = tlExtra;
+    g.classList.add('on');
+    document.body.classList.add('ev-resizing');
+    const move = (ev) => setTlExtra(x0 + (y0 - ev.clientY), false);
+    const up = () => { removeEventListener('pointermove', move); removeEventListener('pointerup', up); g.classList.remove('on'); document.body.classList.remove('ev-resizing'); store.set(TL_KEY, tlExtra); };
+    addEventListener('pointermove', move); addEventListener('pointerup', up);
+  });
+  g.addEventListener('dblclick', () => setTlExtra(tlExtra > 40 ? 0 : 260, true));
+  return g;
+}
+function buildTimelineShell() {
+  E.tl.innerHTML = '';
+  E.tl.append(timelineGrip());
+  E.heads = h('div', 'tl-heads');
+  E.heads.append(h('div', 'tl-head ruler-head'));
+  for (const [k, name, tip] of ROWS) { const d = h('div', `tl-head ${k}`, name); d.title = tip; E.heads.append(d); }
+  E.scroll = h('div', 'tl-scroll');
+  E.inner = h('div', 'tl-inner');
+  E.ruler = h('div', 'tl-ruler');
+  E.rows = {};
+  E.inner.append(E.ruler);
+  for (const [k] of ROWS) { E.rows[k] = h('div', `tl-row ${k}`); E.inner.append(E.rows[k]); }
+  E.arollCv = h('canvas', 'tl-aroll-cv');
+  E.rows.aroll.append(E.arollCv);
+  E.range = h('div', 'tl-range');
+  E.playhead = h('div', 'tl-playhead');
+  E.snapline = h('div', 'tl-snap');
+  E.inner.append(E.range, E.playhead, E.snapline);
+  E.scroll.append(E.inner);
+  const tools = h('div', 'tl-tools');
+  E.modeSel = button('ev-icon sm wide', 'Select', () => setMode('select'), { title: 'Select and trim (A)' });
+  E.modeBlade = button('ev-icon sm wide', 'Blade', () => setMode('blade'), { title: 'Blade: click a clip to cut it there (B)' });
+  E.snapBtn = button('ev-icon sm wide', 'Snap', () => setSnapping(!snapping), { title: 'Snapping (N)' });
+  E.marksInfo = h('span', 'tl-marks');
+  const l = h('div', 'tl-tools-l'); l.append(E.modeSel, E.modeBlade, h('i', 'sep'), E.snapBtn, E.marksInfo);
+  E.zoomIn = button('ev-icon sm', '+', () => setPps((curPps() || 10) * 1.5), { title: 'Zoom in (⌘=)' });
+  E.zoomOut = button('ev-icon sm', '−', () => setPps(curPps() / 1.5), { title: 'Zoom out (⌘−)' });
+  E.zoomFit = button('ev-icon sm wide', 'Fit', () => { pps = null; renderTimeline(); }, { title: 'Whole video (⇧Z)' });
+  const rr = h('div', 'tl-tools-r'); rr.append(button('ev-icon sm wide', 'Shortcuts', () => toggleKeys(), { title: 'Keyboard shortcuts (?)' }), h('i', 'sep'), E.zoomOut, E.zoomFit, E.zoomIn);
+  tools.append(l, rr);
+  E.tl.append(E.heads, E.scroll, tools);
+  E.scroll.addEventListener('pointerdown', onTimelineDown);
+  E.scroll.addEventListener('scroll', () => { cancelAnimationFrame(E.arollRaf); E.arollRaf = requestAnimationFrame(drawAroll); });
+  E.scroll.addEventListener('wheel', (e) => {
+    if (!e.ctrlKey && !e.metaKey) return;
+    e.preventDefault();
+    const rect = E.scroll.getBoundingClientRect(), x = e.clientX - rect.left + E.scroll.scrollLeft, t = x / curPps();
+    setPps(curPps() * Math.exp(-e.deltaY * 0.01), { anchor: t, x: e.clientX - rect.left });
+  }, { passive: false });
+  renderTools();
+}
+function setMode(m) { mode = m; renderTools(); }
+function setSnapping(v) { snapping = v; store.set('editSnap', v); renderTools(); toast(v ? 'Snapping on' : 'Snapping off'); }
+function renderTools() {
+  if (!E.modeSel) return;
+  E.modeSel.classList.toggle('on', mode === 'select');
+  E.modeBlade.classList.toggle('on', mode === 'blade');
+  E.snapBtn.classList.toggle('on', snapping);
+  E.tl.classList.toggle('blade', mode === 'blade');
+  const { in: a, out: b } = marks;
+  E.marksInfo.textContent = a != null || b != null ? `In ${a != null ? tc(a) : '–'} · Out ${b != null ? tc(b) : '–'}${a != null && b != null ? ` · ${(b - a).toFixed(1)} s · Backspace removes it` : ''}` : '';
+}
+function fitPps() { return Math.max(0.5, ((E.scroll?.clientWidth || 800) - 24) / Math.max(1, lay?.duration || 1)); }
+function curPps() { return pps ?? fitPps(); }
+function setPps(v, { anchor, x } = {}) {
+  const fit = fitPps();
+  const a = anchor ?? T, px = x ?? (a * curPps() - E.scroll.scrollLeft);
+  pps = clamp(v, fit, 400);
+  if (pps <= fit * 1.001) pps = null;
+  renderTimeline();
+  E.scroll.scrollLeft = a * curPps() - px;
+  drawAroll();
+}
+const xOf = (t) => t * curPps();
+
+function renderTimeline() {
+  if (!built || !lay) return;
+  if (panes.editor.clientHeight > 0) tlExtra = Math.min(tlExtra, tlMaxExtra()); // a smaller window: keep the picture
+  const k = curPps(), W = Math.max(E.scroll.clientWidth, lay.duration * k + 24);
+  E.inner.style.width = `${W}px`;
+  // Your elements can stack on the top layer: give each its lane.
+  const lanes = [];
+  const laneOf = new Map();
+  for (const o of ovs.filter((x) => x.layer === 'over').sort((a, b) => a.start - b.start)) {
+    let i = lanes.findIndex((end) => end <= o.start + 0.001);
+    if (i < 0) { i = lanes.length; lanes.push(0); }
+    lanes[i] = o.end;
+    laneOf.set(o.id, i);
+  }
+  const { rows, lane: laneH } = tlRows(lanes.length);
+  E.inner.style.gridTemplateRows = rows; E.heads.style.gridTemplateRows = rows;
+  // ruler
+  E.ruler.innerHTML = '';
+  const steps = [0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600];
+  const step = steps.find((s) => s * k >= 64) || 600;
+  for (let t = 0; t <= lay.duration + 1e-6; t += step / 2) {
+    const major = Math.abs(t / step - Math.round(t / step)) < 1e-6;
+    const m = h('i', major ? 'major' : 'minor');
+    m.style.left = `${xOf(t)}px`;
+    if (major) m.append(h('span', '', step < 1 ? tc(t) : tc(t, false)));
+    E.ruler.append(m);
+  }
+  for (const n of notes) {
+    const b = h('b', 'tl-note');
+    b.style.left = `${xOf(noteT(n))}px`;
+    const card = h('span', 'tl-note-card');
+    card.append(h('em', '', tc(noteT(n), false)), h('span', '', n.text));
+    const x = button('ev-icon sm', '', (e) => { e.stopPropagation(); removeNote(n.id); }, { ic: 'x', title: 'Remove this note' });
+    x.addEventListener('pointerdown', (e) => e.stopPropagation());
+    card.append(x);
+    b.append(card);
+    b.addEventListener('pointerdown', (e) => { if (e.target.closest('button')) return; e.stopPropagation(); pause(); seek(noteT(n)); });
+    E.ruler.append(b);
+  }
+  for (const [key, t] of [['in', marks.in], ['out', marks.out]]) {
+    if (t == null) continue;
+    const m = h('b', `tl-mark ${key}`); m.style.left = `${xOf(t)}px`; m.title = `${key === 'in' ? 'In' : 'Out'} ${tc(t)}`;
+    E.ruler.append(m);
+  }
+  const a = marks.in ?? 0, b = marks.out ?? lay.duration;
+  const showRange = (marks.in != null || marks.out != null) && b > a;
+  E.range.style.display = showRange ? 'block' : 'none';
+  if (showRange) { E.range.style.left = `${xOf(a)}px`; E.range.style.width = `${xOf(b) - xOf(a)}px`; }
+  // overlays
+  E.rows.over.innerHTML = ''; E.rows.full.innerHTML = '';
+  for (const o of ovs) {
+    const bl = block(o, 'overlay');
+    bl.classList.add(`k-${o.kind}`);
+    if (o.user) bl.classList.add('mine');
+    if (o.anchorCut) bl.classList.add('moved');
+    if (rendering.has(o.id) || TL.needsRender(o)) bl.classList.add('rendering');
+    bl.title = `${o.label || o.id} · ${KIND_NAME[o.kind] || o.kind} · ${tc(o.start)}–${tc(o.end)}${o.note ? `\n${o.note}` : ''}`;
+    if (o.layer === 'over') { bl.style.top = `${3 + laneOf.get(o.id) * laneH}px`; bl.style.height = `${laneH - 4}px`; bl.style.bottom = 'auto'; }
+    (o.layer === 'over' ? E.rows.over : E.rows.full).append(bl);
+  }
+  E.rows.zoom.innerHTML = '';
+  for (const z of zms) E.rows.zoom.append(block({ ...z, label: `${z.style === 'punch' ? 'Punch' : 'Push'} ${Math.round(((z.to || 1.12) - 1) * 100)}%` }, 'zoom'));
+  // A-roll: the clips are frames over a canvas with the filmstrip and the waveform (drawAroll).
+  for (const n of [...E.rows.aroll.children]) if (n !== E.arollCv) n.remove();
+  lay.clips.forEach((c) => {
+    const bl = h('div', `tl-clip${c.zoom > 1.001 ? ' punched' : ''}`);
+    bl.dataset.type = 'clip'; bl.dataset.id = c.id;
+    bl.style.left = `${xOf(c.start)}px`;
+    bl.style.width = `${Math.max(1, xOf(c.end) - xOf(c.start))}px`;
+    bl.title = `${c.text ? `“${c.text}”\n` : ''}${tc(c.start)}–${tc(c.end)} · from ${c.src} ${tc(c.in)}–${tc(c.out)}`;
+    if (sel?.type === 'clip' && sel.id === c.id) bl.classList.add('sel');
+    if (k * (c.end - c.start) > 14) bl.append(h('i', 'grip l'), h('i', 'grip r'));
+    E.rows.aroll.append(bl);
+  });
+  playhead();
+  drawAroll();
+  E.zoomFit.classList.toggle('on', pps == null);
+  renderTools();
+}
+function block(it, type) {
+  const b = h('div', `tl-block ${type === 'overlay' ? 'ovl' : type}`); // not .overlay: that's the app's modal sheets
+  b.dataset.type = type; b.dataset.id = it.id;
+  const w = Math.max(3, xOf(it.end) - xOf(it.start));
+  b.style.left = `${xOf(it.start)}px`;
+  b.style.width = `${w}px`;
+  if (w > 22) b.append(h('span', 'lbl', it.label || it.id));
+  if (w > 10 && !locked()) b.append(h('i', 'grip l'), h('i', 'grip r'));
+  if (sel?.type === type && sel.id === it.id) b.classList.add('sel');
+  return b;
+}
+function playhead() {
+  if (!E.playhead) return;
+  const x = xOf(T);
+  E.playhead.style.transform = `translateX(${x}px)`;
+  if (playing) {
+    const s = E.scroll, vw = s.clientWidth;
+    if (x > s.scrollLeft + vw - 40 || x < s.scrollLeft) s.scrollLeft = x - 60;
+  }
+}
+
+// ---------- the A-roll track: filmstrip + waveform ----------
+let strips = {}; // src -> { proxy, meta, img, peaks, rate }
+async function loadStrips() {
+  if (!edit || loadStrips.busy) return;
+  loadStrips.busy = true;
+  let missing = false;
+  try {
+    for (const [src, s] of Object.entries(edit.sources)) {
+      if (!s.proxy || strips[src]?.proxy === s.proxy) continue;
+      try {
+        const meta = await (await fetch(media(`Edit/proxies/${src}-strip.json`), { cache: 'no-store' })).json();
+        const pk = await (await fetch(media(`Edit/proxies/${src}-peaks.json`), { cache: 'no-store' })).json();
+        if (meta.proxy !== s.proxy || pk.proxy !== s.proxy) throw new Error('old');
+        const img = new Image();
+        img.src = media(`Edit/proxies/${src}-strip.jpg`, s.proxy);
+        await img.decode();
+        strips[src] = { proxy: s.proxy, meta, img, peaks: Uint8Array.from(pk.peaks), rate: pk.rate };
+      } catch { missing = true; }
+    }
+  } finally { loadStrips.busy = false; }
+  drawAroll();
+  if (missing && !loadStrips.asked && !locked() && S?.toolkit?.ok) {
+    loadStrips.asked = true;
+    const r = await desk.edit.run(projectId, ['strip'], 'strip');
+    if (r.ok) loadStrips();
+  }
+}
+function drawAroll() {
+  if (!built || !lay || !E.arollCv) return;
+  const cv = E.arollCv, sc = E.scroll, row = E.rows.aroll;
+  const dpr = window.devicePixelRatio || 1, vw = sc.clientWidth, hh = row.clientHeight;
+  if (!vw || !hh) return;
+  cv.style.left = `${sc.scrollLeft}px`; cv.style.width = `${vw}px`; cv.style.height = `${hh}px`;
+  if (cv.width !== Math.round(vw * dpr) || cv.height !== Math.round(hh * dpr)) { cv.width = Math.round(vw * dpr); cv.height = Math.round(hh * dpr); }
+  const c = cv.getContext('2d');
+  c.setTransform(dpr, 0, 0, dpr, 0, 0);
+  c.clearRect(0, 0, vw, hh);
+  // Frames take a bit over half the row (bigger when the timeline is taller), the waveform the rest.
+  const k = curPps(), x0 = sc.scrollLeft, top = 3, th = clamp(Math.round((hh - 8) * 0.55), 34, 110), wTop = top + th + 2, wH = hh - wTop - 3, mid = wTop + wH / 2;
+  const tw = th * 16 / 9;
+  for (const cl of lay.clips) {
+    const a = xOf(cl.start) - x0, b = xOf(cl.end) - x0;
+    if (b < 0 || a > vw) continue;
+    c.save();
+    c.beginPath(); c.rect(a, top, b - a, hh - top - 3); c.clip();
+    c.fillStyle = cl.zoom > 1.001 ? '#2a2723' : '#1f1f23';
+    c.fillRect(a, top, b - a, hh - top - 3);
+    const st = strips[cl.src];
+    if (st) {
+      const { step, cols, n, tw: w0, th: h0 } = st.meta;
+      // Frames: one every `tw` px, each showing the source moment at its middle.
+      const first = a + Math.max(0, Math.floor(-a / tw)) * tw;
+      for (let x = first; x < Math.min(b, vw); x += tw) {
+        const tSrc = cl.in + (x - a + tw / 2) / k;
+        const i = clamp(Math.floor(tSrc / step), 0, n - 1);
+        c.drawImage(st.img, (i % cols) * w0, Math.floor(i / cols) * h0, w0, h0, x, top, tw, th);
+      }
+      // The waveform under it.
+      c.fillStyle = 'rgba(120,200,170,.85)';
+      const pk = st.peaks, r = st.rate;
+      for (let x = Math.max(a, 0); x < Math.min(b, vw); x++) {
+        const tA = cl.in + (x - a) / k, i0 = Math.floor(tA * r), i1 = Math.max(i0 + 1, Math.ceil((tA + 1 / k) * r));
+        let m = 0;
+        for (let i = i0; i < i1 && i < pk.length; i++) if (pk[i] > m) m = pk[i];
+        const y = Math.max(0.5, (m / 255) * (wH / 2));
+        c.fillRect(x, mid - y, 1, y * 2);
+      }
+    } else {
+      c.fillStyle = 'rgba(255,255,255,.06)';
+      c.fillRect(a, wTop + wH / 2 - 0.5, b - a, 1);
+    }
+    c.restore();
+  }
+  // Words over the waveform when zoomed in far enough to read them.
+  if (k >= 40 && words.length) {
+    c.font = '10px -apple-system, system-ui, sans-serif';
+    c.textBaseline = 'middle';
+    let lastX = -1e9;
+    for (const w of words) {
+      const x = xOf(w.t) - x0;
+      if (x < -60 || x > vw + 10 || x - lastX < 4) continue;
+      c.fillStyle = 'rgba(0,0,0,.55)';
+      const tw2 = c.measureText(w.w).width;
+      c.fillRect(x, mid - 6, tw2 + 4, 12);
+      c.fillStyle = '#e9e6df';
+      c.fillText(w.w, x + 2, mid);
+      lastX = x + tw2 + 6;
+    }
+  }
+}
+
+// ---------- timeline: pointer ----------
+function snapPoints(excludeId) {
+  const pts = [T, 0, lay.duration];
+  for (const c of lay.clips) pts.push(c.start);
+  for (const o of ovs) if (o.id !== excludeId) pts.push(o.start, o.end);
+  for (const z of zms) if (z.id !== excludeId) pts.push(z.start, z.end);
+  for (const w of words) pts.push(w.t);
+  if (marks.in != null) pts.push(marks.in);
+  if (marks.out != null) pts.push(marks.out);
+  return pts;
+}
+function snap(t, pts, on) {
+  if (!on) return { t, hit: null };
+  const tol = 7 / curPps();
+  let best = null;
+  for (const p of pts) { const d = Math.abs(p - t); if (d <= tol && (best == null || d < Math.abs(best - t))) best = p; }
+  return best == null ? { t, hit: null } : { t: best, hit: best };
+}
+function showSnap(t) {
+  if (t == null) { E.snapline.style.display = 'none'; return; }
+  E.snapline.style.display = 'block';
+  E.snapline.style.transform = `translateX(${xOf(t)}px)`;
+}
+function timeAt(e) { const r = E.scroll.getBoundingClientRect(); return (e.clientX - r.left + E.scroll.scrollLeft) / curPps(); }
+const toFrame = (t) => Math.round(t * fps()) / fps();
+
+function onTimelineDown(e) {
+  if (e.button !== 0) return;
+  const target = e.target.closest('.tl-block, .tl-clip');
+  const t0 = timeAt(e);
+  if (mode === 'blade' && target?.dataset.type === 'clip' && !locked()) {
+    // The blade: cut the clip here (snapped to a word or the playhead when they're close).
+    const s = snap(t0, [T, ...words.map((w) => w.t)], snapping !== e.altKey);
+    change((d) => (TL.splitClip(d, toFrame(s.t)) ? undefined : false));
+    return;
+  }
+  if (!target) {
+    // Scrub.
+    select(null);
+    const wasPlaying = playing; pause();
+    seek(t0);
+    const move = (ev) => seek(timeAt(ev));
+    const up = () => { removeEventListener('pointermove', move); removeEventListener('pointerup', up); if (wasPlaying) play(); };
+    addEventListener('pointermove', move); addEventListener('pointerup', up);
+    return;
+  }
+  const type = target.dataset.type, id = target.dataset.id;
+  select({ type, id }, { reveal: false });
+  if (locked()) { if (type === 'clip') seek(t0); return; }
+  const grip = e.target.classList.contains('grip') ? (e.target.classList.contains('l') ? 'start' : 'end') : 'move';
+  if (type === 'clip' && grip === 'move') { seek(t0); return; }
+  e.preventDefault();
+  const base = JSON.stringify(edit);
+  const x0 = e.clientX;
+  const item = type === 'clip' ? lay.clips.find((c) => c.id === id) : (type === 'overlay' ? ovs : zms).find((o) => o.id === id);
+  const pts = type === 'clip' ? [] : snapPoints(id);
+  let draft = null, moved = false;
+  const maxDur = type === 'overlay' ? mediaDuration(item) : null;
+  const onMove = (ev) => {
+    const dt = (ev.clientX - x0) / curPps();
+    if (!moved && Math.abs(ev.clientX - x0) < 3) return;
+    moved = true;
+    const useSnap = snapping !== ev.altKey;
+    draft = JSON.parse(base);
+    let hit = null;
+    if (type === 'clip') {
+      if (grip === 'start') TL.trimClip(draft, id, { in: item.in + dt });
+      else TL.trimClip(draft, id, { out: item.out + dt });
+    } else if (grip === 'move') {
+      const len = item.end - item.start;
+      const a = snap(item.start + dt, pts, useSnap), b = snap(item.end + dt, pts, useSnap);
+      let s = item.start + dt;
+      if (a.hit != null && (b.hit == null || Math.abs(a.t - (item.start + dt)) <= Math.abs(b.t - (item.end + dt)))) { s = a.t; hit = a.hit; }
+      else if (b.hit != null) { s = b.t - len; hit = b.hit; }
+      TL.moveItem(draft, id, clamp(s, 0, lay.duration - 0.3));
+    } else if (grip === 'end') {
+      const a = snap(item.end + dt, pts, useSnap);
+      hit = a.hit;
+      TL.setDuration(draft, id, a.t - item.start, { maxDur });
+    } else {
+      const a = snap(item.start + dt, pts, useSnap);
+      hit = a.hit;
+      setStart(draft, item, a.t);
+    }
+    showSnap(hit);
+    preview(draft);
+  };
+  const onUp = () => {
+    removeEventListener('pointermove', onMove); removeEventListener('pointerup', onUp);
+    showSnap(null);
+    if (moved && draft) commit(draft, { base });
+  };
+  addEventListener('pointermove', onMove); addEventListener('pointerup', onUp);
+}
+/** Moves an overlay's start to output time s keeping its end (a left-edge trim). */
+function setStart(draft, item, s0) {
+  const it = (draft.overlays || []).find((o) => o.id === item.id);
+  let s = Math.min(s0, item.end - Math.max(0.3, it?.minDur || 0));
+  const isMedia = it && !it.scene && !it.sync && it.kind !== 'image';
+  if (isMedia) s = Math.max(s, item.start - (item.trim || 0));
+  s = Math.max(0, s);
+  TL.moveItem(draft, item.id, s);
+  TL.setDuration(draft, item.id, item.end - s);
+  if (isMedia) it.trim = r3(Math.max(0, (item.trim || 0) + (s - item.start)));
+}
+function mediaDuration(o) {
+  if (!o || o.scene || o.sync) return null;
+  const r = ovEls.get(o.id);
+  const d = r?.el?.duration;
+  return Number.isFinite(d) && d > 0 ? d : null;
+}
+
+/** Shows a draft on the timeline and in the player without committing it. */
+function preview(draft) {
+  const keep = edit;
+  edit = draft; derive();
+  renderTimeline();
+  if (!playing) { syncOverlays(true); frame(); }
+  renderSide();
+  edit = keep;
+}
+
+// ---------- committing changes ----------
+let lastMerge = { key: null, at: 0 };
+/**
+ * Applies a change made in the window: checked (no new errors), undoable, saved. `merge`: consecutive changes with
+ * the same key within a few seconds are one undo step (typing, a slider). `side: false` keeps the side panel as
+ * it is (its own control made the change).
+ */
+function commit(next, { base, merge, side = true } = {}) {
+  const before = base ? JSON.parse(base) : edit;
+  const errsBefore = new Set(TL.check(before).errors);
+  const fresh = TL.check(next).errors.filter((m) => !errsBefore.has(m));
+  if (fresh.length) {
+    toast(`${humanize(fresh[0])}. Not changed.`, 'error');
+    edit = before; derive(); renderTimeline(); syncOverlays(true); frame(); renderSide();
+    return false;
+  }
+  const now = Date.now();
+  if (!(merge && lastMerge.key === merge && now - lastMerge.at < 4000)) {
+    undoStack.push(JSON.stringify(before));
+    if (undoStack.length > 200) undoStack.shift();
+  }
+  lastMerge = { key: merge || null, at: now };
+  redoStack = [];
+  apply(next, { side });
+  return true;
+}
+/** A check message with labels instead of ids, without the fix-it hint meant for the agent. */
+function humanize(msg) {
+  let m = msg.replace(/^overlays? /, '').replace(/: (move|re-render|merge|add|run).*$/, '');
+  for (const o of edit.overlays || []) m = m.replace(new RegExp(`\\b${o.id}\\b`, 'g'), `“${o.label || o.id}”`);
+  m = m.replace(/ \([\d.–\s]+and [\d.–\s]+\)/, '');
+  return m.charAt(0).toUpperCase() + m.slice(1);
+}
+function apply(next, { side = true } = {}) {
+  edit = next;
+  derive();
+  loadWords();
+  buildOverlayEls();
+  renderTimeline();
+  seek(T);
+  if (side) renderSide();
+  renderTransport();
+  save();
+  queueRerenders();
+}
+/** A snapshot from the undo history, with what's rendered on disk now (so a changed graphic re-renders). */
+function restore(snap) {
+  const x = JSON.parse(snap);
+  for (const o of x.overlays || []) {
+    const cur = (edit.overlays || []).find((c) => c.id === o.id);
+    if (cur && o.scene) for (const k of ['file', 'preview', 'rendered', 'renderKey']) { if (cur[k] === undefined) delete o[k]; else o[k] = cur[k]; }
+  }
+  x.rev = edit.rev + 1;
+  return x;
+}
+function undo() {
+  if (locked() || !undoStack.length) return;
+  redoStack.push(JSON.stringify(edit));
+  lastMerge = { key: null, at: 0 };
+  apply(restore(undoStack.pop()));
+}
+function redo() {
+  if (locked() || !redoStack.length) return;
+  undoStack.push(JSON.stringify(edit));
+  lastMerge = { key: null, at: 0 };
+  apply(restore(redoStack.pop()));
+}
+let saving = Promise.resolve();
+let savedRev = 0;
+let pendingSaves = 0;
+const RENDER_FIELDS = ['file', 'preview', 'rendered', 'renderKey', 'minDur'];
+function save() {
+  const snapshot = JSON.parse(JSON.stringify(edit));
+  pendingSaves++;
+  saving = saving.then(async () => {
+    let base = savedRev || S.edit?.rev || 0;
+    let r = await desk.edit.save(projectId, snapshot, base);
+    if (!r.ok && r.conflict && !S.running) {
+      // A graphic finished rendering meanwhile (it writes edit.json): keep what you did, take what it rendered.
+      for (const o of snapshot.overlays || []) {
+        const disk = (r.edit.overlays || []).find((d) => d.id === o.id);
+        if (disk && o.scene) for (const k of RENDER_FIELDS) { if (disk[k] === undefined) delete o[k]; else o[k] = disk[k]; }
+      }
+      snapshot.rev = r.edit.rev + 1;
+      base = r.edit.rev;
+      r = await desk.edit.save(projectId, snapshot, base);
+      if (r.ok) for (const o of edit.overlays || []) {
+        const m = snapshot.overlays.find((d) => d.id === o.id);
+        if (m && o.scene) for (const k of RENDER_FIELDS) { if (m[k] === undefined) delete o[k]; else o[k] = m[k]; }
+      }
+    }
+    if (r.ok) {
+      savedRev = r.edit.rev;
+      if (edit.rev <= r.edit.rev) edit.rev = r.edit.rev;
+      S.edit = r.edit;
+    } else if (r.conflict) {
+      toast('The edit changed on disk (the editor was working on it), so it was reloaded.', 'error');
+      savedRev = r.edit.rev;
+      S.edit = r.edit;
+      edit = null;
+      adopt(r.edit);
+    } else toast(`Not saved: ${r.error}`, 'error');
+  }).finally(() => { pendingSaves--; });
+  return saving;
+}
+
+// ---------- graphics re-render in the background ----------
+// What you see is drawn live; the files the export uses catch up a moment after you stop changing an element.
+const renderTimers = new Map();
+function queueRerenders() {
+  if (!edit || locked()) return;
+  for (const o of edit.overlays || []) {
+    if (!TL.needsRender(o) || rendering.has(o.id) || renderQueue.includes(o.id)) continue;
+    clearTimeout(renderTimers.get(o.id));
+    renderTimers.set(o.id, setTimeout(() => { renderTimers.delete(o.id); if (!renderQueue.includes(o.id)) renderQueue.push(o.id); pumpRenders(); }, 1200));
+  }
+}
+const rendersPending = () => !!(rendering.size || renderQueue.length || renderTimers.size || (edit?.overlays || []).some((o) => TL.needsRender(o)));
+async function pumpRenders() {
+  if (pumpRenders.busy || !renderQueue.length) return;
+  pumpRenders.busy = true;
+  while (renderQueue.length) {
+    const id = renderQueue.shift();
+    const o = (edit.overlays || []).find((x) => x.id === id);
+    if (!o || !TL.needsRender(o)) continue;
+    rendering.add(id); renderTimeline();
+    await saving;
+    const r = await desk.edit.run(projectId, ['graphic', 'render', id, '--dur', String(o.dur)], `g:${id}`);
+    rendering.delete(id);
+    if (!r.ok) toast(`Couldn’t render ${o.label || id}: ${(r.error || '').split('\n').pop()}`, 'error');
+    await refresh();
+  }
+  pumpRenders.busy = false;
+  renderTimeline(); renderExport();
+  queueRerenders();
+}
+
+// ---------- selection ----------
+function findSel() {
+  if (!sel || !edit) return null;
+  if (sel.type === 'clip') return lay.clips.find((c) => c.id === sel.id);
+  if (sel.type === 'zoom') return zms.find((z) => z.id === sel.id);
+  return ovs.find((o) => o.id === sel.id);
+}
+/**
+ * Selects a clip, overlay or zoom (null: nothing). `reveal` scrolls the timeline to it when it's entirely out of
+ * view; never when you clicked it on the timeline (that would move what's under your pointer).
+ */
+function select(s, { reveal = true } = {}) {
+  sel = s;
+  E.inner?.querySelectorAll('.sel').forEach((n) => n.classList.remove('sel'));
+  const n = s && E.inner?.querySelector(`[data-type="${s.type}"][data-id="${CSS.escape(s.id)}"]`);
+  if (n) {
+    n.classList.add('sel');
+    const x = parseFloat(n.style.left), w = parseFloat(n.style.width), sc = E.scroll;
+    if (reveal && (x + w < sc.scrollLeft || x > sc.scrollLeft + sc.clientWidth)) sc.scrollLeft = Math.max(0, x - 80);
+  }
+  placeSelBox();
+  renderSide();
+}
+function change(fn, opts) {
+  if (locked()) return false;
+  const next = JSON.parse(JSON.stringify(edit));
+  if (fn(next) === false) return false;
+  return commit(next, opts);
+}
+/** Changes one overlay (bumping the revision). */
+function editOverlay(id, fn, opts) {
+  return change((d) => { const o = (d.overlays || []).find((q) => q.id === id); if (!o) return false; if (fn(o, d) === false) return false; d.rev = (d.rev || 0) + 1; }, opts);
+}
+function nudge(dt) {
+  const it = findSel();
+  if (!it || sel.type === 'clip') return;
+  change((d) => TL.moveItem(d, it.id, clamp(it.start + dt, 0, lay.duration - 0.1)), { merge: `nudge:${it.id}` });
+}
+function removeSel() {
+  const it = findSel();
+  if (!it || locked()) return;
+  change((d) => (sel.type === 'clip' ? TL.removeClip(d, it.id) : TL.removeItem(d, it.id)));
+  sel = null;
+  renderSide(); placeSelBox();
+}
+function duplicateSel() {
+  const it = findSel();
+  if (!it || sel.type !== 'overlay' || locked()) return;
+  const o = (edit.overlays || []).find((q) => q.id === it.id);
+  if (o.scene) return addElement('copy', { from: o, at: it.end });
+  const id = freshId(o.kind === 'screen' ? 'r' : 'b');
+  const at = TL.outToSrc(lay, Math.min(it.end, lay.duration - 0.5));
+  if (change((d) => { d.overlays.push({ ...JSON.parse(JSON.stringify(o)), id, at: { src: at.src, t: at.t }, user: true }); })) select({ type: 'overlay', id });
+}
+
+// ---------- side panel: the library, or the inspector of what's selected ----------
+let sideDirty = false, sideHeld = false;
+const quickSeen = new Set(); // quick-change summaries you dismissed
+/** What the agent is doing right now, from its log (its last step, in words). */
+const STEP_WORDS = [
+  [/brief\.md/, 'Reading your notes'], [/cdedit at\b/, 'Looking at that moment'], [/cdedit (timeline|script|find)\b/, 'Looking at the timeline'],
+  [/cdedit zoom\b/, 'Adding the zoom'], [/cdedit broll search/, 'Finding B-roll'], [/cdedit (place|assets)\b/, 'Placing it'],
+  [/cdedit graphic (new|copy)/, 'Making the graphic'], [/cdedit graphic render/, 'Rendering the graphic'], [/cdedit clip\b/, 'Cutting'],
+  [/cdedit remove\b/, 'Removing it'], [/cdedit frame\b/, 'Checking the picture'], [/cdedit finish\b/, 'Handing it back'],
+];
+function lastActivity() {
+  const e = [...(S?.log || [])].reverse().find((x) => x.kind === 'tool' || x.kind === 'text');
+  if (!e) return '';
+  const raw = `${e.detail || ''} ${e.text || ''}`;
+  if (e.kind === 'tool') { for (const [re, words] of STEP_WORDS) if (re.test(raw)) return words; return 'Working…'; }
+  return String(e.text).split('\n')[0].slice(0, 140);
+}
+const sideFocused = () => sideHeld || (!!E.side?.contains(document.activeElement) && /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName));
+function field(label, ...ctl) { const r = h('div', 'ev-field'); r.append(h('span', 'ev-label', label)); const c = h('div', 'ev-ctl'); c.append(...ctl); r.append(c); return r; }
+function stepper(value, fmt, onStep, steps = [[-1, '−'], [1, '+']]) {
+  const wrap = h('div', 'ev-stepper');
+  const [minus, plus] = steps;
+  wrap.append(button('ev-icon sm', minus[1], (e) => onStep(minus[0] * (e.shiftKey ? 10 : 1))), h('b', '', fmt(value)), button('ev-icon sm', plus[1], (e) => onStep(plus[0] * (e.shiftKey ? 10 : 1))));
+  return wrap;
+}
+function renderSide() {
+  if (!built || current !== 'editor') return;
+  // Don't rebuild under the cursor while you're typing in it; catch up when you leave the field.
+  if (sideFocused()) { sideDirty = true; return; }
+  sideDirty = false;
+  const s = E.side;
+  const keepScroll = s.scrollTop;
+  s.innerHTML = '';
+  E.jobLine = null;
+  if (S.running && S.job?.quick) {
+    // Your notes, being done: one line of what it's doing right now, no phases.
+    const j = h('section', 'ev-sec job quick');
+    const head = h('div', 'ev-job-head');
+    head.append(h('i', 'ev-spin'), h('h4', '', 'Working on your notes'));
+    E.jobLine = h('p', 'ev-job-line', lastActivity() || S.job?.message || '');
+    j.append(head, E.jobLine, button('ev-btn ghost sm', 'Stop', () => desk.edit.cancel(), { ic: 'x' }));
+    s.append(j);
+  } else if (S.running) {
+    const j = h('section', 'ev-sec job');
+    j.append(h('h4', '', S.job?.revision ? 'Revising…' : 'Editing…'), h('p', 'ev-job-line', S.job?.message || ''), phaseList(S.job));
+    j.append(button('ev-btn ghost sm', 'Stop', () => desk.edit.cancel(), { ic: 'x' }));
+    s.append(j);
+  } else if (S.job?.quick && S.job?.state === 'done' && S.job?.summary && !quickSeen.has(S.job.id)) {
+    const j = h('section', 'ev-sec job done');
+    const head = h('div', 'ev-job-head');
+    head.append(h('h4', '', 'Done'), button('ev-icon sm', '', () => { quickSeen.add(S.job.id); renderSide(); }, { ic: 'x', title: 'Dismiss' }));
+    j.append(head, h('p', 'ev-job-line', S.job.summary));
+    s.append(j);
+  } else if (S.job?.state === 'failed' && S.job?.message) {
+    const j = h('section', 'ev-sec'); j.append(h('p', 'ev-warn', S.job.message)); s.append(j);
+  }
+  const it = findSel();
+  s.append(it ? inspector(it) : libraryPanel());
+  s.scrollTop = keepScroll;
+}
+
+// The library: templates to make your own titles and text, and the files in the project folder.
+const LIB = [
+  { tpl: 'text', name: 'Text', sample: 'Your <em>text</em>', blurb: 'Words anywhere on the picture' },
+  { tpl: 'title', name: 'Title', sample: 'how much it <em>costs</em>', blurb: 'A line low on the left' },
+  { tpl: 'lower-third', name: 'Lower third', sample: '<i class="dot"></i>Your name', blurb: 'A name or a tool on a pill' },
+  { tpl: 'callout', name: 'Callout', sample: '<b>70</b> views', blurb: 'A number that pops' },
+  { tpl: 'number', name: 'Big number', sample: '<b>9</b> €/mo', blurb: 'Full screen, counts up', full: true },
+  { tpl: 'chapter', name: 'Chapter', sample: '<small>01</small> how it <em>started</em>', blurb: 'Full screen section card', full: true },
+];
+let library = null; // { busy, items: [...assets], error }
+function loadLibrary() {
+  if (library || !S?.toolkit?.ok) return;
+  library = { busy: true, items: [] };
+  desk.edit.run(projectId, ['assets', '--json', 'compact', '--no-sheets'], 'assets').then((r) => {
+    try { library = { items: r.ok ? JSON.parse(r.out.trim().split('\n').pop()) : [], error: r.ok ? null : r.error }; }
+    catch (e) { library = { items: [], error: String(e) }; }
+    if (!sel) renderSide();
+  });
+}
+function libraryPanel() {
+  const wrap = h('div', 'ev-lib');
+  const sec = h('section', 'ev-sec');
+  sec.append(h('h4', '', 'Titles & text'));
+  const grid = h('div', 'ev-lib-grid');
+  for (const it of LIB) {
+    const card = h('button', `ev-lib-card${it.full ? ' full' : ''}`);
+    const pv = h('div', 'ev-lib-pv'); pv.innerHTML = `<span>${it.sample}</span>`;
+    card.append(pv, h('b', '', it.name), h('span', '', it.blurb));
+    card.title = `${it.blurb}. Click to add at the playhead, or drag it onto the picture or the timeline.`;
+    card.disabled = locked();
+    libPress(card, { kind: 'tpl', tpl: it.tpl, full: !!it.full, name: it.name }, () => addElement(it.tpl));
+    grid.append(card);
+  }
+  sec.append(grid);
+  wrap.append(sec);
+  const files = h('section', 'ev-sec');
+  files.append(h('h4', '', 'Your files'));
+  loadLibrary();
+  if (!library || library.busy) files.append(h('p', 'ev-hint', 'Looking in the project folder…'));
+  else {
+    const items = (library.items || []).filter((a) => ['image', 'screen', 'footage'].includes(a.type));
+    if (!items.length) files.append(h('p', 'ev-hint', 'Put logos, screenshots, photos and screen recordings in the project folder and they show up here.'));
+    const list = h('div', 'ev-files');
+    for (const a of items) {
+      const row = h('button', 'ev-file');
+      const th = h('div', 'ev-file-th');
+      if (a.type === 'image') { const im = h('img'); im.src = media(a.file); im.loading = 'lazy'; th.append(im); }
+      else { const v = h('video'); v.muted = true; v.preload = 'metadata'; v.src = `${media(a.file)}#t=${Math.min(2, (a.duration || 4) / 2)}`; th.append(v); }
+      const meta = h('div', 'ev-file-meta');
+      meta.append(h('b', '', a.rel.split('/').pop()));
+      meta.append(h('span', '', a.type === 'image' ? `Image${a.width ? ` · ${a.width}×${a.height}` : ''}` : `${a.type === 'screen' ? 'Screen recording' : 'Video'} · ${tc(a.duration || 0, false)}${a.sync ? ' · in sync with you' : ''}`));
+      row.append(th, meta);
+      row.disabled = locked();
+      row.title = a.type === 'image' ? 'Click to put it on the picture at the playhead, or drag it onto the picture or the timeline' : a.sync ? 'Recorded with your A-roll: added in sync with what you say, you in a circle. Click, or drag it onto the timeline' : 'Click to add it at the playhead (full screen), or drag it onto the timeline';
+      const name = a.rel.split('/').pop();
+      const item = a.type === 'image' ? { kind: 'img', file: a.file, name } : { kind: 'media', a, name };
+      libPress(row, item, () => libAdd(item, { at: T }));
+      list.append(row);
+    }
+    files.append(list);
+    if (library.error) files.append(h('p', 'ev-warn', library.error.split('\n').pop()));
+  }
+  const tools = h('div', 'ev-row');
+  tools.append(button('ev-btn ghost sm', 'Look again', () => { library = null; renderSide(); }, { title: 'Re-read the project folder' }));
+  files.append(tools);
+  wrap.append(files);
+  return wrap;
+}
+const freshId = (prefix) => `${prefix}${Date.now().toString(36).slice(-6)}`;
+/** Makes a new element from a template at output time `at` (default: the playhead) and selects it. */
+async function addElement(tpl, { props, at = T, label, transform, from } = {}) {
+  if (locked() || !tpl) return;
+  const id = freshId('u');
+  const fromId = from?.scene?.match(/graphics\/([^/]+)\//)?.[1];
+  // A new scene folder: from the template, or a copy of the element's (its own renders).
+  const args = from ? ['graphic', 'copy', fromId, id, '--json', 'compact'] : ['graphic', 'new', id, '--template', tpl, '--json', 'compact'];
+  const r = await desk.edit.run(projectId, args, `n:${id}`);
+  if (!r.ok) { toast((r.error || '').split('\n').pop() || 'Couldn’t make it', 'error'); return; }
+  let cfg = {};
+  try { cfg = JSON.parse(r.out.trim().split('\n').pop()); } catch {}
+  if (from) cfg = { ...cfg, kind: from.kind, layer: from.layer, duration: from.dur };
+  const s = TL.outToSrc(lay, clamp(at, 0, lay.duration - 0.5));
+  const o = {
+    id, kind: cfg.kind || 'graphic', layer: cfg.layer || 'over', scene: `Edit/graphics/${id}/scene.mjs`, at: { src: s.src, t: s.t },
+    dur: cfg.duration || 3, label: label || from?.label || LIB.find((x) => x.tpl === tpl)?.name || cfg.label || tpl, user: true,
+  };
+  if (from) for (const k of ['props', 'transform', 'anim']) if (from[k]) o[k] = JSON.parse(JSON.stringify(from[k]));
+  if (props) o.props = { ...(o.props || {}), ...props };
+  if (transform) o.transform = transform;
+  if (change((d) => { (d.overlays ||= []).push(o); d.rev = (d.rev || 0) + 1; })) {
+    pause();
+    // Into it, past its entrance, so you see what you added.
+    const start = TL.srcToOut(lay, o.at).t;
+    seek(start + Math.min(0.9, o.dur * 0.4));
+    select({ type: 'overlay', id });
+    if (!from && (tpl === 'text' || tpl === 'title' || tpl === 'lower-third')) setTimeout(() => focusField('text'), 60);
+  }
+  return id;
+}
+// ---------- dragging from the library onto the picture or the timeline ----------
+// Pointer events, not HTML drag and drop (the web view's drag and drop is the app window's, for files from
+// Finder): press, move a few px and a ghost follows you; let go over the picture or the timeline to add it there.
+/** Adds a library item at output time `at`; resolves to the new overlay's id. */
+function libAdd(item, { at = T } = {}) {
+  if (item.kind === 'tpl') return addElement(item.tpl, { at });
+  if (item.kind === 'img') return addElement('image', { props: { image: item.file }, label: item.name, at });
+  return addMedia(item.a, at);
+}
+/** Where a library drag over (x, y) would land: { where: 'stage', p } (logical px), { where: 'timeline', t } or null. */
+function dropTarget(x, y) {
+  const inside = (el) => { const r = el.getBoundingClientRect(); return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom ? r : null; };
+  let r = inside(E.stage);
+  if (r) { const k = 1920 / r.width; return { where: 'stage', p: { x: (x - r.left) * k, y: (y - r.top) * k } }; }
+  r = inside(E.scroll);
+  if (r) return { where: 'timeline', t: clamp((x - r.left + E.scroll.scrollLeft) / curPps(), 0, Math.max(0, lay.duration - 0.5)) };
+  return null;
+}
+function libPress(el, item, onClick) {
+  el.addEventListener('click', (e) => { if (el._dragged) { el._dragged = false; e.preventDefault(); return; } onClick(); });
+  el.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0 || el.disabled || locked() || !lay) return;
+    const x0 = e.clientX, y0 = e.clientY;
+    let ghost = null;
+    const end = () => {
+      removeEventListener('pointermove', move); removeEventListener('pointerup', up); removeEventListener('pointercancel', cancel);
+      document.body.classList.remove('ev-dragging');
+      E.stage.classList.remove('drop'); E.tl.classList.remove('drop');
+      showSnap(null);
+      ghost?.remove();
+    };
+    const move = (ev) => {
+      if (!ghost) {
+        if (Math.hypot(ev.clientX - x0, ev.clientY - y0) < 5) return;
+        ghost = h('div', 'ev-lib-ghost');
+        const th = el.querySelector('img, .ev-lib-pv');
+        if (th) ghost.append(th.cloneNode(true));
+        ghost.append(h('span', '', item.name));
+        document.body.append(ghost);
+        document.body.classList.add('ev-dragging');
+        el._dragged = true;
+      }
+      ev.preventDefault();
+      ghost.style.transform = `translate(${ev.clientX + 10}px, ${ev.clientY + 10}px)`;
+      const tg = dropTarget(ev.clientX, ev.clientY);
+      ghost.classList.toggle('no', !tg);
+      E.stage.classList.toggle('drop', tg?.where === 'stage');
+      E.tl.classList.toggle('drop', tg?.where === 'timeline');
+      showSnap(tg?.where === 'timeline' ? tg.t : null);
+    };
+    const up = (ev) => {
+      const dragged = !!ghost;
+      end();
+      if (!dragged) return;
+      setTimeout(() => { el._dragged = false; }, 0); // the click that follows a drag isn't a click
+      const tg = dropTarget(ev.clientX, ev.clientY);
+      if (tg) libDrop(item, tg);
+    };
+    const cancel = () => { end(); el._dragged = false; };
+    addEventListener('pointermove', move); addEventListener('pointerup', up); addEventListener('pointercancel', cancel);
+  });
+}
+/**
+ * A library item let go over the picture (at the playhead, its middle where you let go) or the timeline (from
+ * that moment; a recording made with you goes where it was recorded, nearest to it).
+ */
+async function libDrop(item, tg) {
+  if (tg.where === 'timeline') { libAdd(item, { at: tg.t }); return; }
+  const id = await libAdd(item, { at: T });
+  if (!id || item.kind === 'media' || item.full) return;
+  const p = tg.p;
+  // Once it's drawn, move it so its middle lands where it was dropped.
+  const place = (tries) => {
+    const o = ovs.find((x) => x.id === id);
+    const r = o && elemRect(o);
+    if (!r) { if (tries > 0) setTimeout(() => place(tries - 1), 120); return; }
+    editOverlay(id, (q) => { const tr = { x: 0, y: 0, scale: 1, ...(q.transform || {}) }; q.transform = { ...tr, x: Math.round(tr.x + p.x - (r.x + r.w / 2)), y: Math.round(tr.y + p.y - (r.y + r.h / 2)) }; }, { merge: `add:${id}` });
+  };
+  place(25);
+}
+/**
+ * The free stretch of a layer (nothing else on it, at least 1.5 s) within `ranges` of the output, nearest to
+ * `prefer`: { start, dur } with dur up to `want`, or null.
+ */
+function freeSpot(ranges, layer, prefer, want) {
+  const busy = ovs.filter((o) => o.layer === layer).map((o) => [o.start, o.end]).sort((a, b) => a[0] - b[0]);
+  const gaps = [];
+  for (const r of ranges) {
+    let s = r.start;
+    for (const [a, b] of busy) {
+      if (b <= s || a >= r.end) continue;
+      if (a - s >= 1.5) gaps.push([s, a]);
+      s = Math.max(s, b);
+    }
+    if (r.end - s >= 1.5) gaps.push([s, r.end]);
+  }
+  if (!gaps.length) return null;
+  const dist = (g) => (prefer >= g[0] && prefer < g[1] ? 0 : Math.min(Math.abs(prefer - g[0]), Math.abs(prefer - g[1])));
+  gaps.sort((a, b) => dist(a) - dist(b));
+  const g = gaps[0];
+  const start = prefer >= g[0] && prefer <= g[1] - 1.5 ? prefer : g[0];
+  return { start: r3(start), dur: r3(Math.min(want, g[1] - start)) };
+}
+/**
+ * A screen recording or video from the folder, full screen at the playhead, or the nearest free room on the
+ * B-roll track. One recorded with your A-roll goes where it was recorded, in sync, with you in a circle.
+ */
+function addMedia(a, prefer = T) {
+  if (locked()) return null;
+  const id = freshId(a.type === 'screen' ? 'r' : 'b');
+  const name = a.rel.split('/').pop();
+  const o = { id, kind: a.type === 'screen' ? 'screen' : 'broll', layer: 'full', file: a.rel, label: name.replace(/\.[^.]+$/, ''), user: true };
+  let spot;
+  if (a.sync) {
+    o.sync = { src: a.sync.src, start: a.sync.start, duration: a.duration };
+    o.style = 'pip';
+    const ps = TL.syncPieces({ start: 0, end: lay.duration, sync: o.sync }, lay);
+    if (!ps.length) { toast('The part of the video this was recorded with was cut.', 'error'); return; }
+    spot = freeSpot(ps, 'full', prefer, 8);
+    if (!spot) { toast('Where this was recorded, the B-roll track is already full (it may be on there already).', 'error'); return; }
+  } else {
+    spot = freeSpot([{ start: 0, end: lay.duration }], 'full', prefer, Math.min(5, a.duration || 5));
+    if (!spot) { toast('No free room on the B-roll track.', 'error'); return; }
+  }
+  o.at = TL.outToSrc(lay, spot.start);
+  o.dur = spot.dur;
+  if (change((d) => { (d.overlays ||= []).push(o); d.rev = (d.rev || 0) + 1; })) {
+    select({ type: 'overlay', id });
+    if (Math.abs(spot.start - prefer) > 0.5) toast(`Added at ${tc(spot.start, false)}${a.sync ? ', where it was recorded' : ', the nearest free spot'}.`);
+    seek(spot.start + 0.5);
+    return id;
+  }
+  return null;
+}
+
+const ANIM_NAME = { default: 'Built in', none: 'Cut', fade: 'Fade', rise: 'Rise', pop: 'Pop', slide: 'Slide', wipe: 'Wipe' };
+function inspector(it) {
+  const sec = h('section', 'ev-sec insp');
+  const top = h('div', 'ev-insp-top');
+  top.append(button('ev-back', 'Library', () => select(null), { title: 'Back to the library (Esc)' }));
+  if (sel.type === 'clip') {
+    // Like an editor's clip inspector: how it looks (zoom) and how loud it is. Trimming is on the timeline.
+    top.append(h('span', 'ev-badge clip', 'A-roll clip'));
+    sec.append(top);
+    if (it.text) sec.append(h('p', 'ev-said', `“${it.text.length > 120 ? `${it.text.slice(0, 120)}…` : it.text}”`));
+    const editClip = (fn, key) => change((x) => { const c = x.clips.find((q) => q.id === it.id); if (!c) return false; fn(c); x.rev = (x.rev || 0) + 1; }, { merge: `${key}:${it.id}`, side: false });
+    const pic = h('div', 'ev-group');
+    pic.append(h('h5', '', 'Picture'));
+    pic.append(field('Zoom', ...slider(100, 150, 1, Math.round((it.zoom || 1) * 100), (v) => `${v}%`,
+      (v) => editClip((c) => { if (v <= 100) delete c.zoom; else c.zoom = v / 100; }, 'czoom'))));
+    pic.append(h('p', 'ev-hint', 'Pushes in toward your face for the whole clip.'));
+    sec.append(pic);
+    const snd = h('div', 'ev-group');
+    snd.append(h('h5', '', 'Sound'));
+    const db = (v) => (v === 0 ? '0 dB' : `${v > 0 ? '+' : '−'}${Math.abs(v)} dB`);
+    snd.append(field('Volume', ...slider(-24, 12, 1, Math.round(it.gain || 0), db,
+      (v) => editClip((c) => { if (v === 0) delete c.gain; else c.gain = v; }, 'cgain'))));
+    sec.append(snd);
+    const row = h('div', 'ev-row');
+    row.append(button('ev-btn ghost sm', 'Play', () => { seek(it.start); play(); }, { ic: 'play' }),
+      button('ev-btn ghost sm', 'Reset', () => change((x) => { const c = x.clips.find((q) => q.id === it.id); if (!c || (c.zoom == null && c.gain == null)) return false; delete c.zoom; delete c.gain; x.rev = (x.rev || 0) + 1; }), { disabled: locked() || (it.zoom == null && it.gain == null), title: 'No zoom, normal volume' }),
+      button('ev-btn danger sm', 'Delete', removeSel, { ic: 'trash', disabled: locked(), title: 'Remove this clip and close the gap (Backspace)' }));
+    sec.append(row);
+    sec.append(h('p', 'ev-hint', 'Drag its edges on the timeline to trim it. ⌘B cuts at the playhead.'));
+    return sec;
+  }
+  const isZoom = sel.type === 'zoom';
+  top.append(h('span', `ev-badge k-${isZoom ? 'zoom' : it.kind}`, isZoom ? 'Zoom' : it.user && it.scene ? 'Your element' : KIND_NAME[it.kind] || it.kind));
+  if (!isZoom && (rendering.has(it.id) || TL.needsRender(it))) top.append(h('span', 'ev-badge busy', rendering.has(it.id) ? 'Rendering…' : 'Changed'));
+  sec.append(top, h('h3', 'ev-title', isZoom ? `${it.style === 'punch' ? 'Punch-in' : 'Push-in'}` : it.label || it.id));
+  if (!isZoom && it.anchorCut) sec.append(h('p', 'ev-warn', 'The moment this was placed on was cut, so it moved to the next kept moment.'));
+  if (!isZoom && it.scene) sec.append(...elementControls(it));
+  if (!isZoom && it.layer === 'full' && !it.scene && it.kind !== 'image') {
+    const seg = h('div', 'ev-seg');
+    for (const [k, name, tip] of [['full', 'Full screen', 'Only the recording'], ['pip', 'You in a circle', 'The recording, with you in a circle in the corner']]) {
+      seg.append(button((it.style || 'full') === k ? 'on' : '', name, () => editOverlay(it.id, (o) => { if (k === 'full') delete o.style; else o.style = k; }), { title: tip }));
+    }
+    sec.append(field('Show', seg));
+  }
+  if (!isZoom && it.sync) sec.append(h('p', 'ev-hint', 'Recorded with your A-roll, so it stays in sync through every cut. Move or resize it to show a different part.'));
+  if (isZoom) {
+    const seg = h('div', 'ev-seg');
+    for (const [k, name] of [['push', 'Push'], ['punch', 'Punch']]) {
+      seg.append(button(`${(it.style || 'push') === k ? 'on' : ''}`, name, () => change((x) => { const z = x.zooms.find((q) => q.id === it.id); z.style = k; x.rev++; })));
+    }
+    sec.append(field('Style', seg));
+    sec.append(field('Amount', stepper(it.to || 1.12, (v) => `${Math.round((v - 1) * 100)}%`, (d) => change((x) => { const z = x.zooms.find((q) => q.id === it.id); z.to = r3(clamp((z.to || 1.12) + d * 0.02, 1.02, 1.5)); x.rev++; }, { merge: `amt:${it.id}` }))));
+  }
+  if (it.note) sec.append(h('p', 'ev-notes small', it.note));
+  const row = h('div', 'ev-row');
+  row.append(button('ev-btn ghost sm', 'Play it', () => { seek(Math.max(0, it.start - 1)); play(); }, { ic: 'play' }));
+  if (!isZoom) row.append(button('ev-btn ghost sm', 'Duplicate', duplicateSel, { disabled: locked(), title: 'A copy right after it' }));
+  row.append(button('ev-btn danger sm', 'Remove', removeSel, { ic: 'trash', disabled: locked() }));
+  sec.append(row);
+  sec.append(h('p', 'ev-hint', 'Drag it on the timeline to move it, its edges to make it longer or shorter.'));
+  return sec;
+}
+/** A range slider with its value beside it; `onInput(value)` on every move. Returns [slider, value label]. */
+function slider(min, max, step, value, fmt, onInput) {
+  const neutral = min <= 0 && max >= 0 ? 0 : min; // double-click goes back to it
+  const sl = h('input', 'ev-range'); sl.type = 'range'; sl.min = String(min); sl.max = String(max); sl.step = String(step); sl.value = String(value);
+  sl.disabled = locked();
+  const val = h('b', 'ev-val', fmt(value));
+  sl.addEventListener('input', () => { const v = Number(sl.value); val.textContent = fmt(v); onInput(v); });
+  sl.addEventListener('change', () => renderSide());
+  sl.addEventListener('dblclick', () => { sl.value = String(neutral); val.textContent = fmt(neutral); onInput(neutral); renderSide(); });
+  sl.title = 'Double-click to reset';
+  return [sl, val];
+}
+/** The controls of a scene element: its text and style (the scene's fields), size and place, animation. */
+function elementControls(it) {
+  const out = [];
+  const sc = Host.ready() ? Host.scene(it, S.folder, media, () => renderSide()) : null;
+  if (!sc) {
+    out.push(h('p', 'ev-hint', Host.error() ? 'Live editing isn’t available (the brand kit or toolkit wasn’t found).' : Host.sceneError(it) ? 'This graphic can’t be edited here.' : 'Loading…'));
+    return out;
+  }
+  const props = Host.propsOf(it, sc);
+  if (Host.setupError(it)) out.push(h('p', 'ev-warn', `Can’t draw it: ${String(Host.setupError(it).message || Host.setupError(it)).replace(/^Error: /, '')}`));
+  const fields = sc.fields || guessFields(props);
+  if (fields.length) {
+    const g = h('div', 'ev-group');
+    g.append(h('h5', '', 'Content & style'));
+    for (const f of fields) g.append(propControl(it, f, props[f.key]));
+    out.push(g);
+  }
+  if (it.layer === 'over') {
+    const g = h('div', 'ev-group');
+    g.append(h('h5', '', 'Size & place'));
+    const tr = { x: 0, y: 0, scale: 1, ...(it.transform || {}) };
+    const sl = h('input', 'ev-range'); sl.type = 'range'; sl.min = '10'; sl.max = '400'; sl.step = '1'; sl.value = String(Math.round(tr.scale * 100));
+    const val = h('b', 'ev-val', `${Math.round(tr.scale * 100)}%`);
+    const scaled = (s) => {
+      // About the element's middle, so it grows in place.
+      const r = elemRect(it);
+      const t0 = { ...tr };
+      if (!r) return { ...t0, scale: s };
+      const cx = r.x + r.w / 2, cy = r.y + r.h / 2, k = s / t0.scale;
+      return { x: Math.round(cx - (cx - t0.x) * k), y: Math.round(cy - (cy - t0.y) * k), scale: Math.round(s * 1000) / 1000 };
+    };
+    sl.addEventListener('input', () => { val.textContent = `${sl.value}%`; editOverlay(it.id, (o) => { o.transform = scaled(Number(sl.value) / 100); }, { merge: `size:${it.id}`, side: false }); });
+    sl.addEventListener('change', () => renderSide());
+    g.append(field('Size', sl, val));
+    const row = h('div', 'ev-row tight');
+    row.append(button('ev-btn ghost sm', 'Center', () => editOverlay(it.id, (o) => {
+      const r = elemRect(it); if (!r) return false;
+      o.transform = { ...tr, x: Math.round(tr.x + 960 - (r.x + r.w / 2)), y: Math.round(tr.y + 540 - (r.y + r.h / 2)) };
+    }), { title: 'In the middle of the picture' }));
+    row.append(button('ev-btn ghost sm', 'Reset', () => editOverlay(it.id, (o) => { delete o.transform; }), { title: 'Where and how big the template puts it', disabled: !it.transform }));
+    g.append(row);
+    g.append(h('p', 'ev-hint', 'Drag it on the picture to move it, drag a corner to resize. ⌥ while dragging: no snapping to the middle.'));
+    out.push(g);
+  }
+  const g = h('div', 'ev-group');
+  g.append(h('h5', '', 'Animation'));
+  const an = { in: 'default', out: 'default', inDur: 0.5, outDur: 0.4, ...(it.anim || {}) };
+  for (const [k, label, dk] of [['in', 'In', 'inDur'], ['out', 'Out', 'outDur']]) {
+    const s = h('select', 'ev-select');
+    for (const a of Host.ANIMS()) { const op = h('option', '', ANIM_NAME[a] || a); op.value = a; if (an[k] === a) op.selected = true; s.append(op); }
+    s.addEventListener('change', () => editOverlay(it.id, (o) => { o.anim = { ...an, ...(o.anim || {}), [k]: s.value }; cleanAnim(o); }));
+    const d = h('input', 'ev-num'); d.type = 'number'; d.min = '0.1'; d.max = '3'; d.step = '0.1'; d.value = String(an[dk]); d.title = 'Seconds';
+    d.disabled = an[k] === 'default' || an[k] === 'none';
+    d.addEventListener('change', () => editOverlay(it.id, (o) => { o.anim = { ...an, ...(o.anim || {}), [dk]: clamp(Number(d.value) || 0.5, 0.1, 3) }; cleanAnim(o); }));
+    g.append(field(label, s, d, h('span', 'ev-unit', 's')));
+  }
+  const pv = h('div', 'ev-row tight');
+  pv.append(button('ev-btn ghost sm', 'Preview', () => { seek(Math.max(0, it.start - 0.3)); play(); }, { ic: 'play', title: 'Play it from just before it starts' }));
+  g.append(pv);
+  out.push(g);
+  return out;
+}
+function cleanAnim(o) {
+  const a = o.anim;
+  if (!a) return;
+  if ((a.in || 'default') === 'default' && (a.out || 'default') === 'default') delete o.anim;
+}
+/** Fields for a scene that doesn't describe its own (written by the agent): its plain text and number props. */
+function guessFields(props) {
+  return Object.entries(props).filter(([, v]) => typeof v === 'string' || typeof v === 'number').slice(0, 8)
+    .map(([key, v]) => ({ key, type: typeof v === 'number' ? 'number' : 'text', label: key.replace(/([A-Z])/g, ' $1').replace(/^./, (c) => c.toUpperCase()) }));
+}
+function propControl(it, f, value) {
+  const set = (v, merge) => editOverlay(it.id, (o) => { o.props = { ...(o.props || {}), [f.key]: v }; }, { merge: merge ? `p:${it.id}:${f.key}` : undefined, side: !merge });
+  let ctl;
+  if (f.type === 'select') {
+    ctl = h('select', 'ev-select');
+    for (const [v, name] of f.options || []) { const op = h('option', '', name); op.value = String(v); if (String(value) === String(v)) op.selected = true; ctl.append(op); }
+    ctl.addEventListener('change', () => { const opt = (f.options || []).find(([v]) => String(v) === ctl.value); set(opt ? opt[0] : ctl.value, false); });
+  } else if (f.type === 'number') {
+    ctl = h('input', 'ev-num wide'); ctl.type = 'number';
+    if (f.min != null) ctl.min = String(f.min); if (f.max != null) ctl.max = String(f.max); ctl.step = String(f.step ?? 1);
+    ctl.value = value ?? '';
+    ctl.addEventListener('input', () => { const n = Number(ctl.value); if (ctl.value !== '' && Number.isFinite(n)) set(n, true); });
+  } else if (f.type === 'bool') {
+    ctl = h('input'); ctl.type = 'checkbox'; ctl.checked = !!value;
+    ctl.addEventListener('change', () => set(ctl.checked, false));
+  } else {
+    ctl = h(f.multiline ? 'textarea' : 'input', `ev-input${f.multiline ? ' multi' : ''}`);
+    if (f.multiline) ctl.rows = 2;
+    ctl.value = value ?? '';
+    ctl.placeholder = f.key === 'text' ? 'Type… *stars* make a word orange' : '';
+    ctl.addEventListener('input', () => set(ctl.value, true));
+    ctl.addEventListener('keydown', (e) => { if (e.key === 'Escape' || (e.key === 'Enter' && !f.multiline)) ctl.blur(); });
+  }
+  ctl.dataset.field = f.key;
+  const r = h('div', `ev-field${f.type === 'text' ? ' stack' : ''}`);
+  r.append(h('span', 'ev-label', f.label || f.key));
+  const c = h('div', 'ev-ctl'); c.append(ctl); r.append(c);
+  return r;
+}
+
+// ---------- export (a popover by the transport) ----------
+function toggleExport(on) {
+  const v = on ?? !E.exportPop.classList.contains('on');
+  E.exportPop.classList.toggle('on', v);
+  if (v) renderExport();
+}
+function renderExport() {
+  if (!built) return;
+  const busy = exportState && !exportState.done;
+  E.exportBtn.classList.toggle('busy', !!busy);
+  E.exportBtn.querySelector('span:last-child').textContent = busy ? `Exporting ${Math.round((exportState.progress || 0) * 100)}%` : 'Export';
+  const p = E.exportPop;
+  if (!p.classList.contains('on')) return;
+  p.innerHTML = '';
+  p.append(h('h4', '', 'Export'));
+  const seg = h('div', 'ev-seg');
+  for (const [k, name, tip] of [['hevc', 'HEVC', '10-bit HEVC, the best for YouTube (smaller, better)'], ['h264', 'H.264', 'Plays everywhere'], ['prores', 'ProRes', 'For further editing (big)']]) {
+    seg.append(button(codec === k ? 'on' : '', name, () => { codec = k; store.set('editCodec', k); renderExport(); }, { title: tip }));
+  }
+  p.append(field('Format', seg));
+  p.append(h('p', 'ev-hint', `${edit.width}×${edit.height} · ${Math.round(fps() * 100) / 100} fps · ${tc(lay.duration, false)} · voice at ${edit.audio?.lufs ?? -14} LUFS`));
+  if (busy) {
+    const bar = h('div', 'ev-progress'); const fill = h('i'); fill.style.width = `${Math.round((exportState.progress || 0) * 100)}%`; bar.append(fill);
+    p.append(bar, h('p', 'ev-job-line', exportState.message || 'Exporting…'));
+    p.append(button('ev-btn ghost sm', 'Stop', () => { exportState.cancelled = true; desk.edit.cancelRun('export'); }, { ic: 'x' }));
+  } else {
+    const row = h('div', 'ev-row');
+    row.append(button('ev-btn primary', 'Export video', doExport, { ic: 'export', disabled: locked(), title: locked() ? 'The editor is working on the video' : '' }));
+    p.append(row);
+    if (rendersPending()) p.append(h('p', 'ev-hint', 'Some graphics are still rendering; the export waits for them.'));
+    if (exportState?.error) p.append(h('p', 'ev-warn', exportState.error));
+  }
+  const xs = (S.exports || []).slice(0, 4);
+  if (xs.length) {
+    const list = h('div', 'ev-exports');
+    list.append(h('h5', '', 'Recent'));
+    for (const x of xs) {
+      const r = h('button', 'ev-export');
+      r.append(h('b', '', x.name), h('span', '', `${(x.size / 1e9).toFixed(2)} GB · ${new Date(x.at).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' })}`));
+      r.title = 'Show in Finder';
+      r.addEventListener('click', () => desk.edit.revealPath(x.path));
+      list.append(r);
+    }
+    p.append(list);
+  }
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function doExport() {
+  pause();
+  exportState = { message: 'Saving', progress: 0 };
+  renderExport();
+  await saving;
+  // Graphics you changed render first (they're drawn live here, the export needs the files).
+  if (rendersPending()) {
+    exportState.message = 'Finishing graphics';
+    renderExport();
+    for (const t of [...renderTimers.keys()]) { clearTimeout(renderTimers.get(t)); renderTimers.delete(t); if (!renderQueue.includes(t)) renderQueue.push(t); }
+    queueRerenders();
+    for (const t of [...renderTimers.keys()]) { clearTimeout(renderTimers.get(t)); renderTimers.delete(t); if (!renderQueue.includes(t)) renderQueue.push(t); }
+    pumpRenders();
+    const t0 = Date.now();
+    while (rendersPending() && Date.now() - t0 < 10 * 60 * 1000 && !exportState.cancelled) { await sleep(400); if (!pumpRenders.busy && renderQueue.length) pumpRenders(); if (!pumpRenders.busy && !renderQueue.length && !renderTimers.size && rendersPending()) { queueRerenders(); for (const t of [...renderTimers.keys()]) { clearTimeout(renderTimers.get(t)); renderTimers.delete(t); renderQueue.push(t); } pumpRenders(); } }
+    if (exportState.cancelled) { exportState = null; renderExport(); return; }
+    await saving;
+  }
+  const errs = TL.check(edit).errors;
+  if (errs.length) { exportState = { done: true, error: humanize(errs[0]) }; renderExport(); return; }
+  exportState.message = 'Starting';
+  renderExport();
+  const r = await desk.edit.run(projectId, ['render', '--progress', 'json', '--codec', codec], 'export');
+  const file = exportState?.file;
+  exportState = r.ok ? { done: true, file } : { done: true, error: (r.error || 'Export failed').split('\n').filter(Boolean).pop() };
+  await refresh();
+  if (r.ok) {
+    toast('Exported. It’s in the project’s Exports folder.');
+    if (file) desk.edit.revealPath(file);
+  }
+  renderExport();
+}
+
+// ---------- keyboard: the DaVinci Resolve shortcuts you cut with ----------
+const KEYS = [
+  ['Playback', [['Space', 'Play / pause'], ['J  K  L', 'Shuttle back / stop / forward (press again: faster)'], ['K + J / L', 'One frame back / forward'], ['← / →', 'One frame'], ['⇧← / ⇧→', 'One second'], ['↑ / ↓', 'Previous / next edit'], ['Home / End', 'Start / end']]],
+  ['Marking', [['I / O', 'Mark in / out'], ['X', 'Mark the clip under the playhead'], ['⌥I  ⌥O  ⌥X', 'Clear in / out / both']]],
+  ['Cutting', [['⌘B  or  ⌘\\', 'Cut the clip at the playhead'], ['B / A', 'Blade tool / select tool'], ['Backspace / Delete', 'Ripple delete: the marked range, or what’s selected'], ['⇧[ / ⇧]', 'Trim the start / end to the playhead (ripple)'], ['⌘⇧[ / ⌘⇧]', 'Same (Resolve’s ripple trim)'], [', / .', 'Nudge the selected element a frame (⇧: 5)']]],
+  ['Timeline', [['N', 'Snapping on / off'], ['⌘= / ⌘−', 'Zoom in / out'], ['⇧Z', 'Fit the whole video'], ['⌘Z / ⇧⌘Z', 'Undo / redo'], ['Esc', 'Deselect, then clear marks'], ['?', 'This list']]],
+];
+function toggleKeys(on) {
+  const v = on ?? !E.keys.classList.contains('on');
+  E.keys.classList.toggle('on', v);
+  if (!v || E.keys.firstChild) return;
+  const card = h('div', 'ev-keys-card');
+  card.append(h('h3', '', 'Keyboard shortcuts'), h('p', 'ev-hint', 'The DaVinci Resolve ones, for cutting without the mouse.'));
+  const grid = h('div', 'ev-keys-grid');
+  for (const [title, rows] of KEYS) {
+    const col = h('div', '');
+    col.append(h('h5', '', title));
+    for (const [k, d] of rows) { const r = h('div', 'ev-key'); r.append(h('kbd', '', k), h('span', '', d)); col.append(r); }
+    grid.append(col);
+  }
+  card.append(grid, button('ev-btn ghost sm', 'Close', () => toggleKeys(false)));
+  E.keys.append(card);
+}
+/** Cut points to jump between (↑ / ↓): clip boundaries and where things on top start and end. */
+function editPoints() {
+  const pts = new Set([0, r3(lay.duration)]);
+  for (const c of lay.clips) pts.add(r3(c.start));
+  for (const o of ovs) { pts.add(r3(o.start)); pts.add(r3(o.end)); }
+  return [...pts].sort((a, b) => a - b);
+}
+function shuttle(dir) {
+  // Like Resolve: each press goes faster in that direction (1x, 2x, 4x, 8x); the other way starts from 1x.
+  const cur = playing ? rate : 0;
+  const next = Math.sign(cur) === dir ? clamp(Math.abs(cur) * 2, 1, 8) * dir : dir;
+  play(next);
+}
+function stepFrames(n) { pause(); seek(toFrame(T) + n / fps()); }
+function setMark(k, t) {
+  marks[k] = t == null ? null : toFrame(t);
+  if (marks.in != null && marks.out != null && marks.out < marks.in) [marks.in, marks.out] = [marks.out, marks.in];
+  renderTimeline();
+}
+function deleteMarked() {
+  const a = marks.in ?? 0, b = marks.out ?? lay.duration;
+  if (!(b - a > 0.02)) return false;
+  if (change((d) => (TL.removeRange(d, a, b) ? undefined : false))) { marks = { in: null, out: null }; seek(a); renderTimeline(); toast(`Removed ${(b - a).toFixed(1)} s`); }
+  return true;
+}
+function trimToPlayhead(side) {
+  if (locked()) return;
+  const it = findSel();
+  if (it && sel.type === 'overlay') {
+    // A selected element: its start / end goes to the playhead.
+    change((d) => { if (side === 'start') { if (T >= it.end - 0.3) return false; setStart(d, it, T); } else { if (T <= it.start + 0.3) return false; TL.setDuration(d, it.id, T - it.start, { maxDur: mediaDuration(it) }); } });
+    return;
+  }
+  const t = toFrame(T);
+  if (change((d) => (TL.trimToPlayhead(d, t, side) ? undefined : false)) && side === 'start') {
+    // The kept part now starts where the cut part started.
+    const i = clipAt(t); seek(lay.clips[i]?.start ?? t);
+  }
+}
+
+document.addEventListener('keyup', (e) => keysDown.delete(e.key.toLowerCase()));
+window.addEventListener('blur', () => keysDown.clear());
+document.addEventListener('keydown', (e) => {
+  if (!visible || current !== 'editor') return;
+  const t = e.target;
+  if (t && (t.tagName === 'TEXTAREA' || t.tagName === 'INPUT' || t.tagName === 'SELECT' || t.isContentEditable)) return;
+  const key = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+  const mod = e.metaKey || e.ctrlKey;
+  const done = () => { e.preventDefault(); e.stopPropagation(); };
+  if (!e.repeat) keysDown.add(key);
+  if (E.keys.classList.contains('on') && (key === 'Escape' || key === '?')) { done(); toggleKeys(false); return; }
+  if (key === '?' || (key === '/' && e.shiftKey)) { done(); toggleKeys(); return; }
+  if (key === ' ' && !mod) { done(); toggle(); return; }
+  if (mod && key === 'z') { done(); e.shiftKey ? redo() : undo(); return; }
+  if (mod && (key === '=' || key === '+')) { done(); setPps(curPps() * 1.5); return; }
+  if (mod && key === '-') { done(); setPps(curPps() / 1.5); return; }
+  if (mod && key === '0') { done(); pps = null; renderTimeline(); return; }
+  if ((mod && key === 'b') || ((e.metaKey || e.ctrlKey) && key === '\\')) { done(); if (!locked()) change((d) => (TL.splitClip(d, toFrame(T)) ? undefined : false)); return; }
+  if (key === '[' || key === '{' || key === ']' || key === '}') {
+    if (e.shiftKey) { done(); trimToPlayhead(key === '[' || key === '{' ? 'start' : 'end'); }
+    return;
+  }
+  if (mod) return;
+  const f = 1 / fps();
+  if (key === 'ArrowLeft' || key === 'ArrowRight') {
+    done();
+    const dir = key === 'ArrowLeft' ? -1 : 1;
+    if (e.altKey && sel && sel.type !== 'clip') nudge(dir * (e.shiftKey ? 5 : 1) * f);
+    else if (e.shiftKey) { pause(); seek(T + dir); }
+    else stepFrames(dir);
+    return;
+  }
+  if (key === 'ArrowUp' || key === 'ArrowDown') {
+    done();
+    pause();
+    const pts = editPoints();
+    const next = key === 'ArrowDown' ? pts.find((p) => p > T + 0.01) : [...pts].reverse().find((p) => p < T - 0.01);
+    if (next != null) seek(next);
+    return;
+  }
+  if (key === 'Home') { done(); pause(); seek(0); return; }
+  if (key === 'End') { done(); pause(); seek(lay.duration); return; }
+  if (key === 'Backspace' || key === 'Delete') {
+    done();
+    if (locked()) return;
+    if (marks.in != null || marks.out != null) { if (marks.in != null && marks.out != null) deleteMarked(); else toast('Mark both an in and an out (I and O) to remove a range', 'error'); return; }
+    if (sel) removeSel();
+    return;
+  }
+  if (key === 'Escape') { done(); if (sel) select(null); else if (marks.in != null || marks.out != null) { marks = { in: null, out: null }; renderTimeline(); } else if (mode !== 'select') setMode('select'); return; }
+  if (key === 'l') { done(); if (keysDown.has('k')) stepFrames(1); else shuttle(1); return; }
+  if (key === 'j') { done(); if (keysDown.has('k')) stepFrames(-1); else shuttle(-1); return; }
+  if (key === 'k') { done(); pause(); return; }
+  if (key === 'i') { done(); setMark('in', e.altKey ? null : T); return; }
+  if (key === 'o') { done(); setMark('out', e.altKey ? null : T); return; }
+  if (key === 'x') {
+    done();
+    if (e.altKey) { marks = { in: null, out: null }; renderTimeline(); return; }
+    const c = lay.clips[clipAt(T)];
+    if (c) { marks = { in: c.start, out: c.end }; renderTimeline(); }
+    return;
+  }
+  if (key === 'b') { done(); setMode('blade'); return; }
+  if (key === 'a') { done(); setMode('select'); return; }
+  if (key === 'n') { done(); setSnapping(!snapping); return; }
+  if (key === 'z' && e.shiftKey) { done(); pps = null; renderTimeline(); return; }
+  if (key === ',' || key === '.' || key === '<' || key === '>') { done(); const dir = key === ',' || key === '<' ? -1 : 1; nudge(dir * (e.shiftKey ? 5 : 1) * f); return; }
+});
+
+// ---------- events ----------
+desk.edit.onFile(({ folder }) => { if (visible && S && folder === S.folder) refresh(); });
+desk.edit.onJob(({ folder }) => { if (visible && S && folder === S.folder) refresh(); });
+desk.edit.onLog(({ folder, entry }) => {
+  if (!S || folder !== S.folder) return;
+  (S.log ||= []).push(entry);
+  if (E.jobLine && (entry.kind === 'tool' || entry.kind === 'text')) E.jobLine.textContent = lastActivity();
+  if (current === 'job' && logBox) {
+    const stick = logBox.scrollTop + logBox.clientHeight >= logBox.scrollHeight - 30;
+    logBox.append(logEntry(entry));
+    if (stick) logBox.scrollTop = logBox.scrollHeight;
+  }
+});
+desk.edit.onRun(({ folder, tag, line }) => {
+  if (!S || folder !== S.folder || tag !== 'export' || !exportState) return;
+  try {
+    const p = JSON.parse(line);
+    if (p.phase === 'video' && p.total) exportState.progress = 0.08 + 0.87 * (p.done / p.total);
+    else if (p.phase === 'audio') exportState.progress = Math.max(exportState.progress || 0, 0.04);
+    else if (p.phase === 'mux') exportState.progress = 0.97;
+    if (p.phase === 'done' && p.result?.file) exportState.file = p.result.file;
+    if (p.message) exportState.message = p.message;
+    if (current === 'editor') renderExport();
+  } catch {}
+});
+
+export const editStep = {
+  async enter(id) {
+    if (projectId !== id) { edit = null; S = null; undoStack = []; redoStack = []; sel = null; T = 0; briefDraft = null; forceBrief = false; savedRev = 0; wordsKey = ''; exportState = null; marks = { in: null, out: null }; library = null; if (built) E.loaded = null; }
+    projectId = id;
+    loadNotes();
+    visible = true;
+    const r = await desk.edit.open(id);
+    if (!visible || projectId !== id) return r;
+    if (!r.ok) { S = null; toast(r.error, 'error'); render(); return r; }
+    savedRev = r.state.edit?.rev || 0;
+    await load(r.state);
+    return r;
+  },
+  leave() {
+    if (!visible) return;
+    pause();
+    visible = false;
+    // Release <video> decoders and sources so no cdmedia:// traffic runs while on Record/Write.
+    releaseMedia();
+  },
+  get visible() { return visible; },
+  // For tests and screenshots.
+  get state() { return { S, edit, view: current, T, sel, playing, rate, lay, ovs, zms, pps: curPps(), words: words.length, notes, marks, mode, snapping, rendering: [...rendering], pending: rendersPending(), live: Host.ready(), strips: Object.keys(strips) }; },
+  addNote: (text, t) => addNote(text, t ?? T),
+  sendRevision: () => sendRevision(),
+  addElement: (tpl, o) => addElement(tpl, o),
+  editOverlay: (id, fn) => editOverlay(id, fn),
+  elemRect: (id) => { const o = ovs.find((x) => x.id === id); return o ? elemRect(o) : null; },
+  toggleExport: (on) => toggleExport(on),
+  toggleKeys: (on) => toggleKeys(on),
+  key: (key, o = {}) => document.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, ...o })),
+  newEdit() { pause(); forceBrief = true; briefDraft = null; render(); },
+  seek: (t) => seek(t),
+  select: (s) => select(s),
+  play: () => play(),
+  pause: () => pause(),
+};

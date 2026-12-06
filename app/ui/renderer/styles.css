@@ -625,3 +625,10 @@ body.mode-youtube .cover { aspect-ratio: 16 / 9; }
 #lightbox.yt canvas { aspect-ratio: 16 / 9; width: auto; max-width: min(1120px, 100vw - 80px); max-height: calc(100vh - 140px); }
 #cover-notice.yt .thumbs canvas { width: 48px; height: 27px; }
 #cover-notice .sub { font-size: 11.5px; color: var(--ink-3); }
+
+/* ---------- An app, not a page ----------
+   Dragging never selects the interface or picks up its pictures. Only what you write selects: fields, text
+   areas and the editors (contenteditable). */
+body { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+input, textarea, [contenteditable]:not([contenteditable="false"]), [contenteditable]:not([contenteditable="false"]) * { -webkit-user-select: text; user-select: text; }
+img, video, svg, canvas { -webkit-user-drag: none; }

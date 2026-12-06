@@ -87,7 +87,9 @@ pub fn start(shared: Shared, host: Arc<dyn Host>) -> Result<BridgeServer> {
             let tok = tok.clone();
             let queue = queue.clone();
             // Long tool calls (generate_covers with wait) must not block health checks.
-            std::thread::spawn(move || handle(req, &shared, host.as_ref(), &tok, &queue));
+            if let Err(e) = std::thread::Builder::new().name("wd-bridge-req".into()).spawn(move || handle(req, &shared, host.as_ref(), &tok, &queue)) {
+                eprintln!("bridge: failed to spawn handler thread: {e}");
+            }
         }
     })?;
     Ok(BridgeServer { port, token, file, server })

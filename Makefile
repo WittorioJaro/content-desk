@@ -1,14 +1,24 @@
-.PHONY: test test-app test-server app install install-cli install-server run bench shots clean
+.PHONY: test test-app test-server test-editor test-recorder app install install-cli install-server run bench shots clean
 
 # Everything: app tests (Rust core, plus a differential test against the reference JavaScript model that
 # needs node) and the Swift server checks.
-test: test-app test-server
+test: test-app test-server test-editor test-recorder
 
 test-app:
 	cd app && cargo test
 
 test-server:
 	swift run WritingDeskChecks
+
+# The Record step's mistake marks, segmentation performance, and crash-safe audio checks (recorder/Tests/MarksCheck.swift).
+test-recorder:
+	mkdir -p recorder/build
+	swiftc -O -parse-as-library recorder/Tests/MarksCheck.swift recorder/Engine/TakeAnalysis.swift recorder/Engine/SyncEngine.swift -o recorder/build/markscheck
+	recorder/build/markscheck
+
+# The Edit step's toolkit (editor/): timeline model, cuts, grades. Needs node.
+test-editor:
+	cd editor && npm test --silent
 
 # Builds "app/target/bundle/Content Desk.app" (needs Rust: https://rustup.rs, and Xcode's tools for the recorder)
 app:

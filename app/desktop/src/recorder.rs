@@ -10,6 +10,7 @@
 //! The helper starts the first time the Record step opens and keeps running (so takes finish copying and
 //! syncing in the background). The microphone only runs while the Record step is open or a take is recording.
 
+use crate::mlock;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
@@ -89,15 +90,15 @@ impl Recorder {
     }
 
     pub fn running(&self) -> bool {
-        self.proc.lock().unwrap().is_some()
+        mlock(&self.proc).is_some()
     }
 
     pub fn cached(&self) -> Value {
         let parse = |s: &Option<String>| s.as_deref().and_then(|s| serde_json::from_str::<Value>(s).ok()).unwrap_or(Value::Null);
         json!({
             "running": self.running(),
-            "state": parse(&self.state.lock().unwrap()),
-            "transcript": parse(&self.transcript.lock().unwrap()),
+            "state": parse(&mlock(&self.state)),
+            "transcript": parse(&mlock(&self.transcript)),
             "engine": engine_path().is_some(),
         })
     }
@@ -118,7 +119,7 @@ impl Recorder {
         let stdout = child.stdout.take().ok_or("no stdout")?;
         let stderr = child.stderr.take().ok_or("no stderr")?;
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        *self.proc.lock().unwrap() = Some(Proc { child, stdin, generation });
+        *mlock(&self.proc) = Some(Proc { child, stdin, generation });
 
         std::thread::Builder::new()
             .name("recorder-stderr".into())
@@ -132,7 +133,7 @@ impl Recorder {
         std::thread::Builder::new().name("recorder-stdout".into()).spawn(move || me.read_loop(stdout, generation)).ok();
 
         // Bring the new process up to date.
-        if let Some(p) = self.project.lock().unwrap().clone() {
+        if let Some(p) = mlock(&self.project).clone() {
             self.send(json!({ "c": "project", "path": p }));
         }
         if self.visible.load(Ordering::SeqCst) {
@@ -143,7 +144,12 @@ impl Recorder {
     }
 
     pub fn send(&self, cmd: Value) {
-        let mut g = self.proc.lock().unwrap();
+        // Mark busy optimistically right when starting a take so quitting in the first ~40 ms before the
+        // engine's state frame arrives can't bypass the busy guard or SIGKILL the engine mid-start.
+        if matches!(cmd.get("c").and_then(|v| v.as_str()), Some("record" | "start")) {
+            self.busy.store(true, Ordering::SeqCst);
+        }
+        let mut g = mlock(&self.proc);
         if let Some(p) = g.as_mut() {
             let mut line = serde_json::to_vec(&cmd).unwrap_or_default();
             line.push(b'\n');
@@ -154,12 +160,12 @@ impl Recorder {
     }
 
     pub fn set_project(self: &Arc<Self>, folder: Option<PathBuf>) {
-        *self.project.lock().unwrap() = folder.clone();
+        *mlock(&self.project) = folder.clone();
         self.send(json!({ "c": "project", "path": folder }));
     }
 
     pub fn project(&self) -> Option<PathBuf> {
-        self.project.lock().unwrap().clone()
+        mlock(&self.project).clone()
     }
 
     pub fn set_visible(self: &Arc<Self>, on: bool) {
@@ -170,17 +176,23 @@ impl Recorder {
         self.send(json!({ "c": "visible", "on": on }));
     }
 
-    /// Stops the helper (at quit). Anything in flight is lost, so callers check `busy` first.
+    /// Stops the helper at quit. Closes stdin so `Bridge.appGone()` runs; never SIGKILLs while busy so an
+    /// in-flight take always finishes stopping, copying and syncing on its own.
     pub fn shutdown(&self) {
-        if let Some(mut p) = self.proc.lock().unwrap().take() {
-            drop(p.stdin); // the helper exits when its stdin closes
+        if let Some(mut p) = mlock(&self.proc).take() {
+            drop(p.stdin); // the helper exits when its stdin closes, or drains an active take via appGone
+            if self.busy() {
+                return;
+            }
             for _ in 0..20 {
-                if matches!(p.child.try_wait(), Ok(Some(_))) {
+                if matches!(p.child.try_wait(), Ok(Some(_))) || self.busy() {
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
-            let _ = p.child.kill();
+            if !self.busy() {
+                let _ = p.child.kill();
+            }
         }
     }
 
@@ -193,7 +205,7 @@ impl Recorder {
         .await
         .ok()
         .flatten()?;
-        Some((seq, self.frame.lock().unwrap().clone()))
+        Some((seq, mlock(&self.frame).clone()))
     }
 
     fn read_loop(self: Arc<Self>, out: impl Read, generation: u32) {
@@ -215,7 +227,7 @@ impl Recorder {
             match head[4] {
                 1 => self.on_json(payload),
                 2 => {
-                    *self.frame.lock().unwrap() = Arc::new(payload);
+                    *mlock(&self.frame) = Arc::new(payload);
                     self.seq.send_modify(|s| *s += 1);
                 }
                 _ => {}
@@ -223,7 +235,7 @@ impl Recorder {
         }
         // The helper exited.
         let mine = {
-            let mut g = self.proc.lock().unwrap();
+            let mut g = mlock(&self.proc);
             if g.as_ref().map(|p| p.generation) == Some(generation) {
                 if let Some(mut p) = g.take() {
                     let _ = p.child.wait();
@@ -264,13 +276,13 @@ impl Recorder {
                 if let Some(r) = raw() {
                     let _ = self.app.emit("rec:state", r);
                 }
-                *self.state.lock().unwrap() = Some(text);
+                *mlock(&self.state) = Some(text);
             }
             "transcript" => {
                 if let Some(r) = raw() {
                     let _ = self.app.emit("rec:transcript", r);
                 }
-                *self.transcript.lock().unwrap() = Some(text);
+                *mlock(&self.transcript) = Some(text);
             }
             _ => {
                 if let Some(r) = raw() {

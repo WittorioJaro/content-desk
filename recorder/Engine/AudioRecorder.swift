@@ -12,9 +12,10 @@ struct AudioTakeInfo: Codable {
     var gapCount: Int
     var gapSeconds: Double
     var deviceName: String
+    var writeErrors: Int = 0
 }
 
-/// Records the USB audio interface (DJI Mic 2 receiver) on the Mac to a 32-bit float WAV.
+/// Records the USB audio interface (DJI Mic 2 receiver) on the Mac to a 32-bit float CAF (64-bit, crash-safe).
 /// Runs continuously for metering; `start`/`stop` only gate file writing.
 /// If buffers go missing (device hiccup / unplug), silence is inserted so the file's timeline stays continuous.
 final class AudioRecorder: NSObject, ObservableObject {
@@ -53,16 +54,22 @@ final class AudioRecorder: NSObject, ObservableObject {
     private var input: AVCaptureDeviceInput?
     private var observers: [NSObjectProtocol] = []
 
-    /// Receives every recorded chunk as a mono mix, positioned on the WAV timeline (frame index, sample rate).
+    /// Receives every recorded chunk as a mono mix, positioned on the audio timeline (frame index, sample rate).
     /// Silence inserted for dropouts is delivered too, so analysis timestamps always match the file. Audio queue.
     typealias Tap = (_ mono: [Float], _ startFrame: Int64, _ sampleRate: Double) -> Void
     func setTap(_ tap: Tap?) { queue.async { self.tap = tap } }
     private var tap: Tap?
+    /// Surfaced on the main thread when audio writing hits an error, format change, or clock jump.
+    var onWarning: ((String) -> Void)?
 
     // queue state
     private var pendingURL: URL?
     private var file: AVAudioFile?
     private var info: AudioTakeInfo?
+    private var converter: AVAudioConverter?
+    private var converterInputFormat: AVAudioFormat?
+    private var reportedFormatChange = false
+    private var writeErrorCount = 0
     private var peaks: [Float] = []
     private var lastLevelPublish: CFTimeInterval = 0
     private var lastFormatKey = ""
@@ -181,6 +188,10 @@ final class AudioRecorder: NSObject, ObservableObject {
             self.info = AudioTakeInfo(url: url, startHost: 0, frames: 0, sampleRate: 0, channels: 0,
                                       gapCount: 0, gapSeconds: 0, deviceName: name)
             self.file = nil
+            self.converter = nil
+            self.converterInputFormat = nil
+            self.reportedFormatChange = false
+            self.writeErrorCount = 0
         }
         DispatchQueue.main.async { self.isRecording = true }
     }
@@ -193,6 +204,10 @@ final class AudioRecorder: NSObject, ObservableObject {
             self.file = nil
             self.pendingURL = nil
             self.info = nil
+            self.converter = nil
+            self.converterInputFormat = nil
+            self.reportedFormatChange = false
+            self.writeErrorCount = 0
             DispatchQueue.main.async {
                 self.isRecording = false
                 completion(result)
@@ -200,27 +215,65 @@ final class AudioRecorder: NSObject, ObservableObject {
         }
     }
 
+    private func warn(_ msg: String) {
+        rlog(msg)
+        DispatchQueue.main.async { self.onWarning?(msg) }
+    }
+
     private func hostSeconds(_ pts: CMTime) -> Double {
         if let clock = session.synchronizationClock {
             let t = CMSyncConvertTime(pts, from: clock, to: CMClockGetHostTimeClock())
             if t.isNumeric { return t.seconds }
         }
-        return pts.seconds
+        return pts.isNumeric ? pts.seconds : .nan
     }
 
     private func writeSilence(frames: Int64, format: AVAudioFormat, to file: AVAudioFile) throws {
         var remaining = frames
-        guard let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 48000) else { return }
-        // Buffers are zero-initialised.
+        let chunkCap = AVAudioFrameCount(max(1, min(Int((format.sampleRate.isFinite ? format.sampleRate : 48_000).rounded()), 96_000)))
+        guard let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: chunkCap) else { return }
         while remaining > 0 {
-            let n = AVAudioFrameCount(min(remaining, 48000))
+            let n = AVAudioFrameCount(min(remaining, Int64(chunkCap)))
             buf.frameLength = n
             if let ch = buf.floatChannelData {
-                for c in 0..<Int(format.channelCount) { vDSP_vclr(ch[c], 1, vDSP_Length(n)) }
+                if format.isInterleaved {
+                    vDSP_vclr(ch[0], 1, vDSP_Length(n) * vDSP_Length(format.channelCount))
+                } else {
+                    for c in 0..<Int(format.channelCount) { vDSP_vclr(ch[c], 1, vDSP_Length(n)) }
+                }
             }
             try file.write(from: buf)
             remaining -= Int64(n)
         }
+    }
+
+    private func convert(_ buf: AVAudioPCMBuffer, from src: AVAudioFormat, to dst: AVAudioFormat) throws -> AVAudioPCMBuffer {
+        let sameInput = converterInputFormat.map {
+            abs($0.sampleRate - src.sampleRate) < 1e-6 && $0.channelCount == src.channelCount && $0.isInterleaved == src.isInterleaved
+        } ?? false
+        if converter == nil || !sameInput {
+            converter = AVAudioConverter(from: src, to: dst)
+            converterInputFormat = src
+        }
+        guard let converter, src.sampleRate.isFinite, src.sampleRate > 0, dst.sampleRate.isFinite, dst.sampleRate > 0 else {
+            throw NSError(domain: "Tether", code: 10, userInfo: [NSLocalizedDescriptionKey: "Couldn't create audio format converter"])
+        }
+        let ratio = dst.sampleRate / src.sampleRate
+        let capD = ceil(Double(buf.frameLength) * ratio) + 64
+        guard capD.isFinite, capD >= 1, capD <= Double(AVAudioFrameCount.max),
+              let out = AVAudioPCMBuffer(pcmFormat: dst, frameCapacity: AVAudioFrameCount(capD)) else {
+            throw NSError(domain: "Tether", code: 11, userInfo: [NSLocalizedDescriptionKey: "Couldn't allocate conversion buffer"])
+        }
+        var given = false
+        var err: NSError?
+        converter.convert(to: out, error: &err) { _, status in
+            if given { status.pointee = .noDataNow; return nil }
+            given = true
+            status.pointee = .haveData
+            return buf
+        }
+        if let err { throw err }
+        return out
     }
 }
 
@@ -228,20 +281,23 @@ extension AudioRecorder: AVCaptureAudioDataOutputSampleBufferDelegate {
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         guard let desc = CMSampleBufferGetFormatDescription(sampleBuffer) else { return }
         let format = AVAudioFormat(cmAudioFormatDescription: desc)
-        let frames = AVAudioFrameCount(CMSampleBufferGetNumSamples(sampleBuffer))
-        guard frames > 0, format.commonFormat == .pcmFormatFloat32,
-              let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames) else { return }
+        let rawFrames = CMSampleBufferGetNumSamples(sampleBuffer)
+        guard rawFrames > 0, rawFrames <= Int(AVAudioFrameCount.max),
+              format.commonFormat == .pcmFormatFloat32, format.sampleRate.isFinite, format.sampleRate > 0 else { return }
+        let frames = AVAudioFrameCount(rawFrames)
+        guard let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames) else { return }
         buf.frameLength = frames
         let status = CMSampleBufferCopyPCMDataIntoAudioBufferList(sampleBuffer, at: 0, frameCount: Int32(frames),
                                                                   into: buf.mutableAudioBufferList)
         guard status == noErr else { return }
-        let pts = hostSeconds(CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
+        var pts = hostSeconds(CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
 
         meter(buf, format: format)
 
         // Open the file on the first buffer after start(), using the device's native format.
         if let url = pendingURL {
             pendingURL = nil
+            if !pts.isFinite { pts = TetherProtocol.hostTime }
             do {
                 try? FileManager.default.removeItem(at: url)
                 let settings: [String: Any] = [
@@ -258,28 +314,80 @@ extension AudioRecorder: AVCaptureAudioDataOutputSampleBufferDelegate {
                 info?.sampleRate = format.sampleRate
                 info?.channels = Int(format.channelCount)
             } catch {
-                NSLog("Tether: could not create audio file: \(error)")
                 file = nil
+                warn("Could not create Mac audio file: \(error.localizedDescription)")
             }
         }
 
         guard let file, var info else { return }
+        let fileFmt = file.processingFormat
+        if !pts.isFinite {
+            pts = info.startHost + Double(info.frames) / max(info.sampleRate, 1)
+        }
         do {
-            let expected = Int64(((pts - info.startHost) * info.sampleRate).rounded())
-            let gap = expected - info.frames
-            if gap > Int64(info.sampleRate * 0.02) {   // > 20 ms of missing audio: keep the timeline intact
-                try writeSilence(frames: gap, format: format, to: file)
-                if let tap { tap([Float](repeating: 0, count: Int(gap)), info.frames, info.sampleRate) }
-                info.frames += gap
-                info.gapCount += 1
-                info.gapSeconds += Double(gap) / info.sampleRate
+            if info.sampleRate.isFinite && info.sampleRate > 0 {
+                let deltaSec = pts - info.startHost
+                if deltaSec.isFinite && deltaSec >= 0 {
+                    let expectedD = (deltaSec * info.sampleRate).rounded()
+                    if expectedD.isFinite && expectedD >= 0 && expectedD < Double(Int64.max / 2) {
+                        let rawGap = Int64(expectedD) - info.frames
+                        let minGap = Int64((info.sampleRate * 0.02).rounded())
+                        if rawGap > minGap {   // > 20 ms of missing audio: keep the timeline intact
+                            let maxGap = Int64((info.sampleRate * 60.0).rounded())
+                            let gap = min(rawGap, maxGap)
+                            if rawGap > maxGap {
+                                // Clock jump / absurd gap: cap fill and rebase so later buffers don't repeat it.
+                                info.startHost = pts - Double(info.frames + gap) / info.sampleRate
+                                warn("Mac audio clock jumped (\(String(format: "%.1f", Double(rawGap) / info.sampleRate)) s); capped silence fill at 60 s.")
+                            }
+                            try writeSilence(frames: gap, format: fileFmt, to: file)
+                            if let tap {
+                                // Deliver silence in <= 1 s chunks so the audio queue never allocates a huge array.
+                                let chunk = max(1, Int(min(info.sampleRate.rounded(), 96_000)))
+                                var rem = gap
+                                var framePos = info.frames
+                                while rem > 0 {
+                                    let n = Int(min(rem, Int64(chunk)))
+                                    tap([Float](repeating: 0, count: n), framePos, info.sampleRate)
+                                    framePos += Int64(n)
+                                    rem -= Int64(n)
+                                }
+                            }
+                            info.frames += gap
+                            info.gapCount += 1
+                            info.gapSeconds += Double(gap) / info.sampleRate
+                        }
+                    }
+                }
             }
-            try file.write(from: buf)
-            if let tap { tap(Self.monoMix(buf, format: format), info.frames, info.sampleRate) }
-            info.frames += Int64(frames)
+            let sameFormat = abs(format.sampleRate - fileFmt.sampleRate) < 1e-6
+                && format.channelCount == fileFmt.channelCount
+                && format.isInterleaved == fileFmt.isInterleaved
+            if sameFormat {
+                try file.write(from: buf)
+                if let tap { tap(Self.monoMix(buf, format: format), info.frames, info.sampleRate) }
+                info.frames += Int64(frames)
+            } else {
+                if !reportedFormatChange {
+                    reportedFormatChange = true
+                    warn("Mac mic format changed mid-take (\(Int(format.sampleRate)) Hz \(format.channelCount) ch → \(Int(fileFmt.sampleRate)) Hz \(fileFmt.channelCount) ch); converting to keep recording.")
+                }
+                let converted = try convert(buf, from: format, to: fileFmt)
+                if converted.frameLength > 0 {
+                    try file.write(from: converted)
+                    if let tap { tap(Self.monoMix(converted, format: fileFmt), info.frames, info.sampleRate) }
+                    info.frames += Int64(converted.frameLength)
+                }
+            }
             self.info = info
         } catch {
-            NSLog("Tether: audio write failed: \(error)")
+            writeErrorCount += 1
+            info.writeErrors = writeErrorCount
+            self.info = info
+            rlog("audio write failed (#\(writeErrorCount)): \(error.localizedDescription)")
+            if writeErrorCount == 1 || writeErrorCount % 50 == 0 {
+                warn("Mac audio write error: \(error.localizedDescription)")
+            }
         }
     }
 
@@ -292,7 +400,8 @@ extension AudioRecorder: AVCaptureAudioDataOutputSampleBufferDelegate {
             let ptr = format.isInterleaved ? ch[0] + c : ch[c]
             let stride = format.isInterleaved ? chs : 1
             out.withUnsafeMutableBufferPointer { o in
-                vDSP_vsma(ptr, stride, &scale, o.baseAddress!, 1, o.baseAddress!, 1, vDSP_Length(n))
+                guard let base = o.baseAddress else { return }
+                vDSP_vsma(ptr, stride, &scale, base, 1, base, 1, vDSP_Length(n))
             }
         }
         return out
@@ -311,7 +420,8 @@ extension AudioRecorder: AVCaptureAudioDataOutputSampleBufferDelegate {
             peaks[c] = max(peaks[c], m)
         }
         let now = CACurrentMediaTime()
-        let key = "\(Int(format.sampleRate)) Hz · \(n) ch"
+        let sr = format.sampleRate.isFinite ? Int(min(max(format.sampleRate, 0), 1e9)) : 0
+        let key = "\(sr) Hz · \(n) ch"
         if now - lastLevelPublish > 0.05 || key != lastFormatKey {
             lastLevelPublish = now
             let db = peaks.map { 20 * log10(max($0, 1e-6)) }

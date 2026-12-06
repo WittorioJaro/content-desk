@@ -384,6 +384,7 @@ name = "content-desk-app"
 version = "3.0.0"
 dependencies = [
  "anyhow",
+ "block2",
  "chrono",
  "notify",
  "objc2",

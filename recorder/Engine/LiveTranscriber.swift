@@ -25,8 +25,13 @@ final class LiveTranscriber: @unchecked Sendable {
     private var inputFormat: AVAudioFormat?
     private var resultsTask: Task<Void, Never>?
     private var sentFirst = false
+    private var droppedStreak = 0
+    private var degraded = false
     private let lock = NSLock()
     private var finished = false
+
+    /// Cap queued buffers so a stalled SpeechAnalyzer can never grow memory unboundedly.
+    private static let maxBufferedInputs = 256
 
     private init(engine: Engine, locale: Locale, module: any SpeechModule, format: AVAudioFormat) {
         self.engine = engine
@@ -34,7 +39,7 @@ final class LiveTranscriber: @unchecked Sendable {
         self.module = module
         self.format = format
         analyzer = SpeechAnalyzer(modules: [module], options: .init(priority: .userInitiated, modelRetention: .processLifetime))
-        (stream, continuation) = AsyncStream<AnalyzerInput>.makeStream(bufferingPolicy: .unbounded)
+        (stream, continuation) = AsyncStream<AnalyzerInput>.makeStream(bufferingPolicy: .bufferingNewest(Self.maxBufferedInputs))
     }
 
     // MARK: - Languages & models
@@ -143,35 +148,66 @@ final class LiveTranscriber: @unchecked Sendable {
         onVolatile?("")
     }
 
-    /// Feed mono audio positioned on the WAV timeline. Called on the recorder's queue.
+    /// Feed mono audio positioned on the WAV timeline. Called on the analysis queue.
     func append(_ mono: [Float], startFrame: Int64, sampleRate: Double) {
-        guard lock.withLock({ !finished }), !mono.isEmpty else { return }
+        guard lock.withLock({ !finished }), !mono.isEmpty,
+              sampleRate.isFinite, sampleRate > 0, format.sampleRate.isFinite, format.sampleRate > 0 else { return }
         if inputFormat?.sampleRate != sampleRate {
             inputFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate, channels: 1, interleaved: false)
             converter = inputFormat.flatMap { AVAudioConverter(from: $0, to: format) }
         }
-        guard let inputFormat, let converter,
-              let inBuf = AVAudioPCMBuffer(pcmFormat: inputFormat, frameCapacity: AVAudioFrameCount(mono.count)) else { return }
-        inBuf.frameLength = AVAudioFrameCount(mono.count)
-        mono.withUnsafeBufferPointer { src in inBuf.floatChannelData![0].update(from: src.baseAddress!, count: mono.count) }
+        guard let inputFormat, let converter else { return }
+        // Feed in <= 1 s chunks so AVAudioFrameCount (UInt32) can never overflow on a long gap.
+        let maxChunk = max(1, Int(min(sampleRate.rounded(), 96_000)))
         let ratio = format.sampleRate / sampleRate
-        let cap = AVAudioFrameCount(Double(mono.count) * ratio + 64)
-        guard let out = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: cap) else { return }
-        var given = false
-        var err: NSError?
-        converter.convert(to: out, error: &err) { _, status in
-            if given { status.pointee = .noDataNow; return nil }
-            given = true
-            status.pointee = .haveData
-            return inBuf
-        }
-        guard err == nil, out.frameLength > 0 else { return }
-        if !sentFirst {
-            sentFirst = true
-            // Anchor the analyzer's clock to the WAV timeline; later buffers are contiguous.
-            continuation.yield(AnalyzerInput(buffer: out, bufferStartTime: CMTime(value: startFrame, timescale: CMTimeScale(sampleRate))))
-        } else {
-            continuation.yield(AnalyzerInput(buffer: out))
+        let timescale = CMTimeScale(min(max(sampleRate.rounded(), 1), Double(Int32.max)))
+        var offset = 0
+        while offset < mono.count {
+            let count = min(maxChunk, mono.count - offset)
+            let capD = Double(count) * ratio + 64
+            guard capD.isFinite, capD >= 1, capD <= Double(AVAudioFrameCount.max),
+                  let inBuf = AVAudioPCMBuffer(pcmFormat: inputFormat, frameCapacity: AVAudioFrameCount(count)),
+                  let dst = inBuf.floatChannelData?[0],
+                  let out = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(capD)) else { return }
+            inBuf.frameLength = AVAudioFrameCount(count)
+            mono.withUnsafeBufferPointer { src in
+                guard let base = src.baseAddress else { return }
+                dst.update(from: base + offset, count: count)
+            }
+            var given = false
+            var err: NSError?
+            converter.convert(to: out, error: &err) { _, status in
+                if given { status.pointee = .noDataNow; return nil }
+                given = true
+                status.pointee = .haveData
+                return inBuf
+            }
+            if err == nil, out.frameLength > 0 {
+                // Every buffer carries its place on the audio timeline: if the bounded stream drops old buffers
+                // while the analyzer lags, later words still land at the right time (the editor cuts by them).
+                sentFirst = true
+                let input = AnalyzerInput(buffer: out, bufferStartTime: CMTime(value: startFrame + Int64(offset), timescale: timescale))
+                switch continuation.yield(input) {
+                case .enqueued(let remaining) where remaining == 0:
+                    droppedStreak += 1
+                    if droppedStreak == 50, !degraded {
+                        degraded = true
+                        onError?("Live transcription fell behind; some audio was skipped (recording unaffected).")
+                    }
+                case .dropped:
+                    if !degraded {
+                        degraded = true
+                        onError?("Live transcription fell behind; some audio was skipped (recording unaffected).")
+                    }
+                case .enqueued:
+                    droppedStreak = 0
+                case .terminated:
+                    return
+                @unknown default:
+                    break
+                }
+            }
+            offset += count
         }
     }
 

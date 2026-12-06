@@ -25,8 +25,10 @@ struct TimeRange: Codable, Equatable {
 
 struct SnapEvent: Codable, Equatable {
     var time: Double
-    var strength: Double   // dB above background in the 2 kHz+ band
-    var level: Double = 0  // peak level in the 2 kHz+ band, dBFS
+    var strength: Double   // dB the click rises in 5-10 ms (2.5 kHz+ band)
+    var level: Double = 0  // its level in that band, dB
+    /// Marked by hand (the Mark mistake button) instead of heard.
+    var manual: Bool? = nil
 }
 
 /// Everything captured live for one take, on the WAV timeline. Saved as `<id>_analysis.json`.
@@ -36,20 +38,65 @@ struct TakeAnalysisData: Codable {
     var duration: Double = 0
     var chunks: [RecognizedChunk] = []
     var speech: [TimeRange] = []   // raw voice activity (gaps < 0.25 s already merged)
-    var snaps: [SnapEvent] = []
+    var snaps: [SnapEvent] = []        // heard by the detector
     var transcriptionError: String?
+    /// Mistakes marked by hand (WAV time), and detected snaps the person said weren't one (within 0.2 s).
+    var manualSnaps: [Double]? = nil
+    var dismissedSnaps: [Double]? = nil
+
+    /// The mistake marks that count: detected ones not dismissed, plus the manual ones, in time order.
+    var effectiveSnaps: [SnapEvent] {
+        let gone = dismissedSnaps ?? []
+        let heard = snaps.filter { s in !gone.contains { abs($0 - s.time) < 0.2 } }
+        let hand = (manualSnaps ?? []).map { SnapEvent(time: $0, strength: 0, level: 0, manual: true) }
+        return (heard + hand).sorted { $0.time < $1.time }
+    }
+
+    /// Marks a mistake at `t`, or, if a mark is already within 0.3 s of it, removes that mark.
+    mutating func toggleMark(at t: Double) {
+        if let m = (manualSnaps ?? []).firstIndex(where: { abs($0 - t) < 0.3 }) { manualSnaps?.remove(at: m); return }
+        if let s = effectiveSnaps.first(where: { abs($0.time - t) < 0.3 && $0.manual != true }) {
+            dismissedSnaps = (dismissedSnaps ?? []) + [s.time]; return
+        }
+        if let d = (dismissedSnaps ?? []).firstIndex(where: { abs($0 - t) < 0.3 }) { dismissedSnaps?.remove(at: d); return }
+        manualSnaps = ((manualSnaps ?? []) + [t]).sorted()
+    }
 }
 
 // MARK: - Voice activity + finger-snap detector
 
+/// A 2nd-order (RBJ) filter section.
+private struct Biquad {
+    var b0 = 0.0, b1 = 0.0, b2 = 0.0, a1 = 0.0, a2 = 0.0
+    var x1 = 0.0, x2 = 0.0, y1 = 0.0, y2 = 0.0
+    init(highPass fc: Double, rate: Double) { self.init(fc, rate, high: true) }
+    init(lowPass fc: Double, rate: Double) { self.init(fc, rate, high: false) }
+    private init(_ fc: Double, _ rate: Double, high: Bool) {
+        let w0 = 2 * Double.pi * min(fc, rate * 0.45) / rate, q = 0.7071
+        let alpha = sin(w0) / (2 * q), cw = cos(w0), a0 = 1 + alpha
+        if high { b0 = (1 + cw) / 2 / a0; b1 = -(1 + cw) / a0; b2 = (1 + cw) / 2 / a0 }
+        else { b0 = (1 - cw) / 2 / a0; b1 = (1 - cw) / a0; b2 = (1 - cw) / 2 / a0 }
+        a1 = -2 * cw / a0; a2 = (1 - alpha) / a0
+    }
+    mutating func run(_ x: Double) -> Double {
+        let y = b0 * x + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
+        x2 = x1; x1 = x; y2 = y1; y1 = y
+        return y
+    }
+    mutating func reset() { x1 = 0; x2 = 0; y1 = 0; y2 = 0 }
+}
+
 /// Streaming detector. Feed mono audio; it reports speech regions and finger snaps.
 ///
-/// Snap = a very short, very bright transient: energy above 2 kHz jumps ≥ ~19 dB over the recent background
-/// within 5 ms, is mostly high-frequency, and is gone again (≥ 15 dB down) 40–100 ms later. Speech consonants
-/// fail at least one of those tests (too quiet relative to the speech around them, too dull, or too long).
+/// Snap = a click whose energy is mostly above 2.5 kHz, that rises ≥ 12 dB within 5–10 ms, has dropped ≥ 10 dB again
+/// 20–35 ms later, sits in one or two 2.5 ms blocks, and is about as loud in that band as the loudest speech
+/// (sibilants). A "sure" snap rises ≥ 25 dB and has some body below 2.5 kHz (a mouse click has nearly none).
+/// It doesn't need quiet around it, so "word, snap, word" said quickly is found too.
+/// Same method as the editor's offline detector (editor/lib/snaps.mjs), which was measured against the speaker's own
+/// finished edits; the audio is band-limited to 8 kHz so the numbers mean the same at any sample rate.
 final class SoundEventDetector {
     let sampleRate: Double
-    var snapSensitivity: Double { didSet { updateThresholds() } }
+    var snapSensitivity: Double
 
     private(set) var speech: [TimeRange] = []
     private(set) var openSpeechStart: Double?
@@ -58,9 +105,7 @@ final class SoundEventDetector {
     private(set) var currentSilence: Double = 0
     private(set) var processedSeconds: Double = 0
 
-    // filter state (RBJ biquad high-pass, 2 kHz)
-    private var b0 = 0.0, b1 = 0.0, b2 = 0.0, a1 = 0.0, a2 = 0.0
-    private var x1 = 0.0, x2 = 0.0, y1 = 0.0, y2 = 0.0
+    private var lp1: Biquad, lp2: Biquad, hp1: Biquad, hp2: Biquad
 
     private let blockSize: Int
     private var pending: [Float] = []
@@ -70,36 +115,25 @@ final class SoundEventDetector {
     private var historyBase = 0               // block index of hpDB[0]
     private var nextSnapCheck = 0
     private var lastSnapBlock = -10_000
+    /// Histogram of high-band block levels (0.25 dB bins from -140 dB): the loud end of speech, as the take goes.
+    private var hist = [Int](repeating: 0, count: 600)
+    private var histCount = 0
 
     // VAD (10 ms frames = 4 blocks)
     private var vadAcc = 0.0, vadCount = 0
     private var floorDB = -70.0
-    /// Loud end of recent speech (10 ms frames, dBFS); decays slowly. A snap must be about as loud as speech.
-    private var speechLevel = -30.0
     private var floorInit = false
     private var speechRun = 0, silenceRun = 0
     private var inSpeech = false
     private var speechStart = 0.0
     private var lastSpeechFrameEnd = 0.0
 
-    private var snapThreshold = 19.0
-    private var snapMinLevel = -42.0
-
     init(sampleRate: Double, snapSensitivity: Double = 0.5) {
         self.sampleRate = sampleRate
         self.snapSensitivity = snapSensitivity
         blockSize = max(32, Int(sampleRate * 0.0025))
-        let w0 = 2 * Double.pi * 2000 / sampleRate, q = 0.7071
-        let alpha = sin(w0) / (2 * q), cw = cos(w0), a0 = 1 + alpha
-        b0 = (1 + cw) / 2 / a0; b1 = -(1 + cw) / a0; b2 = (1 + cw) / 2 / a0
-        a1 = -2 * cw / a0; a2 = (1 - alpha) / a0
-        updateThresholds()
-    }
-
-    private func updateThresholds() {
-        let s = min(max(snapSensitivity, 0), 1)
-        snapThreshold = 26 - 14 * s        // 26 dB (strict) … 12 dB (sensitive)
-        snapMinLevel = -24 - 16 * s        // −24 dBFS … −40 dBFS in the 2 kHz+ band
+        lp1 = Biquad(lowPass: 8000, rate: sampleRate); lp2 = Biquad(lowPass: 8000, rate: sampleRate)
+        hp1 = Biquad(highPass: 2500, rate: sampleRate); hp2 = Biquad(highPass: 2500, rate: sampleRate)
     }
 
     func process(_ samples: [Float]) {
@@ -121,21 +155,32 @@ final class SoundEventDetector {
     }
 
     private func processBlock(_ buf: [Float], from start: Int) {
-        var full = 0.0, hp = 0.0
+        var full = 0.0, hp = 0.0, raw = 0.0
         for i in start..<(start + blockSize) {
-            let x = Double(buf[i])
-            let y = b0 * x + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
-            x2 = x1; x1 = x; y2 = y1; y1 = y
-            full += x * x
-            hp += y * y
+            // A glitched buffer (NaN/inf) must never reach the filters: their state would stay NaN for good.
+            let x = buf[i].isFinite ? Double(buf[i]) : 0
+            raw += x * x
+            let l = lp2.run(lp1.run(x))
+            let h = hp2.run(hp1.run(l))
+            full += l * l
+            hp += h * h
         }
-        full /= Double(blockSize); hp /= Double(blockSize)
-        hpDB.append(10 * log10(max(hp, 1e-12)))
+        full /= Double(blockSize); hp /= Double(blockSize); raw /= Double(blockSize)
+        if !hp.isFinite || !full.isFinite || !raw.isFinite {
+            // Filters blew up anyway: start them over and count this block as silence.
+            lp1.reset(); lp2.reset(); hp1.reset(); hp2.reset()
+            hp = 0; full = 0; raw = 0
+        }
+        let h = 10 * log10(max(hp, 1e-12))
+        hpDB.append(h)
         fullDB.append(10 * log10(max(full, 1e-12)))
+        // Clamp in Double before converting: Int() traps on anything out of range.
+        hist[Int(min(Double(hist.count - 1), max(0, (h + 140) * 4)))] += 1
+        histCount += 1
         blockIndex += 1
 
         // VAD on 10 ms frames
-        vadAcc += full; vadCount += 1
+        vadAcc += raw; vadCount += 1
         if vadCount == 4 {
             vad(10 * log10(max(vadAcc / 4, 1e-12)), endTime: Double(blockIndex * blockSize) / sampleRate)
             vadAcc = 0; vadCount = 0
@@ -158,7 +203,6 @@ final class SoundEventDetector {
         let threshold = max(floorDB + 10, -62)
         let isSpeech = db > threshold
         let frame = 0.01
-        speechLevel = isSpeech ? max(db, speechLevel - 0.005) : max(-40, speechLevel - 0.005)
         if isSpeech {
             speechRun += 1; silenceRun = 0
             if !inSpeech && speechRun >= 2 {
@@ -183,33 +227,41 @@ final class SoundEventDetector {
     private func hp(_ i: Int) -> Double? { let j = i - historyBase; return j >= 0 && j < hpDB.count ? hpDB[j] : nil }
     private func fb(_ i: Int) -> Double? { let j = i - historyBase; return j >= 0 && j < fullDB.count ? fullDB[j] : nil }
 
+    /// The 99.5th percentile of the high band so far: the loud end of the speaker's sibilants.
+    private func loudHigh() -> Double {
+        let target = Int(Double(histCount) * 0.995)
+        var acc = 0
+        for (i, n) in hist.enumerated() { acc += n; if acc > target { return Double(i) / 4 - 140 } }
+        return 0
+    }
+
     private func checkSnaps(upTo available: Int, final: Bool) {
-        let lookahead = 40   // 100 ms
+        let lookahead = 14   // 35 ms
+        let s = min(max(snapSensitivity, 0), 1)
+        let minStrength = -3 + (0.5 - s) * 12     // dB vs the loud end of speech: +3 strict … -9 sensitive
+        let minRise = 25 - (s - 0.5) * 10          // 30 strict … 20 sensitive
         while nextSnapCheck < available - (final ? 0 : lookahead) {
             let i = nextSnapCheck
             nextSnapCheck += 1
-            let relative = speechLevel - 16 + 8 * (1 - min(max(snapSensitivity, 0), 1))   // speech − 12 dB at default
-            guard i - lastSnapBlock > 120, let peak = hp(i), peak >= snapMinLevel, peak >= relative,
-                  let before = hp(i - 2), peak - before >= 10 else { continue }
-            // local maximum over the next 10 ms
+            guard i - lastSnapBlock > 60, let h = hp(i), histCount > 400 else { continue }   // one per 150 ms; ~1 s in
+            let loud = loudHigh()
+            guard h >= loud - 12 else { continue }
             var isMax = true
-            for k in 1...4 { if let v = hp(i + k), v > peak { isMax = false } }
-            guard isMax else { continue }
-            // background: mean power 20–150 ms before
-            var acc = 0.0, n = 0
-            for k in 8...60 { if let v = hp(i - k) { acc += pow(10, v / 10); n += 1 } }
-            guard n >= 20 else { continue }
-            let bg = 10 * log10(max(acc / Double(n), 1e-12))
-            let rise = peak - bg
-            guard rise >= snapThreshold else { continue }
-            // bright: most of the energy is above 2 kHz
-            guard let full = fb(i), peak - full >= -5 else { continue }
-            // short: gone 40–100 ms later
-            var tail = -200.0
-            for k in 16...lookahead { if let v = hp(i + k) { tail = max(tail, v) } }
-            guard peak - tail >= 15 else { continue }
+            for k in -4...4 where k != 0 { if let v = hp(i + k), v > h { isMax = false; break } }
+            guard isMax, let b3 = hp(i - 3), let b4 = hp(i - 4) else { continue }
+            let rise = h - max(b3, b4)
+            var after = -200.0
+            for k in 8...14 { if let v = hp(i + k) { after = max(after, v) } }
+            let decay = h - after
+            guard let f = fb(i) else { continue }
+            let bright = h - f
+            var sum = 0.0
+            for k in -3...3 { if let v = hp(i + k) { sum += pow(10, v / 10) } }
+            let conc = h - 10 * log10(max(sum, 1e-12))
+            let strength = h - loud
+            guard rise >= minRise, decay >= 10, bright >= -6, bright <= -1, conc >= -4, strength >= minStrength else { continue }
             lastSnapBlock = i
-            snaps.append(SnapEvent(time: Double(i * blockSize) / sampleRate, strength: rise, level: peak))
+            snaps.append(SnapEvent(time: (Double(i) + 0.5) * Double(blockSize) / sampleRate, strength: rise, level: h))
         }
     }
 }
@@ -231,23 +283,91 @@ struct TranscriptSegment: Identifiable, Equatable {
 }
 
 enum Segmenter {
+    /// First index in sorted `snaps` with `time >= target` (or `> target` when `strict`).
+    private static func snapLowerBound(_ snaps: [SnapEvent], _ target: Double, strict: Bool = false) -> Int {
+        var lo = 0, hi = snaps.count
+        while lo < hi {
+            let mid = (lo + hi) >> 1
+            if strict ? (snaps[mid].time <= target) : (snaps[mid].time < target) { lo = mid + 1 } else { hi = mid }
+        }
+        return lo
+    }
+
+    private static func hasSnap(_ snaps: [SnapEvent], from lo: Double, to hi: Double, open: Bool = false) -> Bool {
+        let i = snapLowerBound(snaps, lo, strict: open)
+        guard i < snaps.count else { return false }
+        return open ? (snaps[i].time < hi) : (snaps[i].time <= hi)
+    }
+
+    private static func firstSnap(_ snaps: [SnapEvent], from lo: Double, below hi: Double) -> SnapEvent? {
+        let i = snapLowerBound(snaps, lo, strict: false)
+        return (i < snaps.count && snaps[i].time < hi) ? snaps[i] : nil
+    }
+
     /// Splits the take into segments at pauses ≥ `minPause` and at finger snaps, and attaches the words.
+    /// Runs in O((W + R + S) log(R + S)) via sorted sweeps so multi-hour takes stay fast.
     static func segments(_ d: TakeAnalysisData, openSpeechStart: Double? = nil, now: Double? = nil, minPause: Double) -> [TranscriptSegment] {
+        let snaps = d.effectiveSnaps
         var regions = d.speech
         if let s = openSpeechStart, let now { regions.append(TimeRange(start: s, end: now)) }
         // A snap itself registers as a tiny burst of "speech": drop such regions.
-        regions.removeAll { r in r.duration < 0.3 && d.snaps.contains { $0.time >= r.start - 0.05 && $0.time <= r.end + 0.05 } }
-        // Words outside any voice region (e.g. very quiet speech) still need a home.
-        for w in d.chunks.flatMap(\.words) where !regions.contains(where: { w.start < $0.end + 0.2 && w.end > $0.start - 0.2 }) {
-            regions.append(TimeRange(start: w.start, end: w.end))
-        }
+        regions.removeAll { r in r.duration < 0.3 && hasSnap(snaps, from: r.start - 0.05, to: r.end + 0.05) }
         regions.sort { $0.start < $1.start }
+
+        // Disjoint union of existing regions so each word's coverage check is O(log R) instead of O(R).
+        var cov: [TimeRange] = []
+        cov.reserveCapacity(regions.count)
+        for r in regions {
+            if let last = cov.last, r.start <= last.end {
+                if r.end > last.end { cov[cov.count - 1].end = r.end }
+            } else {
+                cov.append(r)
+            }
+        }
+        func coveredByCov(_ w: TranscriptWord) -> Bool {
+            let limit = w.end + 0.2
+            var lo = 0, hi = cov.count
+            while lo < hi {
+                let mid = (lo + hi) >> 1
+                if cov[mid].start < limit { lo = mid + 1 } else { hi = mid }
+            }
+            return lo > 0 && cov[lo - 1].end > w.start - 0.2
+        }
+
+        // Words outside any voice region (e.g. very quiet speech) still need a home.
+        let words = d.chunks.flatMap(\.words)
+        var added: [TimeRange] = []
+        var addedSorted = true
+        var lastAddedStart = -Double.infinity
+        var addedMaxEnd = -Double.infinity
+        for w in words {
+            if coveredByCov(w) { continue }
+            let coveredByAdded: Bool
+            if added.isEmpty {
+                coveredByAdded = false
+            } else if addedSorted && w.start >= lastAddedStart && w.end >= w.start {
+                coveredByAdded = w.start < addedMaxEnd + 0.2
+            } else {
+                coveredByAdded = added.contains { w.start < $0.end + 0.2 && w.end > $0.start - 0.2 }
+            }
+            if !coveredByAdded {
+                if w.start < lastAddedStart { addedSorted = false }
+                lastAddedStart = max(lastAddedStart, w.start)
+                addedMaxEnd = max(addedMaxEnd, w.end)
+                added.append(TimeRange(start: w.start, end: w.end))
+            }
+        }
+        if !added.isEmpty {
+            regions.append(contentsOf: added)
+            regions.sort { $0.start < $1.start }
+        }
 
         // Merge regions separated by less than minPause, unless a snap sits in between.
         var merged: [TimeRange] = []
+        merged.reserveCapacity(regions.count)
         for r in regions {
             if var last = merged.last, r.start - last.end < minPause,
-               !d.snaps.contains(where: { $0.time > last.end - 0.05 && $0.time < r.start + 0.05 }) {
+               !hasSnap(snaps, from: last.end - 0.05, to: r.start + 0.05, open: true) {
                 last.end = max(last.end, r.end)
                 merged[merged.count - 1] = last
             } else {
@@ -257,29 +377,85 @@ enum Segmenter {
 
         // A snap in the middle of talking still ends the segment there.
         var split: [TimeRange] = []
+        split.reserveCapacity(merged.count)
         for r in merged {
             var cur = r
-            for snap in d.snaps.sorted(by: { $0.time < $1.time }) where snap.time > cur.start + 0.3 && snap.time < cur.end - 0.3 {
-                split.append(TimeRange(start: cur.start, end: snap.time - 0.02))
-                cur.start = snap.time + 0.12
+            var si = snapLowerBound(snaps, cur.start + 0.3, strict: true)
+            while si < snaps.count {
+                let snap = snaps[si]
+                if snap.time >= cur.end - 0.3 { break }
+                if snap.time > cur.start + 0.3 {
+                    split.append(TimeRange(start: cur.start, end: snap.time - 0.02))
+                    cur.start = snap.time + 0.12
+                }
+                si += 1
             }
             split.append(cur)
         }
         merged = split
+        guard !merged.isEmpty else { return [] }
 
-        let words = d.chunks.flatMap(\.words)
         let wordless = d.chunks.filter { $0.words.isEmpty }
+        var mids: [Double] = []
+        mids.reserveCapacity(max(0, merged.count - 1))
+        var monotonic = true
+        for i in 0..<(merged.count - 1) {
+            let m = (merged[i].end + merged[i + 1].start) / 2
+            if let prev = mids.last, m < prev { monotonic = false }
+            mids.append(m)
+        }
+
+        var bucketWords = [[TranscriptWord]](repeating: [], count: merged.count)
+        var bucketWordless = [[RecognizedChunk]](repeating: [], count: merged.count)
+        if monotonic {
+            @inline(__always)
+            func bucket(for mid: Double, cursor: inout Int, prev: inout Double) -> Int {
+                if mid >= prev {
+                    while cursor < mids.count && mids[cursor] <= mid { cursor += 1 }
+                } else {
+                    var lo = 0, hi = mids.count
+                    while lo < hi {
+                        let c = (lo + hi) >> 1
+                        if mids[c] <= mid { lo = c + 1 } else { hi = c }
+                    }
+                    cursor = lo
+                }
+                prev = mid
+                return cursor
+            }
+            var wi = 0, prevW = -Double.infinity
+            for w in words {
+                let m = (w.start + w.end) / 2
+                guard m.isFinite else { continue }
+                bucketWords[bucket(for: m, cursor: &wi, prev: &prevW)].append(w)
+            }
+            var ci = 0, prevC = -Double.infinity
+            for ch in wordless {
+                let m = (ch.start + ch.end) / 2
+                guard m.isFinite else { continue }
+                bucketWordless[bucket(for: m, cursor: &ci, prev: &prevC)].append(ch)
+            }
+        } else {
+            for (i, r) in merged.enumerated() {
+                let lo = i > 0 ? (merged[i - 1].end + r.start) / 2 : -Double.infinity
+                let hi = i + 1 < merged.count ? (r.end + merged[i + 1].start) / 2 : Double.infinity
+                bucketWords[i] = words.filter { let m = ($0.start + $0.end) / 2; return m >= lo && m < hi }
+                if bucketWords[i].isEmpty {
+                    bucketWordless[i] = wordless.filter { let m = ($0.start + $0.end) / 2; return m >= lo && m < hi }
+                }
+            }
+        }
+
         var out: [TranscriptSegment] = []
+        out.reserveCapacity(merged.count)
         for (i, r) in merged.enumerated() {
-            let lo = i > 0 ? (merged[i - 1].end + r.start) / 2 : -Double.infinity
-            let hi = i + 1 < merged.count ? (r.end + merged[i + 1].start) / 2 : Double.infinity
-            let ws = words.filter { let m = ($0.start + $0.end) / 2; return m >= lo && m < hi }
+            let ws = bucketWords[i]
             var text = join(ws.map(\.text))
             if ws.isEmpty {
-                text = wordless.filter { let m = ($0.start + $0.end) / 2; return m >= lo && m < hi }.map(\.text).joined(separator: " ")
+                text = bucketWordless[i].map(\.text).joined(separator: " ")
             }
             let nextStart = i + 1 < merged.count ? merged[i + 1].start : Double.infinity
-            let snap = d.snaps.first { $0.time >= r.end - 0.05 && $0.time < nextStart }
+            let snap = firstSnap(snaps, from: r.end - 0.05, below: nextStart)
             // Cover every word assigned to the segment, without running into the neighbours.
             var start = r.start, end = r.end
             if let first = ws.first { start = max(min(start, first.start), i > 0 ? merged[i - 1].end : 0) }
@@ -306,11 +482,12 @@ enum Segmenter {
         func tokens(_ t: String) -> [String] {
             t.lowercased().components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }
         }
+        let prefixes = segs.map { Array(tokens($0.text).prefix(8)) }
         for i in segs.indices {
-            let a = Array(tokens(segs[i].text).prefix(8))
+            let a = prefixes[i]
             guard a.count >= 3 else { continue }
             for j in stride(from: i - 1, through: max(0, i - 3), by: -1) {
-                let b = Array(tokens(segs[j].text).prefix(8))
+                let b = prefixes[j]
                 guard b.count >= 3 else { continue }
                 let n = min(a.count, b.count)
                 if Double(lcs(Array(a.prefix(n)), Array(b.prefix(n)))) / Double(n) >= 0.7 {
@@ -342,7 +519,12 @@ struct TranscriptMapping {
     var offset: Double
     var drift: Double
     var videoDuration: Double
-    func video(_ t: Double) -> Double { (t - offset) / (1 + drift) }
+    func video(_ t: Double) -> Double {
+        let denom = 1 + drift
+        guard t.isFinite, offset.isFinite, denom.isFinite, abs(denom) > 1e-9 else { return 0 }
+        let v = (t - offset) / denom
+        return v.isFinite ? v : 0
+    }
     static let identity = TranscriptMapping(offset: 0, drift: 0, videoDuration: .infinity)
 }
 
@@ -367,6 +549,9 @@ enum TranscriptExport {
         var minPause: Double
         var segments: [FileSegment]
         var snaps: [Double]
+        /// Of `snaps`, the ones marked by hand; and detected snaps the speaker said weren't a mistake.
+        var manualSnaps: [Double]?
+        var dismissedSnaps: [Double]?
         var note: String?
     }
 
@@ -383,10 +568,13 @@ enum TranscriptExport {
                                snapAfter: s.snapAfter.map { v($0.time) }, retakeOf: s.retakeOf,
                                words: s.words.map { TranscriptWord(start: v($0.start), end: v($0.end), text: $0.text.trimmingCharacters(in: .whitespaces), confidence: $0.confidence) })
         }
-        let snaps = data.snaps.map { v($0.time) }.filter { $0 >= 0 && $0 <= dur }
+        let inside = { (t: Double) in t >= 0 && t <= dur }
+        let snaps = data.effectiveSnaps.map { v($0.time) }.filter(inside)
+        let manual = (data.manualSnaps ?? []).map(v).filter(inside), dismissed = (data.dismissedSnaps ?? []).map(v).filter(inside)
         let file = File(take: takeID, video: videoName, language: data.language, engine: data.engine,
                         videoDuration: dur.isFinite ? dur : data.duration, minPause: minPause,
-                        segments: fileSegs, snaps: snaps, note: data.transcriptionError)
+                        segments: fileSegs, snaps: snaps, manualSnaps: manual.isEmpty ? nil : manual,
+                        dismissedSnaps: dismissed.isEmpty ? nil : dismissed, note: data.transcriptionError)
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         try enc.encode(file).write(to: folder.appendingPathComponent("\(takeID)_transcript.json"))
@@ -395,8 +583,9 @@ enum TranscriptExport {
     }
 
     static func tc(_ t: Double, ms: Bool = true) -> String {
-        let total = max(0, t)
-        let h = Int(total) / 3600, m = (Int(total) / 60) % 60, s = Int(total) % 60
+        let total = t.isFinite ? min(max(0, t), 1e9) : 0
+        let whole = Int(total)
+        let h = whole / 3600, m = (whole / 60) % 60, s = whole % 60
         let f = Int(((total - floor(total)) * 1000).rounded()) % 1000
         return ms ? String(format: "%02d:%02d:%02d.%03d", h, m, s, f) : String(format: "%02d:%02d:%02d", h, m, s)
     }
@@ -409,7 +598,7 @@ enum TranscriptExport {
         - Video: `\(f.video)` · \(tc(f.videoDuration)) · language: \(f.language)
         - Times are from the first video frame (HH:MM:SS.mmm).
         - Segments are split at pauses ≥ \(String(format: "%.1f", f.minPause)) s and at finger snaps.
-        - ✂ **SNAP** = the speaker snapped to mark the preceding segment as a mistake.
+        - ✂ **MISTAKE** = the speaker snapped (or pressed Mark mistake) to mark the preceding segment as a mistake.
         - ↺ **retake of #n** = this segment restarts segment n (the earlier one is usually the bad one).
 
         """
@@ -418,7 +607,7 @@ enum TranscriptExport {
             if s.pauseBefore >= 1.5, s.id > 1 { md += " · after \(String(format: "%.1f", s.pauseBefore)) s pause" }
             if let r = s.retakeOf { md += " · ↺ retake of #\(r)" }
             md += "\n\(s.text.isEmpty ? "_(no words recognised)_" : s.text)\n"
-            if let snap = s.snapAfter { md += "\n✂ **SNAP** at `\(tc(snap))`\n" }
+            if let snap = s.snapAfter { md += "\n✂ **MISTAKE** (\(f.manualSnaps?.contains(snap) == true ? "marked by hand" : "snap")) at `\(tc(snap))`\n" }
         }
         let attached = Set(f.segments.compactMap(\.snapAfter))
         let loose = f.snaps.filter { !attached.contains($0) }

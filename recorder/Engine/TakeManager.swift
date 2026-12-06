@@ -42,7 +42,10 @@ final class TakeManager: ObservableObject {
     private var analysis: [String: Task<TakeAnalysisData?, Never>] = [:]
     private var clockOffsetAtStart: [String: Double] = [:]
     private var finishing: Set<String> = []   // takes whose wrap-up has begun (finish can be triggered twice)
+    private var adoptedTakes: Set<String> = []
     private var activity: NSObjectProtocol?
+    private var checkpointTimer: Timer?
+    private static let analysisIO = DispatchQueue(label: "tether.analysis.io", qos: .utility)
 
     init(link: PhoneLink, audio: AudioRecorder, transcripts: TranscriptCenter) {
         self.link = link
@@ -52,6 +55,17 @@ final class TakeManager: ObservableObject {
         keepScratch = d.object(forKey: "keepScratch") as? Bool ?? true
         deleteFromPhone = d.object(forKey: "deleteFromPhone") as? Bool ?? false
         link.onEvent = { [weak self] in self?.handle($0) }
+        audio.onWarning = { [weak self] msg in
+            guard let self else { return }
+            self.link.lastMessage = msg
+            if let t = self.activeTake {
+                self.update(t.id) { take in
+                    if !take.detail.contains(msg) {
+                        take.detail = take.detail.isEmpty ? msg : "\(take.detail) · \(msg)"
+                    }
+                }
+            }
+        }
     }
 
     // MARK: - Projects
@@ -61,6 +75,21 @@ final class TakeManager: ObservableObject {
     func setProject(_ root: URL?) {
         guard root?.standardizedFileURL != projectRoot?.standardizedFileURL else { return }
         projectRoot = root
+        // If an in-progress phone take was adopted before the project arrived, move its folder into this project.
+        if let root {
+            let targetRecordings = root.appendingPathComponent("Recordings")
+            let unsortedPrefix = Self.unsorted.appendingPathComponent("Recordings").standardizedFileURL.path + "/"
+            for i in takes.indices where adoptedTakes.contains(takes[i].id) && takes[i].status.isActive && !audio.isRecording {
+                let old = takes[i].folder
+                guard old.standardizedFileURL.path.hasPrefix(unsortedPrefix) else { continue }
+                let dest = targetRecordings.appendingPathComponent(takes[i].id)
+                try? FileManager.default.createDirectory(at: dest, withIntermediateDirectories: true)
+                takes[i].folder = dest
+                if (try? FileManager.default.contentsOfDirectory(atPath: old.path))?.isEmpty == true {
+                    try? FileManager.default.removeItem(at: old)
+                }
+            }
+        }
         loadDiskTakes()
         if !transcripts.isLive { showLatestTranscript() }
     }
@@ -82,6 +111,29 @@ final class TakeManager: ObservableObject {
         guard !transcripts.isLive, let t = takes.first(where: { $0.id == id }),
               let data = Self.loadAnalysis(folder: t.folder, id: id) else { return }
         transcripts.show(id, data)
+    }
+
+    /// Mark mistake / not a mistake: live at the current moment (or `t`), or on the take whose transcript is shown,
+    /// which is saved and its transcript files written again so the editing agent sees the change.
+    func toggleMark(at t: Double?) {
+        if transcripts.isLive {
+            transcripts.toggleMark(at: t)
+            if let id = transcripts.takeID, let take = takes.first(where: { $0.id == id }) {
+                checkpointAnalysis(takeID: id, folder: take.folder)
+            }
+            return
+        }
+        guard let t, let id = transcripts.takeID, let take = takes.first(where: { $0.id == id }) else { return }
+        transcripts.toggleMark(at: t)
+        let data = transcripts.data
+        Self.saveAnalysis(data, folder: take.folder, id: id)
+        let folder = take.folder, output = folder.appendingPathComponent("\(id).mov"), minPause = transcripts.minPause
+        guard let raw = try? Data(contentsOf: folder.appendingPathComponent("\(id)_sync.json")),
+              let report = try? JSONDecoder().decode(SyncEngine.Report.self, from: raw), report.method != "none",
+              FileManager.default.fileExists(atPath: output.path) else { return }   // still syncing: the export reads the saved file
+        let mapping = TranscriptMapping(offset: report.offsetSeconds, drift: report.driftPPM / 1e6, videoDuration: report.videoDuration)
+        do { try TranscriptExport.write(data: data, takeID: id, videoName: output.lastPathComponent, folder: folder, mapping: mapping, minPause: minPause) }
+        catch { rlog("transcript for \(id) not rewritten: \(error.localizedDescription)") }
     }
 
     /// Rebuilds the take list from the project folder (keeping takes that are still in flight).
@@ -158,7 +210,8 @@ final class TakeManager: ObservableObject {
         }
         if audio.isRunning {
             audio.setTap(transcripts.begin(takeID: id))
-            audio.start(url: take.folder.appendingPathComponent("\(id)_audio.wav"))
+            audio.start(url: take.folder.appendingPathComponent("\(id)_audio.caf"))
+            startCheckpointTimer()
         } else {
             take.detail = "No Mac audio input — recording video + iPhone mic only"
         }
@@ -169,6 +222,7 @@ final class TakeManager: ObservableObject {
         // If the phone never confirms, don't leave the Mac recording forever.
         DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in
             guard let self, let t = self.takes.first(where: { $0.id == id }), t.status == .starting else { return }
+            self.stopCheckpointTimer()
             self.audio.stop { _ in self.audio.applyRunning() }
             self.audio.setTap(nil)
             Task { _ = await self.transcripts.end() }
@@ -181,6 +235,38 @@ final class TakeManager: ObservableObject {
         link.send(.stopRecording)
         if let t = activeTake, t.status == .recording {
             update(t.id) { $0.status = .finishing }
+        }
+    }
+
+    /// Ends the active take on the Mac side without the iPhone's confirmation (it never came, e.g. the link is
+    /// gone): closes the audio file and saves the transcript, so everything the Mac recorded is kept. The video
+    /// stays on the iPhone (import it from there).
+    func abandonActive(reason: String) {
+        guard let t = activeTake, finishing.insert(t.id).inserted else { return }
+        stopCheckpointTimer()
+        let id = t.id, folder = t.folder
+        update(id) { $0.status = .finishing }
+        audio.stop { info in
+            if let info { self.update(id) { $0.audio = info } }
+            self.audio.setTap(nil)
+            if info != nil && self.transcripts.takeID == id {
+                let center = self.transcripts
+                self.analysis[id] = Task { @MainActor in
+                    let data = await center.end()
+                    Self.saveAnalysis(data, folder: folder, id: id)
+                    return data
+                }
+            }
+            self.update(id) { $0.status = .failed("\(reason). The video is still on the iPhone.") }
+            self.updateActivity()
+        }
+    }
+
+    /// Waits for transcripts still being saved (so exiting right after doesn't lose them).
+    func flushAnalyses() async {
+        for t in analysis.values { _ = await t.value }
+        await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+            Self.analysisIO.async { c.resume() }
         }
     }
 
@@ -228,7 +314,8 @@ final class TakeManager: ObservableObject {
                 try? FileManager.default.createDirectory(at: take.folder, withIntermediateDirectories: true)
                 if audio.isRunning {
                     audio.setTap(transcripts.begin(takeID: takeId))
-                    audio.start(url: take.folder.appendingPathComponent("\(takeId)_audio.wav"))
+                    audio.start(url: take.folder.appendingPathComponent("\(takeId)_audio.caf"))
+                    startCheckpointTimer()
                 }
                 take.detail = "Started from iPhone"
                 takes.insert(take, at: 0)
@@ -249,17 +336,49 @@ final class TakeManager: ObservableObject {
         }
     }
 
-    /// Called when the phone reports state; recovers if a "finished" event was lost during a disconnect.
+    /// Called when the phone reports state: adopts an in-progress phone take after an engine restart,
+    /// and recovers if a "finished" event was lost during a disconnect.
     func phoneStateChanged(_ state: PhoneState?) {
-        guard let state, !state.isRecording, let t = activeTake,
+        guard let state else { return }
+        if state.isRecording, let id = state.recordingTakeId, !id.isEmpty {
+            adoptIfNeeded(takeId: id)
+            return
+        }
+        guard !state.isRecording, let t = activeTake,
               t.status == .recording || t.status == .finishing,
               state.lastFinishedTakeId == t.id else { return }
         finish(takeId: t.id, file: t.phoneFile ?? "\(t.id).mov", size: 0, error: nil)
     }
 
+    /// Adopts a recording already rolling on the iPhone (e.g. after the Mac engine restarted mid-take)
+    /// so stop → download → sync still run normally.
+    private func adoptIfNeeded(takeId id: String) {
+        let note = "Reconnected to recording in progress (Mac audio may be missing)"
+        if let i = takes.firstIndex(where: { $0.id == id }) {
+            guard !takes[i].status.isBusy && takes[i].status != .done else { return }
+            adoptedTakes.insert(id)
+            takes[i].status = .recording
+            takes[i].phoneFile = takes[i].phoneFile ?? "\(id).mov"
+            takes[i].detail = note
+            updateActivity()
+            return
+        }
+        adoptedTakes.insert(id)
+        let folder = outputRoot.appendingPathComponent(id)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        var take = Take(id: id, folder: folder)
+        take.started = Self.date(fromStamp: id) ?? Date()
+        take.status = .recording
+        take.phoneFile = "\(id).mov"
+        take.detail = note
+        takes.insert(take, at: 0)
+        updateActivity()
+    }
+
     private func finish(takeId: String, file: String, size: Int64, error: String?) {
         guard let t = takes.first(where: { $0.id == takeId }), t.status.isActive,
               finishing.insert(takeId).inserted else { return }
+        stopCheckpointTimer()
         update(takeId) { $0.status = .finishing }
         if !file.isEmpty { update(takeId) { $0.phoneFile = file } }
         // Keep the Mac audio rolling a moment longer than the video so the tail is covered.
@@ -312,15 +431,19 @@ final class TakeManager: ObservableObject {
         guard let t = takes.first(where: { $0.id == id }) else { return }
         let video = t.folder.appendingPathComponent("\(id)_iphone.mov")
         let output = t.folder.appendingPathComponent("\(id).mov")
-        let aligned = t.folder.appendingPathComponent("\(id)_audio_synced.wav")
-        // Where in the WAV the first video frame falls, according to the USB clock sync.
+        let aligned = t.folder.appendingPathComponent("\(id)_audio_synced.caf")
+        // Where in the audio file the first video frame falls, according to the USB clock sync.
         var hint: Double?
         if let ph = t.phoneStartPhoneHost, let off = clockOffsetAtStart[id] ?? link.clockOffset, let a = t.audio {
             hint = (ph - off) - a.startHost
         }
-        // Fall back to the WAV on disk if the take info was lost (e.g. "Resync" on an older take).
+        // Fall back to the audio on disk if the take info was lost (e.g. "Resync" or restart mid-take).
+        let caf = t.folder.appendingPathComponent("\(id)_audio.caf")
         let wav = t.folder.appendingPathComponent("\(id)_audio.wav")
-        let audioURL = t.audio?.url ?? (FileManager.default.fileExists(atPath: wav.path) ? wav : nil)
+        let diskAudio = FileManager.default.fileExists(atPath: caf.path) ? caf
+                      : (FileManager.default.fileExists(atPath: wav.path) ? wav : nil)
+        let audioURL = t.audio?.url ?? diskAudio
+        let adopted = adoptedTakes.contains(id)
         let keep = keepScratch
         update(id) { $0.status = .syncing; $0.detail = "Syncing…" }
         updateActivity()
@@ -331,18 +454,25 @@ final class TakeManager: ObservableObject {
                     outputURL: output, alignedAudioURL: aligned,
                     progress: { msg in DispatchQueue.main.async { self.update(id) { $0.detail = msg } } })
                 var detail = report.summary
+                if adopted && audioURL == nil {
+                    detail += " · reconnected mid-take (Mac audio missing)"
+                }
                 if let gaps = t.audio?.gapCount, gaps > 0 {
                     detail += String(format: " · ⚠︎ %d audio dropout(s) on Mac, %.2f s filled with silence",
                                      gaps, t.audio?.gapSeconds ?? 0)
+                }
+                if let errs = t.audio?.writeErrors, errs > 0 {
+                    detail += " · ⚠︎ \(errs) Mac audio write error(s)"
                 }
                 if !report.warnings.isEmpty { detail += " · " + report.warnings.joined(separator: " ") }
                 if let data = try? JSONEncoder().encode(report) {
                     try? data.write(to: t.folder.appendingPathComponent("\(id)_sync.json"))
                 }
                 // Transcript + markers, mapped from the Mac-audio timeline onto the final video.
+                // The saved file wins: marks changed by hand after the take ended are saved there.
                 let pending = await MainActor.run { self.analysis[id] }
-                var analysisData = await pending?.value
-                if analysisData == nil { analysisData = Self.loadAnalysis(folder: t.folder, id: id) }
+                let fromRecording = await pending?.value
+                let analysisData = Self.loadAnalysis(folder: t.folder, id: id) ?? fromRecording
                 if let a = analysisData, report.method != "none" {
                     let mapping = TranscriptMapping(offset: report.offsetSeconds, drift: report.driftPPM / 1e6,
                                                     videoDuration: report.videoDuration)
@@ -351,7 +481,8 @@ final class TakeManager: ObservableObject {
                         try TranscriptExport.write(data: a, takeID: id, videoName: output.lastPathComponent, folder: t.folder,
                                                    mapping: mapping, minPause: minPause)
                         let words = a.chunks.reduce(0) { $0 + $1.words.count }
-                        detail += " · transcript: \(words) words, \(a.snaps.count) snap\(a.snaps.count == 1 ? "" : "s")"
+                        let marks = a.effectiveSnaps.count
+                        detail += " · transcript: \(words) words, \(marks) mistake\(marks == 1 ? "" : "s") marked"
                     } catch {
                         detail += " · transcript not written: \(error.localizedDescription)"
                     }
@@ -371,10 +502,40 @@ final class TakeManager: ObservableObject {
 
     // MARK: - Helpers
 
-    static func saveAnalysis(_ data: TakeAnalysisData, folder: URL, id: String) {
+    private func startCheckpointTimer() {
+        stopCheckpointTimer()
+        checkpointTimer = Timer.scheduledTimer(withTimeInterval: 20, repeats: true) { [weak self] _ in
+            guard let self, self.transcripts.isLive,
+                  let id = self.transcripts.takeID,
+                  let take = self.takes.first(where: { $0.id == id }) else {
+                self?.stopCheckpointTimer()
+                return
+            }
+            self.checkpointAnalysis(takeID: id, folder: take.folder)
+        }
+    }
+
+    private func stopCheckpointTimer() {
+        checkpointTimer?.invalidate()
+        checkpointTimer = nil
+    }
+
+    /// Periodic / post-mark atomic checkpoint while recording so an engine crash keeps live transcript and marks.
+    private func checkpointAnalysis(takeID: String, folder: URL) {
+        var snap = transcripts.data
+        snap.duration = max(snap.duration, transcripts.position)
+        Self.analysisIO.async { Self.writeAnalysisAtomic(snap, folder: folder, id: takeID) }
+    }
+
+    private static func writeAnalysisAtomic(_ data: TakeAnalysisData, folder: URL, id: String) {
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-        try? enc.encode(data).write(to: folder.appendingPathComponent("\(id)_analysis.json"))
+        try? enc.encode(data).write(to: folder.appendingPathComponent("\(id)_analysis.json"), options: .atomic)
+    }
+
+    static func saveAnalysis(_ data: TakeAnalysisData, folder: URL, id: String) {
+        // Serialized on analysisIO so the final save always runs after any queued live checkpoint.
+        analysisIO.sync { writeAnalysisAtomic(data, folder: folder, id: id) }
     }
 
     static func loadAnalysis(folder: URL, id: String) -> TakeAnalysisData? {

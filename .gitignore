@@ -10,3 +10,6 @@ recorder/.build/
 !recorder/iOS/Assets.xcassets/**/*.png
 recorder/TetherCam.xcodeproj/xcuserdata/
 recorder/TetherCam.xcodeproj/project.xcworkspace/xcuserdata/
+
+# The Edit step toolkit's packages (npm install in editor/)
+editor/node_modules/

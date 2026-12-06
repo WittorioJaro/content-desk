@@ -18,6 +18,10 @@ cargo build --release -p content-desk-app -p wd-core
 (cd ../recorder && swift build -c release --product content-desk-recorder 2>&1 | grep -E "error|warning: unre|Compiling|Build" || true)
 recorder="../recorder/.build/release/content-desk-recorder"
 [ -x "$recorder" ] || { echo "The recorder didn't build (cd recorder && swift build -c release)" >&2; exit 1; }
+# The Edit step's toolkit runs from the checkout (editor/, Node); make sure its packages are there.
+if command -v npm >/dev/null && [ ! -d ../editor/node_modules/@napi-rs/canvas ]; then
+  (cd ../editor && npm install --no-audit --no-fund --silent) || echo "warning: npm install in editor/ failed; the Edit step won't run" >&2
+fi
 
 name="Content Desk"
 app="target/bundle/$name.app"

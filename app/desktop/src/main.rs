@@ -1,7 +1,8 @@
 //! Content Desk: the desktop shell, on Tauri.
 //!
 //! Each piece is a *project* that goes through three steps: Write (the writing desk: article, YouTube script,
-//! covers), Record (an iPhone over USB plus your mic on this Mac, see recorder.rs) and, later, Edit & export.
+//! covers), Record (an iPhone over USB plus your mic on this Mac, see recorder.rs) and Edit & export (an editing agent
+//! plus a small editor, see editjob.rs).
 //! Every project has its own folder on this Mac (wd_core::projects).
 //!
 //! The window is HTML/CSS/JS (ui/), running in the system WebKit view (no bundled browser). Everything else (state, saving, sync, inbox, covers, agent bridge) is Rust, in
@@ -9,6 +10,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod editjob;
 mod harness;
 mod macos;
 mod recorder;
@@ -31,6 +33,7 @@ use wd_core::spark::{self, Rating, Status as SparkStatus};
 use wd_core::projects::{self, Projects};
 use wd_core::{bridge, doc, store, tools};
 use recorder::Recorder;
+use editjob::EditJobs;
 
 const SAVE_DELAY: Duration = Duration::from_millis(250);
 const SYNC_DEBOUNCE: Duration = Duration::from_secs(3);
@@ -61,10 +64,17 @@ pub struct Core {
     icon: PathBuf,
     projects: Mutex<Projects>,
     recorder: Arc<Recorder>,
+    edit: Arc<EditJobs>,
+    quit_warned: AtomicBool,
     touched: Mutex<HashMap<String, u64>>,
 }
 
 type C = Arc<Core>;
+
+/// Locks a Mutex, recovering from poisoning so a panic on one thread never cascades across the app.
+pub(crate) fn mlock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 // ---- Snapshots ------------------------------------------------------------------------------------
 
@@ -79,7 +89,7 @@ struct SyncSnap {
 
 impl Core {
     fn sync_snap_locked(&self, d: &Desk) -> SyncSnap {
-        let s = self.sync.lock().unwrap();
+        let s = mlock(&self.sync);
         SyncSnap { config: d.ws.sync_config.clone(), status: s.status.clone(), message: s.message.clone(), last_sync: d.ws.sync_state.last_sync }
     }
     fn sync_snap(&self) -> SyncSnap {
@@ -130,7 +140,7 @@ impl Core {
 
     fn set_sync(&self, status: &str, message: &str) {
         {
-            let mut s = self.sync.lock().unwrap();
+            let mut s = mlock(&self.sync);
             s.status = status.into();
             s.message = message.into();
         }
@@ -184,14 +194,14 @@ impl Core {
         }
         let key = format!("{id}:{mode:?}");
         let token = self.consider_seq.fetch_add(1, Ordering::Relaxed) + 1;
-        self.consider.lock().unwrap().insert(key.clone(), token);
+        mlock(&self.consider).insert(key.clone(), token);
         let core = self.clone();
         let id = id.to_string();
         tauri::async_runtime::spawn(async move {
             let mut delay = core.cover_debounce;
             loop {
                 tokio::time::sleep(delay).await;
-                if core.consider.lock().unwrap().get(&key) != Some(&token) {
+                if mlock(&core.consider).get(&key) != Some(&token) {
                     return;
                 }
                 let (wants, running) = {
@@ -208,7 +218,7 @@ impl Core {
                     delay = core.cover_debounce.max(Duration::from_secs(1));
                     continue;
                 }
-                core.consider.lock().unwrap().remove(&key);
+                mlock(&core.consider).remove(&key);
                 let _ = wd_core::desk::start_generation(&core.shared, &id, mode, true, core.cover_notify());
                 return;
             }
@@ -263,7 +273,7 @@ impl Core {
     }
 
     fn restart_sync_loop(self: &C) {
-        if let Some(h) = self.sync_loop.lock().unwrap().take() {
+        if let Some(h) = mlock(&self.sync_loop).take() {
             h.abort();
         }
         let (writable, enabled) = {
@@ -277,7 +287,7 @@ impl Core {
             return self.set_sync("off", "Sync is off");
         }
         let core = self.clone();
-        *self.sync_loop.lock().unwrap() = Some(tauri::async_runtime::spawn(async move {
+        *mlock(&self.sync_loop) = Some(tauri::async_runtime::spawn(async move {
             loop {
                 core.sync_now().await;
                 tokio::time::sleep(SYNC_EVERY).await;
@@ -294,7 +304,7 @@ impl Core {
             let a = d.ws.article(id).ok_or("No such project")?.clone();
             (projects::project_title(&a), a, d.ws.store.images_dir.clone())
         };
-        let folder = self.projects.lock().unwrap().ensure(id, &title).map_err(|e| e.to_string())?;
+        let folder = mlock(&self.projects).ensure(id, &title).map_err(|e| e.to_string())?;
         if let Err(e) = projects::write_drafts(&folder, &article, &images) {
             eprintln!("project drafts: {e}");
         }
@@ -303,24 +313,24 @@ impl Core {
 
     /// After an edit: once you pause, keep the project's folder named after its title and its drafts current.
     fn touch_project(self: &C, id: &str) {
-        if self.projects.lock().unwrap().folder(id).is_none() {
+        if mlock(&self.projects).folder(id).is_none() {
             return;
         }
         let token = self.consider_seq.fetch_add(1, Ordering::Relaxed) + 1;
-        self.touched.lock().unwrap().insert(id.to_string(), token);
+        mlock(&self.touched).insert(id.to_string(), token);
         let core = self.clone();
         let id = id.to_string();
         tauri::async_runtime::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(2)).await;
-                if core.touched.lock().unwrap().get(&id) != Some(&token) {
+                if mlock(&core.touched).get(&id) != Some(&token) {
                     return;
                 }
                 // Never move a folder a take is being written into.
                 if core.recorder.busy() {
                     continue;
                 }
-                core.touched.lock().unwrap().remove(&id);
+                mlock(&core.touched).remove(&id);
                 let (article, images) = {
                     let d = lock(&core.shared);
                     match d.ws.article(&id) {
@@ -328,8 +338,8 @@ impl Core {
                         None => return,
                     }
                 };
-                let old = core.projects.lock().unwrap().folder(&id);
-                let moved = core.projects.lock().unwrap().follow_title(&id, &projects::project_title(&article));
+                let old = mlock(&core.projects).folder(&id);
+                let moved = mlock(&core.projects).follow_title(&id, &projects::project_title(&article));
                 match moved {
                     Ok(Some(new)) => {
                         if old.is_some() && core.recorder.project() == old {
@@ -340,7 +350,7 @@ impl Core {
                     Ok(None) => {}
                     Err(e) => eprintln!("project folder: {e}"),
                 }
-                if let Some(folder) = core.projects.lock().unwrap().folder(&id) {
+                if let Some(folder) = mlock(&core.projects).folder(&id) {
                     if let Err(e) = projects::write_drafts(&folder, &article, &images) {
                         eprintln!("project drafts: {e}");
                     }
@@ -397,7 +407,7 @@ impl Core {
         });
         if let Ok(mut w) = w {
             if w.watch(&dir, RecursiveMode::NonRecursive).is_ok() {
-                *self.watcher.lock().unwrap() = Some(w);
+                *mlock(&self.watcher) = Some(w);
             }
         }
     }
@@ -575,7 +585,7 @@ fn op(core: State<'_, C>, name: String, args: Vec<Value>) -> Result<Response, St
             core.touch_project(&id);
         }
         if forget {
-            core.projects.lock().unwrap().forget(&id);
+            mlock(&core.projects).forget(&id);
         }
     }
     Ok(Response::new(json))
@@ -730,8 +740,79 @@ fn reveal_project(core: State<'_, C>, id: String) -> Value {
 /// The project's folder if it has one (doesn't make it).
 #[tauri::command]
 fn project_info(core: State<'_, C>, id: String) -> Value {
-    let p = core.projects.lock().unwrap();
+    let p = mlock(&core.projects);
     json!({ "folder": p.folder(&id), "root": p.root() })
+}
+
+// ---- The Edit step (editjob.rs) ----------------------------------------------------------------------------
+
+fn edit_folder(core: &C, id: &str) -> Result<PathBuf, String> {
+    core.project_folder(id)
+}
+
+/// Opens the Edit step on a project: its timeline, the agent job, the brief, takes and exports.
+#[tauri::command]
+fn edit_open(core: State<'_, C>, id: String) -> Value {
+    let core = core.inner().clone();
+    match edit_folder(&core, &id) {
+        Ok(f) => json!({ "ok": true, "state": core.edit.open(&f) }),
+        Err(e) => json!({ "ok": false, "error": e }),
+    }
+}
+
+#[tauri::command]
+fn edit_state(core: State<'_, C>, id: String) -> Value {
+    let core = core.inner().clone();
+    match edit_folder(&core, &id) {
+        Ok(f) => json!({ "ok": true, "state": core.edit.state(&f) }),
+        Err(e) => json!({ "ok": false, "error": e }),
+    }
+}
+
+/// Saves the window's adjusted timeline; refused (with the current one) if it changed since `base_rev`.
+#[tauri::command]
+fn edit_save(core: State<'_, C>, id: String, edit: Value, base_rev: i64) -> Value {
+    let core = core.inner().clone();
+    match edit_folder(&core, &id) {
+        Ok(f) => core.edit.save(&f, edit, base_rev),
+        Err(e) => json!({ "ok": false, "error": e }),
+    }
+}
+
+/// Starts the editing agent with this brief (`resume`: a revision of the last edit).
+#[tauri::command]
+fn edit_start(core: State<'_, C>, id: String, brief: String, resume: bool, quick: Option<bool>, model: Option<String>) -> Value {
+    let core = core.inner().clone();
+    let r = edit_folder(&core, &id).and_then(|f| core.edit.start(&f, &brief, resume, quick.unwrap_or(false), model).map(|_| f));
+    match r {
+        Ok(f) => json!({ "ok": true, "state": core.edit.state(&f) }),
+        Err(e) => json!({ "ok": false, "error": e }),
+    }
+}
+
+#[tauri::command]
+fn edit_cancel(core: State<'_, C>) -> bool {
+    core.edit.cancel()
+}
+
+/// Runs one `cdedit` command for the project (re-render a graphic, export…); output streams as `edit:run`.
+#[tauri::command]
+async fn edit_run(core: State<'_, C>, id: String, args: Vec<String>, tag: String) -> Result<Value, String> {
+    let core = core.inner().clone();
+    let f = edit_folder(&core, &id)?;
+    Ok(core.edit.run(&f, args, tag).await)
+}
+
+#[tauri::command]
+fn edit_run_cancel(core: State<'_, C>, tag: String) -> bool {
+    core.edit.cancel_run(&tag)
+}
+
+/// Shows a file in the Finder (an export).
+#[tauri::command]
+fn reveal_path(path: String) -> bool {
+    let p = PathBuf::from(&path);
+    p.exists() && std::process::Command::new("/usr/bin/open").arg("-R").arg(&p).spawn().is_ok()
 }
 
 #[tauri::command]
@@ -928,6 +1009,7 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     ])?;
     let record = Submenu::with_items(app, "Record", true, &[
         &item("record-toggle", "Record / Stop", Some("CmdOrCtrl+R"))?,
+        &item("mark-mistake", "Mark Mistake", Some("CmdOrCtrl+E"))?,
         &sep()?,
         &item("show-project", "Show Project Folder", Some("Shift+CmdOrCtrl+F"))?,
         &sep()?,
@@ -963,7 +1045,7 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
 fn on_menu(app: &AppHandle, id: &str) {
     let core = app.state::<C>().inner().clone();
     let zoom = |f: &dyn Fn(f64) -> f64| {
-        let mut z = core.zoom.lock().unwrap();
+        let mut z = mlock(&core.zoom);
         *z = f(*z).clamp(0.5, 3.0);
         if let Some(w) = app.get_webview_window("main") {
             let _ = w.set_zoom(*z);
@@ -1053,6 +1135,7 @@ fn main() {
             init, op, check_inbox, open_link, set_sync, sync_now, export_cover, reveal, select_cover, cover_settings, consider_covers, suggest_covers,
             cover_image, read_image, save_image, pick_images, clipboard_write, clipboard_image, drag_prepare, start_drag,
             rec_open, rec_close, rec_send, rec_snapshot, reveal_project, project_info,
+            edit_open, edit_state, edit_save, edit_start, edit_cancel, edit_run, edit_run_cancel, reveal_path,
             harness::harness_report
         ])
         // The system serif, for the page's @font-face (the window can't read file: URLs).
@@ -1070,8 +1153,10 @@ fn main() {
         })
         // The Record step's live preview: the newest JPEG from the iPhone. `?after=<n>` waits (up to 1 s) for a
         // newer frame than n, so the window pulls frames as fast as it can draw them.
+        // Deliver responder.respond on the main thread so it serializes with WebKit's stopURLSchemeTask.
         .register_asynchronous_uri_scheme_protocol("cdcam", |ctx, req, responder| {
-            let core = ctx.app_handle().state::<C>().inner().clone();
+            let app = ctx.app_handle().clone();
+            let core = app.state::<C>().inner().clone();
             let after: u64 = req.uri().query().and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("after="))).and_then(|v| v.parse().ok()).unwrap_or(0);
             tauri::async_runtime::spawn(async move {
                 let b = tauri::http::Response::builder()
@@ -1082,8 +1167,32 @@ fn main() {
                     Some((seq, jpeg)) => b.header("Content-Type", "image/jpeg").header("X-Seq", seq.to_string()).body(jpeg.as_ref().clone()),
                     None => b.status(204).body(Vec::new()),
                 };
-                responder.respond(r.unwrap());
+                if let Ok(resp) = r {
+                    let _ = app.run_on_main_thread(move || responder.respond(resp));
+                }
             });
+        })
+        // The Edit step's previews (proxies, graphics) for the window's <video> elements, with HTTP ranges.
+        // File I/O runs on the blocking pool; responder.respond runs on the main thread (serializes with stopURLSchemeTask).
+        .register_asynchronous_uri_scheme_protocol("cdmedia", |ctx, req, responder| {
+            let app = ctx.app_handle().clone();
+            let core = app.state::<C>().inner().clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                let resp = core.edit.serve(&req);
+                let _ = app.run_on_main_thread(move || responder.respond(resp));
+            });
+        })
+        .on_web_content_process_terminate(|webview| {
+            // If WebKit's content process crashes/OOMs, reload the page so the UI recovers while Rust/recorder keep running.
+            static LAST_RELOAD: AtomicU64 = AtomicU64::new(0);
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            let prev = LAST_RELOAD.swap(now, Ordering::SeqCst);
+            if now.saturating_sub(prev) >= 2 {
+                eprintln!("WebContent process terminated; reloading page");
+                let _ = webview.reload();
+            } else {
+                eprintln!("WebContent process terminated repeatedly; skipping reload");
+            }
         })
         .menu(build_menu)
         .on_menu_event(|app, e| on_menu(app, e.id().as_ref()))
@@ -1127,6 +1236,8 @@ fn main() {
                 icon,
                 projects: Mutex::new(Projects::load(&data_root)),
                 recorder: Recorder::new(handle.clone()),
+                edit: EditJobs::new(handle.clone(), data_root.clone()),
+                quit_warned: AtomicBool::new(false),
                 touched: Mutex::new(HashMap::new()),
             });
             app.manage(core.clone());
@@ -1161,7 +1272,7 @@ fn main() {
             });
 
             match bridge::start(core.shared.clone(), Arc::new(AppHost(core.clone()))) {
-                Ok(b) => *core.bridge.lock().unwrap() = Some(b),
+                Ok(b) => *mlock(&core.bridge) = Some(b),
                 Err(e) => eprintln!("Warning: could not start local agent bridge: {e}"),
             }
             if lock(&core.shared).ws.writable() {
@@ -1187,13 +1298,18 @@ fn main() {
                 api.prevent_exit();
                 core.focus_window();
                 core.toast("error", "A take is still recording, copying or syncing. Quit again once it’s done.");
+            } else if core.edit.busy() && !core.quit_warned.swap(true, Ordering::SeqCst) {
+                api.prevent_exit();
+                core.focus_window();
+                core.toast("error", "An edit or export is still running and will stop if you quit. Quit again to stop it.");
             }
         }
         RunEvent::Exit => {
             let core = app.state::<C>().inner().clone();
             core.flush_now();
             core.recorder.shutdown();
-            let bridge = core.bridge.lock().unwrap().take();
+            core.edit.shutdown();
+            let bridge = mlock(&core.bridge).take();
             if let Some(b) = bridge {
                 b.close();
             }

@@ -281,7 +281,24 @@ body.booting #record-view { opacity: 0; }
 .rv-seg-tc, .rv-seg-id { font: 500 10.5px var(--rv-mono); color: var(--rv-t3); }
 .rv-seg-text { margin: 0; font: 400 14px/1.5 var(--serif); color: var(--rv-t1); user-select: text; }
 .rv-seg-row.last .rv-seg-text { font-size: 16px; }
-.rv-seg-row.snapped .rv-seg-text { color: var(--rv-t2); text-decoration: line-through; text-decoration-color: rgba(255,61,51,.55); }
+.rv-seg-row.snapped { background: rgba(255,61,51,.09); box-shadow: inset 2px 0 0 #FF3D33; border-radius: 0 6px 6px 0; margin-left: -8px; padding-left: 8px; }
+.rv-seg-row.snapped .rv-seg-text { color: #FF8A82; text-decoration: line-through; text-decoration-color: rgba(255,61,51,.6); }
+.rv-seg-row.snapped .rv-seg-tc { color: #FF6A61; }
+button.rv-tag { border: 0; cursor: pointer; font-family: var(--sans); }
+button.rv-tag.red { background: rgba(255,61,51,.16); }
+button.rv-tag.red:hover { background: rgba(255,61,51,.28); text-decoration: line-through; }
+.rv-seg-side { display: inline-flex; flex-direction: column; align-items: flex-end; gap: 4px; }
+.rv-seg-mark { border: 0; background: none; color: var(--rv-t3); font-size: 12px; padding: 0 2px; cursor: pointer; opacity: 0; transition: opacity .12s, color .12s; }
+.rv-seg-row:hover .rv-seg-mark { opacity: 1; }
+.rv-seg-mark:hover { color: #FF6A61; }
+.rv-rec-side { display: inline-flex; flex-direction: column; align-items: flex-start; gap: 7px; }
+.rv-mark { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px; border: 0; border-radius: 8px; cursor: pointer;
+  background: rgba(255,61,51,.16); color: #FF8A82; font: 600 12px var(--sans); }
+.rv-mark:hover { background: rgba(255,61,51,.28); }
+.rv-mark:active { transform: scale(.96); }
+.rv-mark[hidden] { display: none; }
+.rv-mark svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; }
+.rv-mark kbd { font: 600 10px var(--sans); opacity: .7; }
 .volatile { color: var(--rv-t3); font-style: italic; }
 .rv-tags { display: flex; gap: 6px; margin-top: 5px; }
 .rv-tag { font: 600 10.5px var(--sans); padding: 2px 8px; border-radius: 10px; background: rgba(255,255,255,.05); }

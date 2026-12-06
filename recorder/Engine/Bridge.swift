@@ -8,7 +8,7 @@ import AppKit
 /// - stdout: frames of `[UInt32 big-endian length of (type + payload)] [UInt8 type] [payload]`;
 ///   type 1 is a JSON event (`state`, `transcript`, `snap`, `previewClear`), type 2 a JPEG preview frame.
 /// - stderr: log lines.
-/// When stdin closes (the app quit or crashed) the engine exits.
+/// When stdin closes (the app quit or crashed) the engine exits, after finishing a take in progress (`appGone`).
 final class Bridge {
     let model: RecorderModel
     private var bag: Set<AnyCancellable> = []
@@ -17,7 +17,11 @@ final class Bridge {
     private var previewOn = false
     private var framePending = false
     private var stateScheduled = false
-    private var transcriptScheduled = false
+    private var transcriptWork: DispatchWorkItem?
+    private var transcriptImmediate = false
+    private var liveTranscriptScheduled = false
+    private var lastFullTranscriptAt = Date.distantPast
+    private var lastFullKey = ""
     private var lastSnapAt: Date?
     private let encoder: JSONEncoder = {
         let e = JSONEncoder()
@@ -67,7 +71,37 @@ final class Bridge {
             DispatchQueue.main.async { self.handle(c, obj) }
         }
         // The app is gone.
-        DispatchQueue.main.async { exit(0) }
+        DispatchQueue.main.async { self.appGone() }
+    }
+
+    private var draining = false
+    private var gone = false   // stdout is closed: stop writing (only touched on `out`)
+
+    /// The app quit or crashed. Nothing recorded may be lost: if a take is rolling, stop it the normal way (the
+    /// iPhone closes its file, the Mac audio closes), let the download and sync finish, then exit. If the iPhone
+    /// is gone (or hasn't answered in 3 min), the Mac side is closed on its own.
+    private func appGone() {
+        guard !draining else { return }
+        draining = true
+        let m = model
+        guard m.busy else { exit(0) }
+        rlog("the app is gone during a take: finishing it before exiting")
+        if m.takes.isRecording { m.takes.stop() }
+        let started = Date()
+        func check() {
+            let waited = Date().timeIntervalSince(started)
+            // Give the iPhone time to close a long 4K file; only close the Mac side alone if the phone is gone
+            // or never answers.
+            if (waited > 10 && m.link.status != .connected) || waited > 180 {
+                m.takes.abandonActive(reason: "Content Desk closed during the recording")
+            }
+            if !m.busy || waited > 30 * 60 {
+                Task { @MainActor in await m.takes.flushAnalyses(); exit(0) }
+                return
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { check() }
+        }
+        check()
     }
 
     private func handle(_ c: String, _ o: [String: Any]) {
@@ -104,6 +138,7 @@ final class Bridge {
             case "snapSensitivity": if let p = v as? Double { m.transcripts.snapSensitivity = min(max(p, 0), 1) }
             default: break
             }
+        case "mark": m.takes.toggleMark(at: o["t"] as? Double)
         case "resync": if let t = take(str("id")) { m.takes.resync(t) }
         case "reveal": if let t = take(str("id")) { m.takes.reveal(t) }
         case "showTranscript": if let id = str("id") { m.takes.showTranscript(id) }
@@ -132,11 +167,44 @@ final class Bridge {
     }
 
     private func scheduleTranscript() {
-        guard !transcriptScheduled else { return }
-        transcriptScheduled = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
-            self?.transcriptScheduled = false
+        let tc = model.transcripts
+        if !tc.isLive {
+            scheduleFullTranscript(delay: 0.1, immediate: true)
+            return
+        }
+        // Lightweight live updates (volatile text + silence meter) stay fast; full segmentation + JSON is ~1 Hz
+        // unless marks/settings/take changed, which flush right away so user actions feel instant.
+        scheduleLiveTranscript()
+        let immediateKey = "\(tc.takeID ?? "")|\(tc.enabled)|\(tc.minPause)|\(tc.data.snaps.count)|\(tc.data.manualSnaps?.count ?? 0)|\(tc.data.dismissedSnaps?.count ?? 0)"
+        if immediateKey != lastFullKey {
+            scheduleFullTranscript(delay: 0.08, immediate: true)
+            return
+        }
+        let elapsed = Date().timeIntervalSince(lastFullTranscriptAt)
+        scheduleFullTranscript(delay: max(0.08, 1.0 - elapsed), immediate: false)
+    }
+
+    private func scheduleFullTranscript(delay: TimeInterval, immediate: Bool) {
+        if let existing = transcriptWork {
+            if !immediate || transcriptImmediate { return }
+            existing.cancel()
+        }
+        transcriptImmediate = immediate
+        let item = DispatchWorkItem { [weak self] in
+            self?.transcriptWork = nil
+            self?.transcriptImmediate = false
             self?.emitTranscript()
+        }
+        transcriptWork = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+    }
+
+    private func scheduleLiveTranscript() {
+        guard !liveTranscriptScheduled else { return }
+        liveTranscriptScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+            self?.liveTranscriptScheduled = false
+            self?.emitTranscriptLive()
         }
     }
 
@@ -278,6 +346,7 @@ final class Bridge {
         var pauseBefore: Double
         var retakeOf: Int?
         var snap: Double?
+        var manual: Bool?
     }
     private struct TranscriptSnap: Encodable {
         let t = "transcript"
@@ -292,15 +361,37 @@ final class Bridge {
         var error: String?
     }
 
+    private struct TranscriptLiveSnap: Encodable {
+        let t = "transcriptLive"
+        var takeID: String?
+        var live: Bool
+        var volatile: String
+        var silence: Double
+        var minPause: Double
+        var snaps: Int
+        var error: String?
+    }
+
+    private func emitTranscriptLive() {
+        let tc = model.transcripts
+        guard tc.isLive else { return }
+        let snap = TranscriptLiveSnap(takeID: tc.takeID, live: tc.isLive, volatile: tc.volatileText,
+                                      silence: tc.silence, minPause: tc.minPause,
+                                      snaps: tc.data.effectiveSnaps.count, error: tc.data.transcriptionError)
+        if let data = try? encoder.encode(snap) { write(1, data) }
+    }
+
     private func emitTranscript() {
         let tc = model.transcripts
+        lastFullTranscriptAt = Date()
+        lastFullKey = "\(tc.takeID ?? "")|\(tc.enabled)|\(tc.minPause)|\(tc.data.snaps.count)|\(tc.data.manualSnaps?.count ?? 0)|\(tc.data.dismissedSnaps?.count ?? 0)"
         let segs = tc.segments.map {
             SegSnap(id: $0.id, start: $0.start, end: $0.end, text: $0.text, pauseBefore: $0.pauseBefore,
-                    retakeOf: $0.retakeOf, snap: $0.snapAfter?.time)
+                    retakeOf: $0.retakeOf, snap: $0.snapAfter?.time, manual: $0.snapAfter?.manual)
         }
         let snap = TranscriptSnap(takeID: tc.takeID, live: tc.isLive, enabled: tc.enabled, segments: segs,
                                   volatile: tc.volatileText, silence: tc.silence, minPause: tc.minPause,
-                                  snaps: tc.data.snaps.count, error: tc.data.transcriptionError)
+                                  snaps: tc.data.effectiveSnaps.count, error: tc.data.transcriptionError)
         if let data = try? encoder.encode(snap) { write(1, data) }
     }
 
@@ -323,13 +414,14 @@ final class Bridge {
 
     private func write(_ type: UInt8, _ payload: Data, done: (() -> Void)? = nil) {
         out.async {
+            if self.gone { done?(); return }
             var header = Data(count: 5)
             let length = UInt32(payload.count + 1).bigEndian
             withUnsafeBytes(of: length) { header.replaceSubrange(0..<4, with: $0) }
             header[4] = type
             let ok = Self.writeAll(header) && Self.writeAll(payload)
             done?()
-            if !ok { exit(0) }   // the app closed the pipe
+            if !ok { self.gone = true; DispatchQueue.main.async { self.appGone() } }   // the app closed the pipe
         }
     }
 
@@ -348,6 +440,9 @@ final class Bridge {
     }
 }
 
+/// Logs to stderr. Plain write(2), errors ignored: once the app is gone the pipe is closed, and the legacy
+/// FileHandle.write(_:) raises an Objective-C exception on that (EPIPE), which would kill the engine mid-take.
 func rlog(_ s: String) {
-    FileHandle.standardError.write(Data("[recorder] \(s)\n".utf8))
+    let d = Array("[recorder] \(s)\n".utf8)
+    _ = d.withUnsafeBytes { Darwin.write(STDERR_FILENO, $0.baseAddress, $0.count) }
 }

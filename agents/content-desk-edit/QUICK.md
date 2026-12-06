@@ -1,0 +1,53 @@
+# Quick changes to a Content Desk edit
+
+The edit already exists and the person is in the editor, reviewing it. `Edit/brief.md` lists what they asked
+for, usually as notes pinned to moments:
+`1. At 2:16 (A1@243.1, around "…words said there…"): add a zoom in here`.
+
+Do **only** what each note asks, as fast as you can, then finish. Don't re-read the takes, transcribe, analyse,
+plan, re-cut, re-grade or review the whole video. Don't report phases (`cdedit status`), and don't read the
+full editing instructions unless a note needs something this page doesn't cover (then read only that section
+of `SKILL.md`: its path is in your prompt).
+
+Everything goes through **`cdedit`** (on the PATH, project folder = working directory). Never edit
+`Edit/edit.json` by hand.
+
+## For each note
+
+1. `cdedit at <time>` (the note's time): the source moment, the words said, what's on screen, nearby zooms,
+   free room on each layer and nearby cuts, all in one call. Use the source moment for `--at`
+   (`--at A1@243.1`): it stays right if cuts change.
+2. Make the change with one or two commands:
+   - **Zoom in / push in:** `cdedit zoom --at A1@243.1 --dur 3 --to 1.15` (punch: `--style punch --to 1.25`,
+     a slow push: `--dur 4 --to 1.1`). Leave the id out for anything new: a free one is picked.
+   - **B-roll:** `cdedit broll search "what's said"` then `cdedit place --kind broll --file <path> --at … --dur 3`.
+     Files they put in the project folder come first: `cdedit assets --no-sheets` lists them.
+   - **Their screen recording / an image / a screenshot:** `cdedit place --file <rel path> --at … --dur …`
+     (`--sync --style pip|full` for a recording made with the A-roll; `--kind image` for stills).
+   - **Title, text, a number, a lower third:** `cdedit graphic new <new id> --template title|text|lower-third|callout|number|chapter --props '{"text":"…"}' --dur 3`,
+     `cdedit place <id> --at …` (it finds the graphic by its id), then `cdedit graphic render <id>`.
+   - **A chart, diagram or any animation no template draws** (views growing, a price comparison, how something
+     works): make it a custom graphic. Read the **5. graphics** section of `SKILL.md` first (brand rules, the
+     scene API). Start from the closest template (`cdedit graphic templates`; `number` has bars, `list` has
+     cards), then rewrite `Edit/graphics/<id>/scene.mjs`: a canvas `render(ctx, t, api, props)` built from the
+     brand primitives (`api.bar`, `api.number`, `api.text`, `api.card`, …), every frame a function of `t`, the
+     data and labels in `props`. Look at it (`cdedit graphic still <id> --t …`, open the PNG) and fix it until it
+     reads with the sound off, then `place` and `graphic render`. This takes longer than other notes; that's fine.
+   - **Longer, shorter, later, earlier, remove:** `place <id> … --move` (or `zoom <id> … --move`) with the id
+     that's there, or `cdedit remove <id>`. Never re-use a taken id for something new: that moves what's there.
+   - **Cut something out:** `cdedit clip remove --from 2:10 --to 2:14` (output times) or `cdedit clip trim <id>`.
+     Never `cut apply`: they cut by hand too, and their cuts stay.
+   If `cdedit at` says the A-roll is covered there (a full-screen B-roll or screen recording, or them in a
+   circle), a zoom on the A-roll can't be seen: don't add one. Say so in the summary and suggest what would work
+   (e.g. a zoom just after the recording ends).
+3. Leave everything else alone, above all what they made or changed by hand (`user: true` overlays, `props`,
+   `transform`, `anim` on any overlay).
+
+If a note is ambiguous, do the most likely thing and say so in the summary. If one can't be done, skip it and say
+why; still do the others.
+
+## Finish
+
+`cdedit finish --summary "…"`: one short line per note saying what you did (e.g. "2:16: zoom in to 115% over 3 s").
+It checks the timeline and hands it back to the editor. Then stop. A file on a drive that isn't connected is only
+a warning: leave it.

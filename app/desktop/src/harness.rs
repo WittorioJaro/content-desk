@@ -85,7 +85,68 @@ fn shot(app: &AppHandle, dir: &PathBuf, name: &str) {
         }
         return;
     }
-    let _ = std::process::Command::new("/usr/sbin/screencapture").args(["-x", "-o", &format!("-l{n}")]).arg(dir.join(format!("{name}.png"))).status();
+    let png = dir.join(format!("{name}.png"));
+    let _ = std::process::Command::new("/usr/sbin/screencapture").args(["-x", "-o", &format!("-l{n}")]).arg(&png).status();
+    // The screen can't be recorded (locked, asleep, no permission): the web view draws its own picture.
+    if !png.exists() && !webview_snapshot(app, &png) {
+        eprintln!("no screenshot for {name}");
+    }
+}
+
+/// A picture of the page from WKWebView itself (works with the screen locked). Video layers may come out
+/// black in it; canvases (the live graphics, the speaker's circle) and the interface are all there.
+#[cfg(target_os = "macos")]
+fn webview_snapshot(app: &AppHandle, path: &std::path::Path) -> bool {
+    use block2::RcBlock;
+    use objc2::msg_send;
+    use objc2::runtime::AnyObject;
+    let Some(w) = app.get_webview_window("main") else { return false };
+    let (tx, rx) = std::sync::mpsc::channel::<Option<Vec<u8>>>();
+    let r = w.with_webview(move |pv| unsafe {
+        let wk = pv.inner() as *mut AnyObject;
+        let block = RcBlock::new(move |img: *mut AnyObject, _err: *mut AnyObject| {
+            let _ = tx.send(if img.is_null() { None } else { png_of(img) });
+        });
+        // Don't wait for a screen update: with the screen locked there may never be one.
+        let cfg: *mut AnyObject = msg_send![objc2::class!(WKSnapshotConfiguration), new];
+        let _: () = msg_send![cfg, setAfterScreenUpdates: objc2::runtime::Bool::NO];
+        let _: () = msg_send![wk, takeSnapshotWithConfiguration: cfg, completionHandler: &*block];
+    });
+    if r.is_err() {
+        return false;
+    }
+    match rx.recv_timeout(Duration::from_secs(10)) {
+        Ok(Some(b)) => std::fs::write(path, b).is_ok(),
+        _ => false,
+    }
+}
+
+#[cfg(target_os = "macos")]
+unsafe fn png_of(img: *mut objc2::runtime::AnyObject) -> Option<Vec<u8>> {
+    use objc2::msg_send;
+    use objc2::runtime::AnyObject;
+    let tiff: *mut AnyObject = msg_send![img, TIFFRepresentation];
+    if tiff.is_null() {
+        return None;
+    }
+    let rep: *mut AnyObject = msg_send![objc2::class!(NSBitmapImageRep), imageRepWithData: tiff];
+    if rep.is_null() {
+        return None;
+    }
+    let props: *mut AnyObject = msg_send![objc2::class!(NSDictionary), dictionary];
+    // NSBitmapImageFileTypePNG
+    let png: *mut AnyObject = msg_send![rep, representationUsingType: 4usize, properties: props];
+    if png.is_null() {
+        return None;
+    }
+    let len: usize = msg_send![png, length];
+    let ptr: *const u8 = msg_send![png, bytes];
+    Some(std::slice::from_raw_parts(ptr, len).to_vec())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn webview_snapshot(_app: &AppHandle, _path: &std::path::Path) -> bool {
+    false
 }
 
 pub fn maybe_start(app: &AppHandle) {

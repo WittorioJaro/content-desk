@@ -279,7 +279,8 @@ fn format_taste(st: &AppState) -> Value {
 fn parse_since(v: &str) -> Result<f64> {
     let v = v.trim();
     if let Ok(d) = chrono::NaiveDate::parse_from_str(v, "%Y-%m-%d") {
-        let t = chrono::Local.from_local_datetime(&d.and_hms_opt(0, 0, 0).unwrap()).earliest().ok_or_else(|| anyhow!("Invalid day \"{v}\""))?;
+        let midnight = d.and_hms_opt(0, 0, 0).ok_or_else(|| anyhow!("Invalid day \"{v}\""))?;
+        let t = chrono::Local.from_local_datetime(&midnight).earliest().ok_or_else(|| anyhow!("Invalid day \"{v}\""))?;
         return Ok(from_unix_ms(t.timestamp_millis() as f64));
     }
     match chrono::DateTime::parse_from_rfc3339(v) {
@@ -374,7 +375,8 @@ fn apply_cover_spec(d: &mut Desk, id: &str, spec: &Value, mode: Mode) -> Result<
         let (t, bd) = a.draft(mode);
         LocalChoice { kind: "gen".into(), style: Some(idx), variant: Some(variant), seed: Some(seed_from(t, bd)), name: Some(STYLES[idx as usize].into()), ..Default::default() }
     } else if has_image {
-        d.smart.import_cover_file(id, s(spec, "image_path").unwrap(), s(spec, "name"), mode)?
+        let path = s(spec, "image_path").ok_or_else(|| anyhow!("Missing image_path."))?;
+        d.smart.import_cover_file(id, path, s(spec, "name"), mode)?
     } else {
         let v = cover_slot_for(d, id, mode);
         let list = v.suggestions.map(|s| s.covers).unwrap_or_default();
@@ -389,12 +391,13 @@ fn apply_cover_spec(d: &mut Desk, id: &str, spec: &Value, mode: Mode) -> Result<
             }
             list[idx as usize].clone()
         } else {
-            let target = crate::jsstr::trim(s(spec, "suggestion_name").unwrap()).to_lowercase();
+            let wanted = s(spec, "suggestion_name").ok_or_else(|| anyhow!("Missing suggestion_name."))?;
+            let target = crate::jsstr::trim(wanted).to_lowercase();
             match list.iter().find(|c| c.name.as_deref().unwrap_or("").to_lowercase() == target) {
                 Some(c) => c.clone(),
                 None => {
                     let names: Vec<&str> = list.iter().filter_map(|c| c.name.as_deref()).filter(|n| !n.is_empty()).collect();
-                    bail!("No suggestion named \"{}\". Available: {}.", s(spec, "suggestion_name").unwrap(), if names.is_empty() { "none".into() } else { names.join(", ") });
+                    bail!("No suggestion named \"{wanted}\". Available: {}.", if names.is_empty() { "none".into() } else { names.join(", ") });
                 }
             }
         }
@@ -730,7 +733,7 @@ pub fn call_tool(shared: &Shared, host: &dyn Host, name: &str, args: &Value) -> 
                 }
                 if s(args, "youtube_title").is_some() || s(args, "youtube_body").is_some() {
                     let has_x = s(args, "title").map_or(false, |t| !t.is_empty()) || s(args, "body").map_or(false, |t| !t.is_empty());
-                    let a = d.ws.article(&id).unwrap().clone();
+                    let a = d.ws.article(&id).ok_or_else(|| anyhow!("Piece not found: {id}"))?.clone();
                     let yt = s(args, "youtube_title").map(one_line).unwrap_or_else(|| if has_x { a.title.clone() } else { String::new() });
                     let yb = s(args, "youtube_body").map(str::to_string).unwrap_or_else(|| if has_x { a.body.clone() } else { String::new() });
                     d.ws.set_youtube_title(&id, &yt)?;
@@ -742,7 +745,7 @@ pub fn call_tool(shared: &Shared, host: &dyn Host, name: &str, args: &Value) -> 
                 if let Some(c) = args.get("youtube_cover").filter(|c| !c.is_null() && c != &&Value::Bool(false)) {
                     apply_cover_spec(&mut d, &id, c, Mode::Youtube)?;
                 }
-                let out = format_detail(&d, d.ws.article(&id).unwrap());
+                let out = format_detail(&d, d.ws.article(&id).ok_or_else(|| anyhow!("Piece not found: {id}"))?);
                 (id, out)
             };
             if args.get("cover").is_some() {
@@ -795,7 +798,7 @@ pub fn call_tool(shared: &Shared, host: &dyn Host, name: &str, args: &Value) -> 
                 if let Some(p) = b(args, "posted_youtube") {
                     d.ws.set_posted(&id, Mode::Youtube, p)?;
                 }
-                format_detail(&d, d.ws.article(&id).unwrap())
+                format_detail(&d, d.ws.article(&id).ok_or_else(|| anyhow!("Piece not found: {id}"))?)
             };
             host.state_changed();
             Ok(json!({ "piece": out, "live_app_updated": live }))
@@ -971,7 +974,8 @@ pub fn call_tool(shared: &Shared, host: &dyn Host, name: &str, args: &Value) -> 
                     }
                     let id = d.ws.add_spark(&n, &by)?;
                     let st = &d.ws.state;
-                    added.push(format_spark(st, st.ideas.iter().find(|x| x.id == id).unwrap()));
+                    let spark = st.ideas.iter().find(|x| x.id == id).ok_or_else(|| anyhow!("Spark not found: {id}"))?;
+                    added.push(format_spark(st, spark));
                 }
                 (added, rejected, skipped)
             };
@@ -1037,7 +1041,8 @@ pub fn call_tool(shared: &Shared, host: &dyn Host, name: &str, args: &Value) -> 
                     if let Some(st) = status { sp.status = st; }
                 })?;
                 let st = &d.ws.state;
-                format_spark(st, st.ideas.iter().find(|i| i.id == id).unwrap())
+                let spark = st.ideas.iter().find(|i| i.id == id).ok_or_else(|| anyhow!("Spark not found: {id}"))?;
+                format_spark(st, spark)
             };
             host.state_changed();
             Ok(json!({ "spark": out, "live_app_updated": live }))

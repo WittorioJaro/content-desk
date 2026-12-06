@@ -16,7 +16,10 @@ anyhow = "1"
 opt-level = 3
 lto = "fat"
 codegen-units = 1
-panic = "abort"
+# Must stay "unwind". WebKit throws Objective-C exceptions when a request the page cancelled (a <video> seeking, a
+# preview frame) gets its answer; wry catches them, but under "abort" any exception crossing a Rust frame kills
+# the whole app on the spot, recording or not. Checked by desktop/tests/release_profile.rs.
+panic = "unwind"
 strip = true
 
 [profile.dev.package."*"]

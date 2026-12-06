@@ -1,6 +1,6 @@
 # Content Desk
 
-A content studio for one person, in three steps per **project**: **1 Write** (the writing desk below: X article, YouTube script, covers), **2 Record** (your iPhone as the camera over USB, your mic on the Mac, synced and transcribed takes; see [Record](#2-record)) and **3 Edit & export** (next). It opens on **Projects**, a page of everything you're working on. Every project has its own folder on the Mac (`~/Movies/Content Desk/<title>/`) holding its drafts as Markdown, its images and its recordings. Content Desk was called Writing Desk; your data and sync carry over.
+A content studio for one person, in three steps per **project**: **1 Write** (the writing desk below: X article, YouTube script, covers), **2 Record** (your iPhone as the camera over USB, your mic on the Mac, synced and transcribed takes; see [Record](#2-record)) and **3 Edit & export** (an editing agent cuts and dresses the video, you nudge and export; see [Edit & export](#3-edit--export)). It opens on **Projects**, a page of everything you're working on. Every project has its own folder on the Mac (`~/Movies/Content Desk/<title>/`) holding its drafts as Markdown, its images and its recordings. Content Desk was called Writing Desk; your data and sync carry over.
 
 **Step 1, Write.** A quiet writing desk: a large empty page, a daily goal, a streak that keeps you going, a Sparks panel of things to write about, and offline 5:2 cover art. Built with Rust on the system WebKit view ([Tauri](https://tauri.app)): a 15 MB app that idles at 0% CPU. Everything stays on your own Macs; the optional sync goes only to your own server over Tailscale.
 
@@ -31,6 +31,27 @@ The iPhone is the camera (the **TetherCam** app, `recorder/iOS`), your microphon
 The recording engine is a Swift helper inside the app (`recorder/Engine`, run by `app/desktop/src/recorder.rs`), since Apple's capture, speech and muxing frameworks have no Rust equivalent. It needs macOS 26.
 
 **TetherCam signs and installs itself.** A free Apple developer account signs apps for 7 days, so when the iPhone is plugged in Content Desk checks TetherCam, re-signs it with `xcodebuild -allowProvisioningUpdates` when it has under 48 h left, installs it with `devicectl` and opens it. For that, the Mac that records needs **Xcode** with your Apple ID under **Xcode › Settings › Accounts**, and this checkout must stay where it was built from (the app finds `recorder/` there). Log: `~/Library/Logs/Content Desk/installer.log`. Your team ID is in `recorder/project.yml`.
+
+## 3. Edit & export
+
+The editing is done by an agent, and the editor is small, for nudges. In the Edit step you pick a style (**Raw**, **Standard**, **Full**), switch zooms, graphics & titles, B-roll and screen recordings on or off, add any instructions ("show their pricing page when I mention it", "keep the intro long") and press **Start editing**. Content Desk runs `claude -p` in the project folder with the [content-desk-edit](agents/content-desk-edit/SKILL.md) instructions, and you watch it work through its phases (stop it any time). It:
+
+- **cuts** pauses (to the style's pace, at the quietest moment) and bad takes: false starts, ↺ restarts, ✂ snaps, filler and set-up talk, keeping the last good take; jump cuts get alternating punch-ins. Snaps are found in the sound of every take (also takes recorded before the Record step), even when you talk again right away: a snap always ends a phrase, a cut never starts or ends on one, and the cut won't leave one in unless the agent says why;
+- adds **zooms** (slow pushes, quick punches) on points that deserve them;
+- makes **graphics, titles and lower thirds** in your design system (the brand kit's fonts, colors, network background and rules), timed to the words, and checks each against the kit's QA list;
+- places **B-roll** from your library (indexed once, with a contact sheet and a description per clip, shared by every video);
+- records **screen recordings** of public pages it mentions (a scripted Chrome with a drawn cursor), framed in the brand's screen block;
+- sets the **grade** (the house warm cinematic look, from generated LUTs; HLG and Apple Log are tone-mapped) and the **sound** (an EQ, de-esser and compressor tuned for the DJI Mic 2, then -14 LUFS / -1 dBTP stereo for YouTube).
+
+Then the editor opens: a live preview (graded proxies with the graphics composited on top, so what you see is the export) and a timeline. Drag a title, graphic or B-roll to move it (it snaps to words, cuts and other items; ⌥ turns snapping off), drag its edges to change its length, trim or drop A-roll clips, adjust zooms, ⌘Z to undo. Graphics re-render for their new length by themselves. **Ask for changes** sends a revision to the same agent session ("no B-roll in the intro"); **New edit…** starts over (the old timeline goes to `Edit/history/`). **Export video** renders the final file (HEVC 10-bit by default, H.264 or ProRes) into the project's `Exports/` folder.
+
+Everything lives in the project folder's `Edit/`: `edit.json` is the timeline (sources, kept clips, overlays and zooms anchored to moments in the takes, so they stay on their words when cuts change), next to the brief, the agent's job and log, transcripts, graphics, screen recordings, proxies and LUTs.
+
+Full-frame overlays (B-roll, graphics, screen recordings) never leave a few frames of face before a cut: an edge closer than 0.6 s to a cut goes onto it when it's placed and again at finish (your own elements just get a warning).
+
+**Benchmarking the cuts.** To measure the A-roll cut against an edit you made by hand of the same takes: `cdedit eval reference "<finished video>"` matches its sound back onto the takes (music, EQ and retakes don't fool it), then `cdedit eval score` (or `--plan Edit/cut-plan.json`) compares word by word and lists every bad take kept and good take cut in `Edit/eval/score.md`. `node editor/bench/cutbench.mjs <project>... --runs 2` runs the agent's cut phase on several such projects and prints precision and recall.
+
+The toolkit is `editor/` (Node: `cdedit help`), the timeline model `app/ui/shared/timeline.mjs` (shared by the toolkit and the window), the job runner `app/desktop/src/editjob.rs`. Needs on the Mac that edits: [Claude Code](https://claude.com/claude-code) (`claude`, signed in), Node, Homebrew's `ffmpeg`, `mlx-whisper` (only for takes without a Record-step transcript), `uv` (fonts) and Google Chrome (screen recordings). `cdedit doctor` checks them; `cdedit settings` sets the brand kit folder and the B-roll library (default `/Volumes/Media/Youtube/LongForm/B-roll`).
 
 ## Install on a Mac
 
@@ -124,7 +145,7 @@ content-desk call list_pieces '{"status":"open"}'
 ## Build & test
 
 ```sh
-make test         # app tests (Rust core + a differential test against the reference JS model, needs node), server checks
+make test         # app tests (Rust core + a differential test against the reference JS model, needs node), server checks, editor toolkit tests
 make run          # run the app from source
 make app          # build app/target/bundle/Content Desk.app
 make install      # build and install to /Applications
@@ -133,7 +154,7 @@ make shots        # screenshots of every view from a seeded workspace, in /tmp/w
 make bench        # benchmark a release build on a 200-piece workspace
 ```
 
-Layout: `app/` is the app (see [app/README.md](app/README.md)): `core/` is everything behind the window in Rust (data, saving, sync, inbox, covers, the agent tools, bridge and MCP server), `desktop/` the Tauri shell, `ui/` the window (HTML/CSS/JS: the UI, motion and covers). `Sources/` is the Swift sync server and its checks.
+Layout: `app/` is the app (see [app/README.md](app/README.md)): `core/` is everything behind the window in Rust (data, saving, sync, inbox, covers, the agent tools, bridge and MCP server), `desktop/` the Tauri shell, `ui/` the window (HTML/CSS/JS: the UI, motion and covers). `Sources/` is the Swift sync server and its checks. `editor/` is the Edit step's toolkit and `agents/content-desk-edit/` the editing agent's instructions.
 
 ## Data paths (all local)
 

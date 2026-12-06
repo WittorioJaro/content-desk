@@ -1,0 +1,163 @@
+// Draws scene graphics (titles, text, lower thirds, images, …) live in the editor's viewer, with the same code the
+// export renders them with (editor/lib/scene/api.mjs + each graphic's scene.mjs), so typing, moving, resizing
+// and picking an animation show at once. The rendered files catch up in the background (needsRender).
+//
+// Everything is loaded from disk through cdmedia:// (the toolkit, the brand kit and the static fonts are on the
+// media allowlist): the api and scenes as blob modules, the brand's network field as a blob script, the fonts
+// as FontFaces with the names the export registers ("Rubik 700", "Rubik Italic 600", "Fira Mono 500").
+
+let core = null;          // the api module
+let NF = null;            // the brand's network field (globalThis.VJNetworkField)
+let initP = null;
+let failed = null;
+const scenes = new Map(); // key -> { mod, cfg, dir, fields, defaults, setupKey, setupP, boxes: Map }
+const apis = new Map();
+
+async function text(url) {
+  const r = await fetch(url, { cache: 'no-store' });
+  if (!r.ok) throw new Error(`${r.status} ${url}`);
+  return r.text();
+}
+async function importText(src) {
+  const url = URL.createObjectURL(new Blob([src], { type: 'text/javascript' }));
+  try { return await import(url); } finally { setTimeout(() => URL.revokeObjectURL(url), 1000); }
+}
+function loadScript(src) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(new Blob([src], { type: 'text/javascript' }));
+    const s = document.createElement('script');
+    s.src = url;
+    s.onload = () => { URL.revokeObjectURL(url); s.remove(); resolve(); };
+    s.onerror = () => { URL.revokeObjectURL(url); s.remove(); reject(new Error('network field failed to load')); };
+    document.head.append(s);
+  });
+}
+
+/** Loads the api, the network field and the fonts once. `media(abs)` makes a cdmedia URL; `tk` is S.toolkit. */
+export function init(media, tk) {
+  if (initP) return initP;
+  initP = (async () => {
+    core = await importText(await text(media(`${tk.editor}/lib/scene/api.mjs`)));
+    if (!globalThis.VJNetworkField) await loadScript(await text(media(`${tk.kit}/background/network-field.js`)));
+    NF = globalThis.VJNetworkField;
+    const faces = [
+      ...core.WEIGHTS.map((w) => [`Rubik ${w}`, `Rubik-${w}.ttf`]),
+      ...core.ITALICS.map((w) => [`Rubik Italic ${w}`, `Rubik-Italic-${w}.ttf`]),
+      ['Fira Mono 500', 'FiraMono-500.ttf'], ['Fira Mono 400', 'FiraMono-400.ttf'],
+    ];
+    await Promise.all(faces.map(async ([family, file]) => {
+      try {
+        const f = new FontFace(family, `url("${media(`${tk.fonts}/${file}`)}")`);
+        await f.load();
+        document.fonts.add(f);
+      } catch { /* that font isn't made yet: the export makes them on its first render */ }
+    }));
+    return true;
+  })().catch((e) => { failed = e; initP = null; throw e; });
+  return initP;
+}
+export const ready = () => !!core && !!NF;
+export const error = () => failed;
+export const ANIMS = () => core?.ANIMS || ['default'];
+export const holdTime = (d) => core.holdTime(d);
+
+async function loadImage(media, p) {
+  const r = await fetch(media(p));
+  if (!r.ok) throw new Error(`can't load ${p}`);
+  return createImageBitmap(await r.blob());
+}
+
+function apiFor(media, duration, fps, scale) {
+  const k = `${duration}|${fps}|${scale}`;
+  if (!apis.has(k)) {
+    if (apis.size > 40) apis.clear();
+    apis.set(k, core.makeApiCore({ NF, loadImage: (p) => loadImage(media, p), duration, fps, scale }));
+  }
+  return apis.get(k);
+}
+
+const keyOf = (o) => `${o.scene}|${o.rendered ?? ''}|${o.file ?? ''}`;
+
+/**
+ * The scene of an overlay, loading it if needed: { mod, cfg, dir, fields, defaults } or null while loading.
+ * `folder` is the project folder (o.scene is relative to it). `onLoad` is called once it's there.
+ */
+export function scene(o, folder, media, onLoad) {
+  if (!core || !o.scene) return null;
+  const k = keyOf(o);
+  const cur = scenes.get(k);
+  if (cur) return cur.mod ? cur : null;
+  const entry = { mod: null, boxes: new Map() };
+  scenes.set(k, entry);
+  (async () => {
+    const file = o.scene.startsWith('/') ? o.scene : `${folder}/${o.scene}`;
+    const dir = file.replace(/\/[^/]+$/, '');
+    const [src, cfgText] = await Promise.all([text(media(file)), text(media(`${dir}/scene.json`)).catch(() => '{}')]);
+    const mod = await importText(src);
+    if (typeof mod.default !== 'function') throw new Error(`${o.scene} has no render function`);
+    let cfg = {}; try { cfg = JSON.parse(cfgText); } catch {}
+    Object.assign(entry, { mod, cfg, dir, fields: mod.fields || mod.meta?.fields || null, defaults: mod.defaults || {} });
+    onLoad?.();
+  })().catch((e) => { entry.error = e; console.warn('scene', o.id, e); });
+  return null;
+}
+export function sceneError(o) { return scenes.get(keyOf(o))?.error || null; }
+/** Why a scene can't draw its current props (an image that isn't there), or null. */
+export function setupError(o) { return scenes.get(keyOf(o))?.setupError || null; }
+
+/** The props a scene draws an overlay with: its defaults, its scene.json, then the editor's changes. */
+export function propsOf(o, sc) { return { ...(sc.defaults || {}), ...(sc.cfg?.props || {}), ...(o.props || {}) }; }
+
+/** Runs a scene's setup (images) for these props; resolves when it can draw them. */
+function setupFor(sc, o, props, media, fps) {
+  if (!sc.mod.setup) return null;
+  const k = JSON.stringify(props);
+  if (sc.setupKey !== k) {
+    sc.setupKey = k;
+    sc.setupDone = false;
+    sc.setupError = null;
+    sc.setupP = Promise.resolve(sc.mod.setup(apiFor(media, o.dur, fps, 1), props, { dir: sc.dir }))
+      .then(() => { sc.setupDone = true; sc.boxes.clear(); }, (e) => { sc.setupError = e; throw e; });
+  }
+  return sc.setupDone ? null : sc.setupP;
+}
+
+/**
+ * The element's bounds before its transform (logical px), from its settled frame. Cached per props and length.
+ * null when it draws nothing yet.
+ */
+export function box(o, sc, media, fps) {
+  const props = propsOf(o, sc);
+  const wait = setupFor(sc, o, props, media, fps);
+  if (wait) return null;
+  const k = `${o.dur}|${JSON.stringify(props)}`;
+  if (sc.boxes.has(k)) return sc.boxes.get(k);
+  const cw = 480, ch = 270;
+  const cv = new OffscreenCanvas(cw, ch), c = cv.getContext('2d', { willReadFrequently: true });
+  c.setTransform(cw / core.W, 0, 0, cw / core.W, 0, 0);
+  try { sc.mod.default(c, core.holdTime(o.dur), apiFor(media, o.dur, fps, cw / core.W), props); } catch (e) { console.warn(e); }
+  const b = core.alphaBounds(c, cw, ch);
+  if (sc.boxes.size > 30) sc.boxes.clear();
+  sc.boxes.set(k, b);
+  return b;
+}
+
+/**
+ * Draws overlay `o` at local time `t` onto ctx (a canvas `scale` px per logical px). Returns false when it
+ * can't draw yet (still loading). `onReady` is called when a pending setup finishes.
+ */
+export function draw(ctx, o, sc, t, scale, media, fps, onReady) {
+  const props = propsOf(o, sc);
+  const wait = setupFor(sc, o, props, media, fps);
+  if (wait) { wait.then(onReady, () => {}); return false; }
+  const api = apiFor(media, o.dur, fps, scale);
+  const el = o.transform || o.anim ? { transform: o.transform, anim: o.anim, box: box(o, sc, media, fps) || undefined } : null;
+  ctx.save();
+  ctx.globalAlpha = 1; ctx.filter = 'none';
+  try {
+    if (el) core.drawElement(ctx, sc.mod, t, api, props, el, scale);
+    else { ctx.setTransform(scale, 0, 0, scale, 0, 0); sc.mod.default(ctx, t, api, props); }
+  } catch (e) { console.warn('draw', o.id, e); }
+  ctx.restore();
+  return true;
+}

@@ -259,15 +259,18 @@ pub fn run_codex_image(r: &CodexRun) -> std::result::Result<PathBuf, String> {
         let _ = stdin.write_all(prompt.as_bytes());
     }
     let mut stderr_pipe = child.stderr.take();
-    let err_reader = std::thread::spawn(move || {
-        let mut s = Vec::new();
-        if let Some(p) = stderr_pipe.as_mut() {
-            let _ = p.read_to_end(&mut s);
-        }
-        let s = String::from_utf8_lossy(&s).into_owned();
-        let n = s.len();
-        if n > 4000 { s[s.char_indices().map(|(i, _)| i).find(|&i| i >= n - 4000).unwrap_or(0)..].to_string() } else { s }
-    });
+    let err_reader = std::thread::Builder::new()
+        .name("codex-stderr".into())
+        .spawn(move || {
+            let mut s = Vec::new();
+            if let Some(p) = stderr_pipe.as_mut() {
+                let _ = p.read_to_end(&mut s);
+            }
+            let s = String::from_utf8_lossy(&s).into_owned();
+            let n = s.len();
+            if n > 4000 { s[s.char_indices().map(|(i, _)| i).find(|&i| i >= n - 4000).unwrap_or(0)..].to_string() } else { s }
+        })
+        .ok();
     let deadline = Instant::now() + r.timeout;
     let mut killed = false;
     let status = loop {
@@ -283,7 +286,7 @@ pub fn run_codex_image(r: &CodexRun) -> std::result::Result<PathBuf, String> {
             Err(_) => break None,
         }
     };
-    let stderr = err_reader.join().unwrap_or_default();
+    let stderr = err_reader.and_then(|h| h.join().ok()).unwrap_or_default();
     let answer = fs::read_to_string(&out).map(|s| s.trim().to_string()).unwrap_or_default();
     cleanup();
     if killed {

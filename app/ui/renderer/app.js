@@ -4,6 +4,7 @@ import * as A from './acc.js';
 import { Editor } from './editor.js';
 import { parseBody, plainText, clipboardForms, plainCopy, mimeOf } from '../shared/doc.mjs';
 import { record } from './record.js';
+import { editStep } from './edit.js';
 
 const $ = (s) => document.querySelector(s);
 const desk = window.desk;
@@ -313,6 +314,7 @@ function switchTo(id, { focus = true, mode = null, instant = true } = {}) {
     fillEditor();
     renderProjectName();
     if (step === 'record' && !home) record.enter(id);
+    if (step === 'edit' && !home) editStep.enter(id);
     el.scroller.scrollTop = 0;
     el.page.classList.remove('leaving');
     if (!instant) {
@@ -1442,7 +1444,7 @@ $('#sync-now').addEventListener('click', async () => renderSync(await desk.syncN
 
 // ---------- Steps: 1 Write · 2 Record · 3 Edit ----------
 // Every piece is a project that moves through three steps. Write is the desk (article, script, covers);
-// Record is the camera and mic (record.js); Edit & export comes later.
+// Record is the camera and mic (record.js); Edit & export is the editing agent and a small editor (edit.js).
 const STEPS = ['write', 'record', 'edit'];
 let step = STEPS.includes(store.get('step', 'write')) ? store.get('step', 'write') : 'write';
 function projectTitle(a = article()) {
@@ -1470,17 +1472,22 @@ async function setStep(next, { initial = false } = {}) {
   });
   renderProjectName();
   if (prev === 'record' && step !== 'record') record.leave();
+  if (prev === 'edit' && step !== 'edit') editStep.leave();
   if (step === 'record' && !home) {
     if (!snap.writable) { toast('Editing is off, so recording is too.', 'error'); return; }
     if (pendingSwitch) return; // switchTo opens the project in the recorder once it lands
     const id = await ensureArticle();
     if (step === 'record' && !home && id) record.enter(id);
   }
+  if (step === 'edit' && !home) {
+    if (pendingSwitch) return;
+    const id = await ensureArticle();
+    if (step === 'edit' && !home && id) editStep.enter(id);
+  }
   if (step === 'write' && !home && !initial) restoreWriting();
 }
 document.querySelectorAll('#steps .step').forEach((b) => b.addEventListener('click', () => setStep(b.dataset.step)));
 $('#project-name').addEventListener('click', () => currentId && desk.revealProject(currentId));
-$('#ev-folder').addEventListener('click', async () => { const id = await ensureArticle(); if (id) desk.revealProject(id); });
 record.onChange(() => $('#steps').classList.toggle('recording', record.recording));
 desk.onProject(({ id, folder }) => { if (id === currentId) record.setFolder(folder); });
 
@@ -1493,7 +1500,7 @@ function renderHomeHead() {
     : `${plural(open, 'project')} in progress${all.length > open ? ` · ${all.length - open} posted` : ''}`;
 }
 function showHome(on, { step: want } = {}) {
-  if (on && !home) record.leave();
+  if (on && !home) { record.leave(); editStep.leave(); }
   if (!on && selecting) setSelecting(false);
   if (on && !home && step === 'write') rememberWriting();
   home = on;
@@ -1606,6 +1613,7 @@ desk.onCommand((c) => {
      focus: () => { closeAll(); el.body.classList.toggle('writing'); el.text.focus(); },
      'step-write': () => setStep('write'), 'step-record': () => setStep('record'), 'step-edit': () => setStep('edit'),
      'record-toggle': () => (step === 'record' && !home ? record.toggle() : setStep('record')),
+     'mark-mistake': () => { if (step === 'record' && !home) record.markMistake(); },
      'show-project': async () => { const id = await ensureArticle(); if (id) desk.revealProject(id); } }[c] || (() => {}))();
 });
 
@@ -1709,4 +1717,4 @@ async function boot() {
 boot();
 
 // Exposed for the end-to-end test.
-window.__desk = { record, setStep, showHome, get home() { return home; }, get step() { return step; }, editor, copyArticle, copyCover, copyTitle, togglePosted, blockCommand, loadImage, get lib() { return lib; }, get dragReady() { return lastDragFile; }, celebrate, openOverlay, closeAll, switchTo, setMode, useCover, genChoice, showCoverNotice, get coversState() { return coversState; }, get snap() { return snap; }, get currentId() { return currentId; }, get currentMode() { return currentMode; }, seedFrom, renderCover, exportCover, op };
+window.__desk = { record, editStep, setStep, showHome, get home() { return home; }, get step() { return step; }, editor, copyArticle, copyCover, copyTitle, togglePosted, blockCommand, loadImage, get lib() { return lib; }, get dragReady() { return lastDragFile; }, celebrate, openOverlay, closeAll, switchTo, setMode, useCover, genChoice, showCoverNotice, get coversState() { return coversState; }, get snap() { return snap; }, get currentId() { return currentId; }, get currentMode() { return currentMode; }, seedFrom, renderCover, exportCover, op };

@@ -57,8 +57,11 @@ enum SyncEngine {
         let asset = AVURLAsset(url: videoURL, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
         guard let vTrack = try await asset.loadTracks(withMediaType: .video).first else { throw Failure.noVideoTrack }
         let vRange = try await vTrack.load(.timeRange)
-        let videoStart = vRange.start.seconds
+        let videoStart = vRange.start.seconds.isFinite ? vRange.start.seconds : 0
         let videoDuration = vRange.duration.seconds
+        guard videoDuration.isFinite, videoDuration > 0 else {
+            throw Failure.read("invalid video duration")
+        }
 
         var report = Report(method: "none", offsetSeconds: 0, driftPPM: 0, checkpoints: 0, residualMs: 0,
                             confidence: 0, timestampOffsetSeconds: timestampOffset, videoDuration: videoDuration)
@@ -69,6 +72,9 @@ enum SyncEngine {
                           keepScratch: true, outputURL: outputURL)
             return report
         }
+
+        // Legacy RIFF WAV files left after an abrupt crash can have RIFF/data chunk sizes set to 0.
+        repairWAVHeaderIfNeeded(audioURL)
 
         func renderAndMux(_ offset: Double, _ drift: Double) async throws {
             progress(abs(drift) > 0.5e-6 ? "Correcting drift…" : "Aligning audio…")
@@ -166,7 +172,8 @@ enum SyncEngine {
             let old = out.count
             out.append(contentsOf: repeatElement(0, count: n))
             out.withUnsafeMutableBufferPointer { o in
-                vDSP_desamp(pending, vDSP_Stride(factor), taps, o.baseAddress! + old, vDSP_Length(n), vDSP_Length(taps.count))
+                guard let base = o.baseAddress else { return }
+                vDSP_desamp(pending, vDSP_Stride(factor), taps, base + old, vDSP_Length(n), vDSP_Length(taps.count))
             }
             pending.removeFirst(n * factor)
         }
@@ -195,12 +202,17 @@ enum SyncEngine {
         while let sb = out.copyNextSampleBuffer() {
             if decimator == nil {
                 guard let desc = CMSampleBufferGetFormatDescription(sb),
-                      let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(desc)?.pointee else { continue }
+                      let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(desc)?.pointee,
+                      asbd.mSampleRate.isFinite, asbd.mSampleRate > 0, targetRate.isFinite, targetRate > 0 else { continue }
                 nativeRate = asbd.mSampleRate
-                decimator = Decimator(factor: max(1, Int(nativeRate / targetRate)))
-                start = CMSampleBufferGetPresentationTimeStamp(sb).seconds
-                if let d = try? await asset.load(.duration), d.seconds.isFinite {
-                    samples.reserveCapacity(Int(d.seconds * targetRate) + 4096)
+                let ratio = nativeRate / targetRate
+                let factor = ratio.isFinite ? max(1, Int(min(ratio, 1024))) : 1
+                decimator = Decimator(factor: factor)
+                let pts = CMSampleBufferGetPresentationTimeStamp(sb).seconds
+                start = pts.isFinite ? pts : 0
+                if let d = try? await asset.load(.duration), d.seconds.isFinite, d.seconds > 0 {
+                    let est = d.seconds * targetRate
+                    if est.isFinite && est < 5e8 { samples.reserveCapacity(Int(est) + 4096) }
                 }
             }
             guard let bb = CMSampleBufferGetDataBuffer(sb) else { continue }
@@ -208,9 +220,13 @@ enum SyncEngine {
             guard count > 0 else { continue }
             if chunk.count < count { chunk = [Float](repeating: 0, count: count) }
             chunk.withUnsafeMutableBytes { raw in
-                _ = CMBlockBufferCopyDataBytes(bb, atOffset: 0, dataLength: count * 4, destination: raw.baseAddress!)
+                guard let base = raw.baseAddress else { return }
+                _ = CMBlockBufferCopyDataBytes(bb, atOffset: 0, dataLength: count * 4, destination: base)
             }
-            chunk.withUnsafeBufferPointer { decimator!.push(UnsafeBufferPointer(rebasing: $0[0..<count]), into: &samples) }
+            if var d = decimator {
+                chunk.withUnsafeBufferPointer { d.push(UnsafeBufferPointer(rebasing: $0[0..<count]), into: &samples) }
+                decimator = d
+            }
         }
         if reader.status == .failed { throw Failure.read(reader.error?.localizedDescription ?? "read failed") }
         guard let d = decimator, nativeRate > 0 else { return Mono(samples: [], startTime: 0, rate: targetRate) }
@@ -220,8 +236,10 @@ enum SyncEngine {
 
     /// Linear-interpolation resample (only used when the two recordings have different native rates).
     static func resample(_ m: Mono, to rate: Double) -> Mono {
-        guard abs(m.rate - rate) > 1e-6, !m.samples.isEmpty else { return m }
-        let n = Int(Double(m.samples.count) * rate / m.rate)
+        guard m.rate.isFinite, m.rate > 0, rate.isFinite, rate > 0, abs(m.rate - rate) > 1e-6, !m.samples.isEmpty else { return m }
+        let nD = Double(m.samples.count) * rate / m.rate
+        guard nD.isFinite, nD >= 1, nD < 5e8 else { return m }
+        let n = Int(nD)
         var out = [Float](repeating: 0, count: n)
         let step = m.rate / rate
         m.samples.withUnsafeBufferPointer { x in
@@ -249,17 +267,28 @@ enum SyncEngine {
     /// Finds the external-recording time that matches the scratch window starting at video time `t`.
     static func measure(scratch: [Float], scratchStart: Double, external: [Float], sr: Double,
                         at t: Double, window: Double, predicted: Double, radius: Double) -> (lag: Double, confidence: Double)? {
-        let refStart = Int(((t - scratchStart) * sr).rounded())
-        let refLen = Int(window * sr)
+        guard t.isFinite, scratchStart.isFinite, sr.isFinite, sr > 0, window.isFinite, window > 0,
+              predicted.isFinite, radius.isFinite else { return nil }
+        let refStartD = ((t - scratchStart) * sr).rounded()
+        let refLenD = window * sr
+        guard refStartD.isFinite, refLenD.isFinite, abs(refStartD) < Double(Int.max / 2), refLenD > 0, refLenD < Double(Int.max / 2) else { return nil }
+        let refStart = Int(refStartD)
+        let refLen = Int(refLenD)
         guard refStart >= 0, refStart + refLen <= scratch.count, refLen > 1024 else { return nil }
         let ref = scratch[refStart..<(refStart + refLen)]
         // Skip near-silent windows: nothing to lock onto.
         var rms: Float = 0
-        ref.withUnsafeBufferPointer { vDSP_rmsqv($0.baseAddress!, 1, &rms, vDSP_Length(refLen)) }
-        guard rms > 3e-4 else { return nil }
+        ref.withUnsafeBufferPointer {
+            guard let base = $0.baseAddress else { return }
+            vDSP_rmsqv(base, 1, &rms, vDSP_Length(refLen))
+        }
+        guard rms.isFinite, rms > 3e-4 else { return nil }
 
-        let tStart = max(0, Int(((predicted - radius) * sr).rounded(.down)))
-        let tEnd = min(external.count, Int(((predicted + window + radius) * sr).rounded(.up)))
+        let tStartD = ((predicted - radius) * sr).rounded(.down)
+        let tEndD = ((predicted + window + radius) * sr).rounded(.up)
+        guard tStartD.isFinite, tEndD.isFinite else { return nil }
+        let tStart = max(0, min(external.count, Int(min(max(tStartD, 0), Double(external.count)))))
+        let tEnd = max(0, min(external.count, Int(min(max(tEndD, 0), Double(external.count)))))
         guard tEnd - tStart >= refLen + 2 else { return nil }
         guard let r = correlate(ref: ref, target: external[tStart..<tEnd], sampleRate: sr) else { return nil }
         let externalTime = (Double(tStart) + r.lag) / sr
@@ -268,6 +297,7 @@ enum SyncEngine {
 
     static func estimate(scratch: [Float], scratchStart: Double, external: [Float], sampleRate sr: Double,
                          hint: Double?, duration: Double) -> Estimate? {
+        guard sr.isFinite, sr > 0, sr < Double(Int.max / 2), scratchStart.isFinite else { return nil }
         let scratchDur = Double(scratch.count) / sr
         let s0 = scratchStart
         let s1 = scratchStart + scratchDur
@@ -335,6 +365,7 @@ enum SyncEngine {
 
     private static func linearFit(_ p: [(t: Double, lag: Double, w: Double)]) -> (a: Double, b: Double) {
         let sw = p.map(\.w).reduce(0, +)
+        guard sw.isFinite, sw > 0 else { return (p.first?.lag ?? 0, 0) }
         let mt = p.map { $0.w * $0.t }.reduce(0, +) / sw
         let ml = p.map { $0.w * $0.lag }.reduce(0, +) / sw
         let stt = p.map { $0.w * ($0.t - mt) * ($0.t - mt) }.reduce(0, +)
@@ -365,7 +396,8 @@ enum SyncEngine {
             var padded = [Float](repeating: 0, count: n)
             padded.withUnsafeMutableBufferPointer { p in
                 x.withUnsafeBufferPointer { src in
-                    p.baseAddress!.update(from: src.baseAddress!, count: src.count)
+                    guard let dst = p.baseAddress, let s = src.baseAddress else { return }
+                    dst.update(from: s, count: src.count)
                 }
             }
             // remove DC
@@ -377,9 +409,11 @@ enum SyncEngine {
             var im = [Float](repeating: 0, count: half)
             re.withUnsafeMutableBufferPointer { rp in
                 im.withUnsafeMutableBufferPointer { ip in
-                    var split = DSPSplitComplex(realp: rp.baseAddress!, imagp: ip.baseAddress!)
+                    guard let rb = rp.baseAddress, let ib = ip.baseAddress else { return }
+                    var split = DSPSplitComplex(realp: rb, imagp: ib)
                     padded.withUnsafeBytes { raw in
-                        vDSP_ctoz(raw.bindMemory(to: DSPComplex.self).baseAddress!, 2, &split, 1, vDSP_Length(half))
+                        guard let cb = raw.bindMemory(to: DSPComplex.self).baseAddress else { return }
+                        vDSP_ctoz(cb, 2, &split, 1, vDSP_Length(half))
                     }
                     vDSP_fft_zrip(setup, &split, 1, vDSP_Length(log2n), FFTDirection(FFT_FORWARD))
                 }
@@ -394,8 +428,9 @@ enum SyncEngine {
         var cRe = [Float](repeating: 0, count: half)
         var cIm = [Float](repeating: 0, count: half)
         let binHz = sampleRate / Double(n)
-        let lo = max(1, Int(120 / binHz))
-        let hi = min(half - 1, Int(min(6500, sampleRate / 2 - 100) / binHz))
+        guard binHz.isFinite, binHz > 0 else { return nil }
+        let lo = max(1, Int(min(Double(half - 1), 120 / binHz)))
+        let hi = min(half - 1, Int(max(0, min(6500, sampleRate / 2 - 100) / binHz)))
         if lo < hi {
             for k in lo...hi {
                 let re = tRe[k] * rRe[k] + tIm[k] * rIm[k]
@@ -410,10 +445,12 @@ enum SyncEngine {
         var corr = [Float](repeating: 0, count: n)
         cRe.withUnsafeMutableBufferPointer { rp in
             cIm.withUnsafeMutableBufferPointer { ip in
-                var split = DSPSplitComplex(realp: rp.baseAddress!, imagp: ip.baseAddress!)
+                guard let rb = rp.baseAddress, let ib = ip.baseAddress else { return }
+                var split = DSPSplitComplex(realp: rb, imagp: ib)
                 vDSP_fft_zrip(setup, &split, 1, vDSP_Length(log2n), FFTDirection(FFT_INVERSE))
                 corr.withUnsafeMutableBytes { raw in
-                    vDSP_ztoc(&split, 1, raw.bindMemory(to: DSPComplex.self).baseAddress!, 2, vDSP_Length(half))
+                    guard let cb = raw.bindMemory(to: DSPComplex.self).baseAddress else { return }
+                    vDSP_ztoc(&split, 1, cb, 2, vDSP_Length(half))
                 }
             }
         }
@@ -438,15 +475,86 @@ enum SyncEngine {
         return (lag, Double(peak) / rms)
     }
 
+    /// Repairs a legacy RIFF WAV whose RIFF/data chunk sizes were left at 0 after an abrupt crash.
+    @discardableResult
+    static func repairWAVHeaderIfNeeded(_ url: URL) -> Bool {
+        guard url.pathExtension.lowercased() == "wav" else { return false }
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let fileSize = (attrs[.size] as? NSNumber)?.uint64Value,
+              fileSize >= 44, fileSize <= UInt64(UInt32.max) + 8,
+              let h = try? FileHandle(forUpdating: url) else { return false }
+        defer { try? h.close() }
+        func readU32LE(_ d: Data, at o: Int) -> UInt32 {
+            UInt32(d[o]) | (UInt32(d[o + 1]) << 8) | (UInt32(d[o + 2]) << 16) | (UInt32(d[o + 3]) << 24)
+        }
+        func readU16LE(_ d: Data, at o: Int) -> UInt16 {
+            UInt16(d[o]) | (UInt16(d[o + 1]) << 8)
+        }
+        guard let head = try? h.read(upToCount: 12), head.count == 12,
+              String(data: head[0..<4], encoding: .ascii) == "RIFF",
+              String(data: head[8..<12], encoding: .ascii) == "WAVE" else { return false }
+        let riffSize = readU32LE(head, at: 4)
+        var pos: UInt64 = 12
+        var blockAlign: UInt16 = 0
+        var chunks = 0
+        while pos + 8 <= fileSize && chunks < 64 {
+            chunks += 1
+            guard (try? h.seek(toOffset: pos)) != nil,
+                  let ch = try? h.read(upToCount: 8), ch.count == 8 else { return false }
+            let fourCC = String(data: ch[0..<4], encoding: .ascii) ?? ""
+            let size = readU32LE(ch, at: 4)
+            if fourCC == "fmt " && size >= 16 {
+                if let body = try? h.read(upToCount: 16), body.count >= 14 {
+                    blockAlign = readU16LE(body, at: 12)
+                }
+            } else if fourCC == "data" {
+                let payloadStart = pos + 8
+                guard fileSize > payloadStart else { return false }
+                var actualData = fileSize - payloadStart
+                if blockAlign > 0 { actualData -= actualData % UInt64(blockAlign) }
+                guard actualData > 0, actualData <= UInt64(UInt32.max) else { return false }
+                let needsRepair = riffSize == 0 || size == 0 || (riffSize <= 36 && actualData > 0)
+                guard needsRepair else { return false }
+                var newRiff = UInt32(min(UInt64(UInt32.max), payloadStart + actualData - 8)).littleEndian
+                var newData = UInt32(actualData).littleEndian
+                do {
+                    try h.seek(toOffset: 4)
+                    try h.write(contentsOf: Data(bytes: &newRiff, count: 4))
+                    try h.seek(toOffset: pos + 4)
+                    try h.write(contentsOf: Data(bytes: &newData, count: 4))
+                    try h.synchronize()
+                    return true
+                } catch {
+                    return false
+                }
+            }
+            let step = UInt64(size) + (UInt64(size) & 1)
+            if step > fileSize - pos - 8 { break }
+            pos += 8 + step
+        }
+        return false
+    }
+
     // MARK: - Rendering
 
-    /// Writes a 24-bit WAV at the external file's sample rate whose sample 0 lines up with the first video frame
-    /// and whose length equals the video duration. Drift is removed by resampling.
+    /// Writes a 24-bit PCM file (CAF or WAV by extension) at the external file's sample rate whose sample 0
+    /// lines up with the first video frame and whose length equals the video duration. Drift is removed by resampling.
     static func renderAligned(audioURL: URL, offset: Double, drift: Double, duration: Double, outputURL: URL) throws {
+        repairWAVHeaderIfNeeded(audioURL)
         let inFile = try AVAudioFile(forReading: audioURL, commonFormat: .pcmFormatFloat32, interleaved: false)
         let fmt = inFile.processingFormat
         let sr = fmt.sampleRate
         let ch = fmt.channelCount
+        guard sr.isFinite, sr > 0, duration.isFinite, duration > 0,
+              offset.isFinite, drift.isFinite, abs(1 + drift) > 1e-6 else {
+            throw Failure.read("invalid audio timing parameters")
+        }
+        let totalD = (duration * sr).rounded()
+        let skipD = (offset / (1 + drift) * sr).rounded()
+        guard totalD.isFinite, totalD > 0, totalD < Double(Int64.max / 2),
+              skipD.isFinite, abs(skipD) < Double(Int64.max / 2) else {
+            throw Failure.read("audio duration or offset out of range")
+        }
         try? FileManager.default.removeItem(at: outputURL)
         let outFile = try AVAudioFile(forWriting: outputURL, settings: [
             AVFormatIDKey: kAudioFormatLinearPCM,
@@ -459,10 +567,11 @@ enum SyncEngine {
         ], commonFormat: .pcmFormatFloat32, interleaved: false)
         defer { outFile.close() }
 
-        let total = Int64((duration * sr).rounded())
+        let total = Int64(totalD)
         var written: Int64 = 0
         let chunk: AVAudioFrameCount = 32768
-        guard let scratch = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: chunk) else { return }
+        guard let scratch = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: chunk),
+              let scratchData = scratch.floatChannelData else { return }
 
         func write(_ buf: AVAudioPCMBuffer, from start: Int) throws {
             let available = Int64(buf.frameLength) - Int64(start)
@@ -471,9 +580,10 @@ enum SyncEngine {
             if start == 0 && n == Int(buf.frameLength) {
                 try outFile.write(from: buf)
             } else {
+                guard let srcData = buf.floatChannelData else { return }
                 scratch.frameLength = AVAudioFrameCount(n)
                 for c in 0..<Int(ch) {
-                    scratch.floatChannelData![c].update(from: buf.floatChannelData![c] + start, count: n)
+                    scratchData[c].update(from: srcData[c] + start, count: n)
                 }
                 try outFile.write(from: scratch)
             }
@@ -481,12 +591,13 @@ enum SyncEngine {
         }
 
         func writeSilence(_ frames: Int64) throws {
-            guard let z = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: chunk) else { return }
+            guard let z = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: chunk),
+                  let zData = z.floatChannelData else { return }
             var remaining = min(frames, total - written)
             while remaining > 0 {
                 let n = AVAudioFrameCount(min(remaining, Int64(chunk)))
                 z.frameLength = n
-                for c in 0..<Int(ch) { vDSP_vclr(z.floatChannelData![c], 1, vDSP_Length(n)) }
+                for c in 0..<Int(ch) { vDSP_vclr(zData[c], 1, vDSP_Length(n)) }
                 try outFile.write(from: z)
                 written += Int64(n)
                 remaining -= Int64(n)
@@ -494,7 +605,7 @@ enum SyncEngine {
         }
 
         // In the drift-corrected timeline, video time 0 sits at offset / (1 + drift).
-        var skip = Int64((offset / (1 + drift) * sr).rounded())
+        var skip = Int64(skipD)
         if skip < 0 {
             try writeSilence(-skip)   // DJI recording started after the video
             skip = 0
@@ -514,6 +625,8 @@ enum SyncEngine {
                                             channels: ch, interleaved: false),
                   let converter = AVAudioConverter(from: inFmt, to: fmt),
                   let feed = AVAudioPCMBuffer(pcmFormat: inFmt, frameCapacity: chunk),
+                  let feedData = feed.floatChannelData,
+                  let readData = readBuf.floatChannelData,
                   let outBuf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: chunk) else {
                 throw Failure.read("could not create resampler")
             }
@@ -538,7 +651,7 @@ enum SyncEngine {
                     }
                     feed.frameLength = readBuf.frameLength
                     for c in 0..<Int(ch) {
-                        feed.floatChannelData![c].update(from: readBuf.floatChannelData![c], count: Int(readBuf.frameLength))
+                        feedData[c].update(from: readData[c], count: Int(readBuf.frameLength))
                     }
                     inStatus.pointee = .haveData
                     return feed
