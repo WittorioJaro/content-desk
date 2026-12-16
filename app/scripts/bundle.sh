@@ -14,13 +14,13 @@ home=""
 [ "${1:-}" = "--home" ] && home="$2"
 
 source "$HOME/.cargo/env" 2>/dev/null || true
-cargo build --release -p content-desk-app -p wd-core
-(cd ../recorder && swift build -c release --product content-desk-recorder 2>&1 | grep -E "error|warning: unre|Compiling|Build" || true)
+cargo build --locked --release -p content-desk-app -p wd-core
+(cd ../recorder && swift build -c release --product content-desk-recorder 2>&1 | awk '/error|warning: unre|Compiling|Build/')
 recorder="../recorder/.build/release/content-desk-recorder"
 [ -x "$recorder" ] || { echo "The recorder didn't build (cd recorder && swift build -c release)" >&2; exit 1; }
-# The Edit step's toolkit runs from the checkout (editor/, Node); make sure its packages are there.
+# Include the toolkit and native canvas dependency for this architecture.
 if command -v npm >/dev/null && [ ! -d ../editor/node_modules/@napi-rs/canvas ]; then
-  (cd ../editor && npm install --no-audit --no-fund --silent) || echo "warning: npm install in editor/ failed; the Edit step won't run" >&2
+  (cd ../editor && npm ci --no-audit --no-fund)
 fi
 
 name="Content Desk"
@@ -31,6 +31,14 @@ cp target/release/content-desk "$app/Contents/MacOS/content-desk"
 cp target/release/content-desk-cli "$app/Contents/MacOS/content-desk-cli"
 cp "$recorder" "$app/Contents/MacOS/content-desk-recorder"
 cp desktop/icons/icon.icns "$app/Contents/Resources/icon.icns"
+resources="$app/Contents/Resources"
+mkdir -p "$resources/editor" "$resources/app/ui" "$resources/agents" "$resources/recorder"
+rsync -a --exclude=.DS_Store --exclude=__pycache__ --exclude=.bin ../editor/{bin,kit,lib,native,scenes,node_modules,package.json} "$resources/editor/"
+rsync -a ui/shared "$resources/app/ui/"
+rsync -a ../agents/content-desk-edit "$resources/agents/"
+rsync -a --exclude=xcuserdata --exclude=.DS_Store ../recorder/{iOS,Shared,TetherCam.xcodeproj} "$resources/recorder/"
+node "$resources/editor/bin/cdedit.mjs" help >/dev/null
+(cd "$resources/editor" && node -e 'require("@napi-rs/canvas").createCanvas(2,2)')
 version="$(grep -m1 '"version"' desktop/tauri.conf.json | sed -E 's/.*"([0-9.]+)".*/\1/')"
 env_block=""
 if [ -n "$home" ]; then
@@ -64,6 +72,9 @@ identity="$(security find-identity -v -p codesigning 2>/dev/null | grep -m1 -o '
 # Inside out: helpers first, then the app. Over SSH the login keychain is locked and signing with your identity
 # fails; then it's signed ad-hoc (macOS asks for the microphone again after each such rebuild).
 sign() {
+  for native in "$resources"/editor/node_modules/@napi-rs/canvas-darwin-*/*.node; do
+    codesign --force --sign "$1" "$native" >/dev/null 2>&1 || return 1
+  done
   for bin in content-desk-recorder content-desk-cli; do
     codesign --force --sign "$1" --identifier "local.contentdesk.${bin#content-desk-}" "$app/Contents/MacOS/$bin" >/dev/null 2>&1 || return 1
   done

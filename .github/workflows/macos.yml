@@ -1,0 +1,72 @@
+name: Content Desk for Mac
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  mac:
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24
+      - name: Install build dependencies
+        run: |
+          set -e
+          test "$(uname -m)" = arm64
+          npm ci --prefix editor
+          rustup default stable
+      - name: Test shared models and player
+        run: |
+          node --test app/bench/*.test.mjs
+          swift run ContentDeskChecks
+      - name: Build and verify
+        run: |
+          make app
+          app/scripts/release.sh package
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: Content-Desk-arm64
+          path: app/target/release-assets/
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.repository == 'WittorioJaro/content-desk'
+    needs: mac
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: Content-Desk-arm64
+          path: app/target/release-assets
+      - name: Prepare signer
+        run: |
+          (cd app/target/release-assets && sha256sum --check SHA256SUMS)
+          npm install --prefix "$RUNNER_TEMP/signer" --ignore-scripts @tauri-apps/cli@2.13.1
+      - name: Sign versioned update
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.CONTENT_DESK_UPDATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ''
+        run: TAURI_CLI="$RUNNER_TEMP/signer/node_modules/.bin/tauri" app/scripts/release.sh sign
+      - name: Publish stable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "Content Desk $GITHUB_REF_NAME" \
+            --notes-file app/RELEASE.md app/target/release-assets/*

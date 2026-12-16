@@ -3206,6 +3206,12 @@ desk.edit.onMotion?.(async ({id,tpl,props}) => {
   await desk.edit.motionResult(id,message);
 });
 export const editStep = {
+  async prepareUpdate() {
+    if (visible) pause();
+    while (pendingSaves) await saving;
+    if (saveError) throw Error('Save your edit before updating. ' + saveError);
+    if (renderTimers.size || renderQueue.length || rendering.size) throw Error('Wait for graphics to finish rendering.');
+  },
   async openGallery() {
     if (!projectId) return;
     pause();

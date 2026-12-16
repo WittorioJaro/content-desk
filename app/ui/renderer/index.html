@@ -63,12 +63,21 @@
         <svg viewBox="0 0 24 24"><path d="M12 3.5l1.9 5.1 5.1 1.9-5.1 1.9L12 17.5l-1.9-5.1L5 10.5l5.1-1.9z"/><path d="M18.5 16.5l.7 1.8 1.8.7-1.8.7-.7 1.8-.7-1.8-1.8-.7 1.8-.7z"/></svg>
         <span class="badge" id="sparks-badge" hidden></span>
       </button>
+      <button class="icon" id="btn-update" title="Check for updates" aria-label="Check for updates">
+        <svg viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></svg>
+      </button>
       <button class="icon" id="btn-sync" title="Sync" aria-label="Sync">
         <span class="sync-dot" id="sync-dot"></span>
       </button>
     </div>
   </header>
 
+  <dialog id="update-dialog" aria-labelledby="update-heading">
+    <h2 id="update-heading">Content Desk</h2>
+    <p id="update-status" role="status"></p>
+    <div><button class="ghost" id="update-close">Close</button>
+    <button class="primary" id="update-install" hidden>Update and restart</button></div>
+  </dialog>
   <main id="scroller">
     <article id="page">
       <figure id="page-cover" aria-label="Cover">

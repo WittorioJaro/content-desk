@@ -37,7 +37,10 @@ final class PhoneInstaller: ObservableObject {
     static let renewMargin: TimeInterval = 48 * 3600
 
     let sourceRoot: URL?
-    private var appURL: URL? { sourceRoot?.appendingPathComponent("build/Build/Products/Release-iphoneos/TetherCam.app") }
+    private var derivedData: URL {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Caches/ContentDesk/TetherCam")
+    }
+    private var appURL: URL? { derivedData.appendingPathComponent("Build/Products/Release-iphoneos/TetherCam.app") }
     private let logURL: URL
 
     private let queue = DispatchQueue(label: "tether.installer", qos: .utility)
@@ -288,7 +291,7 @@ final class PhoneInstaller: ObservableObject {
             "-project", root.appendingPathComponent("TetherCam.xcodeproj").path,
             "-scheme", "TetherCam", "-configuration", "Release",
             "-destination", "generic/platform=iOS",
-            "-derivedDataPath", root.appendingPathComponent("build").path,
+            "-derivedDataPath", derivedData.path,
             "-allowProvisioningUpdates",
             "CURRENT_PROJECT_VERSION=\(version)", "PRODUCT_BUNDLE_IDENTIFIER=\(Self.bundleID)"] + team + ["build"], timeout: 900, log: logURL)
         refreshSignedUntil()

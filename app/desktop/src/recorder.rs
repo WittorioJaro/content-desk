@@ -61,6 +61,9 @@ pub fn source_root() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("CONTENT_DESK_RECORDER_SOURCE") {
         return Some(PathBuf::from(p));
     }
+    if let Some(bundle) = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.parent()?.join("Resources/recorder"))) {
+        if bundle.join("TetherCam.xcodeproj").is_dir() { return Some(bundle); }
+    }
     let p = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../recorder"));
     let p = std::fs::canonicalize(&p).unwrap_or(p);
     p.join("TetherCam.xcodeproj").exists().then_some(p)

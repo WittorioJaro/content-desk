@@ -30,7 +30,7 @@ The iPhone is the camera (the **TetherCam** app, `recorder/iOS`), your microphon
 
 The recording engine is a Swift helper inside the app (`recorder/Engine`, run by `app/desktop/src/recorder.rs`), since Apple's capture, speech and muxing frameworks have no Rust equivalent. It needs macOS 26.
 
-**TetherCam signs and installs itself.** A free Apple developer account signs apps for 7 days, so when the iPhone is plugged in Content Desk checks TetherCam, re-signs it with `xcodebuild -allowProvisioningUpdates` when it has under 48 h left, installs it with `devicectl` and opens it. For that, the Mac that records needs **Xcode** with your Apple ID under **Xcode › Settings › Accounts**, and this checkout must stay where it was built from (the app finds `recorder/` there). Log: `~/Library/Logs/Content Desk/installer.log`. Before pairing, create `~/Library/Application Support/ContentDesk/tethercam.json` on the recording Mac with your own signing team and a unique bundle identifier, for example `{"team":"YOURTEAMID","bundleID":"com.example.my-tethercam"}`. Keep that file local. Existing installations should retain their original bundle identifier.
+**TetherCam signs and installs itself.** A free Apple developer account signs apps for 7 days, so when the iPhone is plugged in Content Desk checks TetherCam, re-signs it with `xcodebuild -allowProvisioningUpdates` when it has under 48 h left, installs it with `devicectl` and opens it. For that, the Mac that records needs **Xcode** with your Apple ID under **Xcode › Settings › Accounts**, and the bundled TetherCam project. Log: `~/Library/Logs/Content Desk/installer.log`. Before pairing, create `~/Library/Application Support/ContentDesk/tethercam.json` on the recording Mac with your own signing team and a unique bundle identifier, for example `{"team":"YOURTEAMID","bundleID":"com.example.my-tethercam"}`. Keep that file local. Existing installations should retain their original bundle identifier.
 
 ## 3. Edit & export
 
@@ -57,7 +57,13 @@ The toolkit is `editor/` (Node: `cdedit help`), the timeline model `app/ui/share
 
 ## Install on a Mac
 
-Build on each Apple silicon Mac with macOS 26, Rust, Xcode 26, Node 22 or newer and npm. Keep the checkout in place after building. The app locates its editing toolkit and camera project there. For video editing install ffmpeg and uv, then sign in to a supported agent.
+[Download Content Desk for Apple silicon](https://github.com/WittorioJaro/content-desk/releases/latest/download/Content-Desk-arm64.zip). Quit any old copy, unzip the download, and drag **Content Desk.app** into Applications. Versions before 3.1 need this one manual upgrade. After that, click the download icon beside Sync or use **Content Desk → Check for Updates…**. Updates are manual and signature-verified. GitHub builds are ad-hoc signed and have no Apple notarization. macOS may ask you to approve the app in Privacy & Security.
+
+The download includes the editor and TetherCam project. For video features use macOS 26 or newer. Install Node 22+, ffmpeg, uv, Google Chrome or Playwright Chromium and your editing agent. Recording with an iPhone also needs Xcode and the signing setup above.
+
+### Build from source
+
+Build on each Apple silicon Mac with macOS 26, Rust, Xcode 26, Node 22 or newer and npm. Release builds copy the toolkit and camera project into the app. For video editing install ffmpeg and uv, then sign in to a supported agent.
 
 ```sh
 git clone https://github.com/WittorioJaro/content-desk.git
@@ -194,6 +200,10 @@ One note per line; each lands in the Sparks backlog as your own note. Leading `-
 ## If saved data can't be loaded
 
 If `state.json` exists but can't be read (for example, it's corrupted or was edited by hand), Content Desk opens **read-only**: a red banner shows the error, editing is disabled, and nothing is written. The startup inbox import and sync are paused too. The file is left exactly as it was. To recover, fix `state.json` or move it aside (use **Show in Finder** on the banner), then relaunch. If there's no `state.json` at all, that's treated as a normal first launch.
+
+## GitHub builds and releases
+
+The [macOS workflow](.github/workflows/macos.yml) builds on main, pull requests and manual runs. To publish, update the version in `app/Cargo.toml` and `app/desktop/tauri.conf.json`, refresh `app/Cargo.lock` with `cargo check` in `app/`, update [release notes](app/RELEASE.md), test and push the matching stable `vX.Y.Z` tag. The release job signs the updater archive with the GitHub Actions secret `CONTENT_DESK_UPDATE_KEY`. Keep its private backup outside the repository. Changing the embedded public key breaks the update chain for older installs.
 
 ## Before publishing
 

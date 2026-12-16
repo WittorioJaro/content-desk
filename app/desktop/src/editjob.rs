@@ -42,10 +42,14 @@ struct Job {
 
 // ---- where things are ---------------------------------------------------------------------------------------
 
-/// editor/ in the checkout this app was built from (CONTENT_DESK_EDITOR overrides).
+/// Installed releases carry the toolkit. Development binaries use the checkout.
 pub fn editor_root() -> Option<PathBuf> {
     let p = std::env::var_os("CONTENT_DESK_EDITOR")
         .map(PathBuf::from)
+        .or_else(|| {
+            let kit = std::env::current_exe().ok()?.parent()?.parent()?.join("Resources/editor");
+            kit.is_dir().then_some(kit)
+        })
         .unwrap_or_else(|| PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../editor")));
     let p = std::fs::canonicalize(&p).unwrap_or(p);
     p.join("bin/cdedit.mjs").exists().then_some(p)

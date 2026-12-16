@@ -1630,7 +1630,47 @@ addEventListener('mousemove', (e) => {
   clearTimeout(edgeTimer); edgeTimer = null;
 });
 
+const updateDialog = $('#update-dialog');
+const updateStatus = $('#update-status');
+const updateInstall = $('#update-install');
+const updateClose = $('#update-close');
+let checking = false;
+async function checkUpdates() {
+  if (!updateDialog.open) updateDialog.showModal();
+  if (checking || updateClose.disabled) return;
+  checking = true;
+  updateInstall.hidden = true;
+  updateStatus.textContent = 'Checking GitHub for updates…';
+  try {
+    const { current, available } = await window.__TAURI__.core.invoke('app_update', { install: null });
+    updateStatus.textContent = available
+      ? `Version ${available} is available. You have ${current}. Content Desk will verify the download and restart.`
+      : `Content Desk ${current} is up to date.`;
+    updateInstall.hidden = !available;
+    updateInstall.dataset.version = available || '';
+  } catch (e) { updateStatus.textContent = 'Could not check for updates. ' + e; }
+  finally { checking = false; }
+}
+$('#btn-update').onclick = checkUpdates;
+updateClose.onclick = () => updateDialog.close();
+updateDialog.oncancel = e => { if (updateClose.disabled) e.preventDefault(); };
+updateDialog.onkeydown = e => e.stopPropagation();
+updateInstall.onclick = async () => {
+  updateClose.disabled = true;
+  updateInstall.hidden = true;
+  updateStatus.textContent = 'Downloading and verifying the update…';
+  try {
+    await queue;
+    await editStep.prepareUpdate();
+    await window.__TAURI__.core.invoke('app_update', { install: updateInstall.dataset.version });
+    updateStatus.textContent = 'No newer version available.';
+  } catch (e) { updateStatus.textContent = 'Update stopped. ' + e; }
+  finally { updateClose.disabled = false; }
+};
+
 desk.onCommand((c) => {
+  if (c === 'app-update') return checkUpdates();
+  if (updateDialog.open) return;
   ({ new: newPiece, articles: () => openDrawer('articles'), prompts: () => openDrawer('sparks'),
      covers: () => openOverlay('covers'), momentum: () => openOverlay('momentum'), sync: () => openOverlay('sync'),
      mode: () => setMode(isYT() ? 'x' : 'youtube'),

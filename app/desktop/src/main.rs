@@ -991,11 +991,47 @@ fn start_drag(core: State<'_, C>, window: tauri::WebviewWindow, what: Value) {
 
 // ---- Menu -----------------------------------------------------------------------------------------------
 
+// Only accept release assets from this repository. The updater also verifies their
+// signatures against the key embedded in the installed app before replacement.
+#[tauri::command]
+async fn app_update(app: AppHandle, install: Option<String>) -> Result<Value, String> {
+    use tauri_plugin_updater::UpdaterExt;
+    static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = LOCK.try_lock().map_err(|_| "An update check is already running.")?;
+    let current = app.package_info().version.to_string();
+    let updater = app.updater_builder().timeout(Duration::from_secs(120))
+        .build().map_err(|e| e.to_string())?;
+    let Some(update) = updater.check().await.map_err(|e| e.to_string())? else {
+        return Ok(json!({"current":current}));
+    };
+    let expected = format!("https://github.com/WittorioJaro/content-desk/releases/download/v{}/Content-Desk-arm64.app.tar.gz", update.version);
+    if update.download_url.as_str() != expected {
+        return Err("Unexpected release URL. Check the GitHub release.".into());
+    }
+    let Some(version) = install else {
+        return Ok(json!({"current":current, "available":update.version}));
+    };
+    if version != update.version { return Err("The release changed. Check for updates again.".into()); }
+    let core = app.state::<C>().inner().clone();
+    let idle = || {
+        if core.recorder.busy() || core.edit.busy() {
+            return Err("Finish recording, transferring, editing or exporting first.".to_string());
+        }
+        lock(&core.shared).ws.flush().map_err(|e| e.to_string())
+    };
+    idle()?;
+    let bytes = update.download(|_,_| {}, || {}).await.map_err(|e| e.to_string())?;
+    idle()?;
+    update.install(bytes).map_err(|e| e.to_string())?;
+    app.restart()
+}
+
 fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     let item = |id: &str, label: &str, accel: Option<&str>| MenuItem::with_id(app, id, label, true, accel);
     let sep = || PredefinedMenuItem::separator(app);
     let app_menu = Submenu::with_items(app, "Content Desk", true, &[
         &PredefinedMenuItem::about(app, Some("About Content Desk"), None)?,
+        &item("app-update", "Check for Updates…", None)?,
         &sep()?,
         &item("sync", "Sync Settings…", Some("CmdOrCtrl+Comma"))?,
         &sep()?,
@@ -1221,8 +1257,9 @@ fn main() {
     T0.get_or_init(std::time::Instant::now);
     mark("main");
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
-            init, op, check_inbox, open_link, set_sync, sync_now, export_cover, reveal, select_cover, cover_settings, consider_covers, suggest_covers,
+            app_update, init, op, check_inbox, open_link, set_sync, sync_now, export_cover, reveal, select_cover, cover_settings, consider_covers, suggest_covers,
             cover_image, read_image, save_image, pick_images, clipboard_write, clipboard_image, drag_prepare, start_drag,
             rec_open, rec_close, rec_send, rec_snapshot, reveal_project, project_info,
             open_gallery, edit_open, edit_state, edit_save, edit_start, edit_resume, edit_cancel, edit_run, edit_run_cancel, reveal_path, ui_log,
