@@ -1,4 +1,4 @@
-//! The Edit step's engine. The editing itself is done by an agent (`claude -p` with the content-desk-edit skill)
+//! The Edit step's engine. The editing itself is done by an agent with the content-desk-edit skill
 //! driving the `cdedit` toolkit (editor/ in the repo, Node). This module:
 //!
 //! - starts, follows and cancels that agent job for a project (one at a time), relaying what it does to the
@@ -9,6 +9,7 @@
 //! - watches the Edit folder so the window follows the agent's changes (`edit:file`);
 //! - serves the project's previews to the window's `<video>` elements (`cdmedia://`, with HTTP ranges).
 
+use crate::mediaserver::MediaServer;
 use crate::mlock;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -28,7 +29,8 @@ pub struct EditJobs {
     runs: Mutex<HashMap<String, u32>>,
     watcher: Mutex<Option<(PathBuf, notify::RecommendedWatcher)>>,
     /// Project folders the window may read media from (opened in the Edit step this session).
-    allowed: Mutex<Vec<PathBuf>>,
+    allowed: Arc<Mutex<Vec<PathBuf>>>,
+    media_http: Option<MediaServer>,
     seq: AtomicU64,
 }
 
@@ -53,8 +55,174 @@ fn skill_file(editor: &Path) -> PathBuf {
     editor.parent().unwrap_or(editor).join("agents/content-desk-edit/SKILL.md")
 }
 
-/// The model every editing job runs on (full edits, revisions and quick changes), unless editor.json overrides it.
-const DEFAULT_MODEL: &str = "opus";
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Provider {
+    #[default]
+    Claude,
+    Codex,
+    Antigravity,
+}
+
+impl Provider {
+    fn executable(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Antigravity => "agy",
+        }
+    }
+
+    fn model(self, settings: &Value, quick: bool) -> &str {
+        let (config, fallback) = match self {
+            Self::Claude => (settings, "opus"),
+            Self::Codex => (&settings["codex"], "gpt-6.3-astra"),
+            Self::Antigravity => (&settings["antigravity"], "gemini-4-neon-medium"),
+        };
+        let get = |key: &str| config[key].as_str().filter(|name| !name.trim().is_empty());
+        quick.then(|| get("quickModel")).flatten().or_else(|| get("model")).unwrap_or(fallback)
+    }
+
+    fn session<'a>(self, session: &'a Value, folder: &Path) -> Option<&'a str> {
+        let owner = session.get("provider").cloned().unwrap_or(json!(Self::Claude));
+        if owner != json!(self) || session["folder"] != json!(folder) { return None; }
+        session["sessionId"].as_str().filter(|id| !id.is_empty() && !id.starts_with('-'))
+    }
+
+    fn from_session<'a>(session: &'a Value, folder: &Path) -> Option<(Self, &'a str)> {
+        let provider = match session.get("provider") {
+            None | Some(Value::Null) => Self::Claude,
+            Some(v) => serde_json::from_value(v.clone()).ok()?,
+        };
+        let id = provider.session(session, folder)?;
+        Some((provider, id))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunMode {
+    New,
+    Quick,
+    Revision,
+    Continue { revision: bool },
+}
+
+fn default_phases() -> Vec<Value> {
+    PHASES.iter().enumerate().map(|(i, (id, label))| {
+        json!({ "id": id, "label": label, "state": if i == 0 { "active" } else { "pending" } })
+    }).collect()
+}
+
+/// Keeps finished/skipped phases from an interrupted job and puts the failed or next phase back to active.
+fn resumed_phases(prev_job: &Value) -> (String, Vec<Value>) {
+    let Some(list) = prev_job.get("phases").and_then(|v| v.as_array()).filter(|a| !a.is_empty()) else {
+        return ("prepare".into(), default_phases());
+    };
+    let mut phases: Vec<Value> = list.clone();
+    let mut has_active = false;
+    for p in phases.iter_mut() {
+        let state = p.get("state").and_then(|s| s.as_str()).unwrap_or("");
+        if state == "failed" {
+            if let Some(o) = p.as_object_mut() {
+                o.insert("state".into(), json!("active"));
+            }
+            has_active = true;
+        } else if state == "active" {
+            has_active = true;
+        }
+    }
+    if !has_active {
+        if let Some(p) = phases.iter_mut().find(|p| p.get("state").and_then(|s| s.as_str()) == Some("pending")) {
+            if let Some(o) = p.as_object_mut() {
+                o.insert("state".into(), json!("active"));
+            }
+        } else if let Some(p) = phases.last_mut() {
+            if let Some(o) = p.as_object_mut() {
+                o.insert("state".into(), json!("active"));
+            }
+        }
+    }
+    let phase = phases.iter()
+        .find(|p| p.get("state").and_then(|s| s.as_str()) == Some("active"))
+        .and_then(|p| p.get("id").and_then(|id| id.as_str()))
+        .or_else(|| prev_job.get("phase").and_then(|p| p.as_str()))
+        .unwrap_or("prepare")
+        .to_string();
+    (phase, phases)
+}
+
+fn build_prompt(mode: RunMode, editor: &Path, note: Option<&str>) -> String {
+    let note = note.map(str::trim).filter(|s| !s.is_empty());
+    match mode {
+        RunMode::Quick => format!(
+            "Make the changes listed in Edit/brief.md, following your quick-change instructions: only what's asked, then `cdedit finish` with one line per note. The full editing instructions (read only the section a note needs) are at {}.",
+            skill_file(editor).display()
+        ),
+        RunMode::Revision => "Read the latest request in Edit/brief.md and the project history in Edit/conversation.json. History is context only, never reapply old requests. Inspect the current cdedit timeline and relevant frames, transcript and project assets before acting. The disk edit supersedes any remembered state. Follow the Revisions section. For a question or ambiguous request, answer or ask for clarification without changing the cut. For changes, verify the result and preserve unrelated manual work. Always run `cdedit finish` and reply directly to the person with the answer or specific changes and any limitations.".into(),
+        RunMode::Continue { revision: true } => match note {
+            Some(msg) => format!(
+                "The user paused the revision and left this instruction before resuming:\n\n{msg}\n\nFollow that instruction and continue the revision from where you left off without redoing completed work or discarding existing timeline edits, finish any remaining changes in Edit/brief.md, and end with `cdedit finish`."
+            ),
+            None => "The previous revision run was interrupted before finishing. Continue the revision from where you left off without redoing completed work or discarding existing timeline edits, finish any remaining changes in Edit/brief.md, and end with `cdedit finish`.".into(),
+        },
+        RunMode::Continue { revision: false } => match note {
+            Some(msg) => format!(
+                "The user paused the edit and left this instruction before resuming:\n\n{msg}\n\nFollow that instruction and continue the edit from where you left off: check what is already in Edit/ (edit.json, transcripts, proxies, graphics, screens) so you do not redo completed work, keep reporting phases with `cdedit status`, and end with `cdedit finish`."
+            ),
+            None => "The previous edit run was interrupted before finishing. Continue the edit from where you left off: check what is already in Edit/ (edit.json, transcripts, proxies, graphics, screens) so you do not redo completed work, keep reporting phases with `cdedit status`, and end with `cdedit finish`.".into(),
+        },
+        RunMode::New => "Edit this video. The project folder is your working directory and Edit/brief.md is what the person asked for. Follow your content-desk-edit instructions from start to finish, reporting each phase with `cdedit status`, and end with `cdedit finish`.".into(),
+    }
+}
+
+fn build_task(mode: RunMode, instructions: &str, prompt: &str, cdedit_shim: &Path, protocol: &Path) -> String {
+    if matches!(mode, RunMode::Continue { .. }) {
+        format!(
+            "{prompt}\nUse the project working directory. If cdedit is not on PATH, invoke \"{}\" directly. The editing protocol is at {}.",
+            cdedit_shim.display(),
+            protocol.display()
+        )
+    } else {
+        format!(
+            "Content Desk editing protocol:\n{instructions}\n\nTask: {prompt}\nUse the project working directory. If cdedit is not on PATH, invoke \"{}\" directly.",
+            cdedit_shim.display()
+        )
+    }
+}
+
+fn normalize(provider: Provider, event: Value) -> Value {
+    let init = |id: &Value| json!({"type":"system", "subtype":"init", "session_id":id});
+    match provider {
+        Provider::Claude => event,
+        Provider::Codex => match event["type"].as_str() {
+            Some("thread.started") => init(&event["thread_id"]),
+            Some("item.started") if event["item"]["type"] == "command_execution" => {
+                let command = event["item"]["command"].as_str().unwrap_or_default();
+                json!({"type":"tool", "text":command.chars().take(160).collect::<String>()})
+            }
+            Some("item.completed") if event["item"]["type"] == "agent_message" => {
+                json!({"type":"text", "text":event["item"]["text"]})
+            }
+            Some("turn.completed") => json!({"type":"result", "is_error":false}),
+            Some("turn.failed") => json!({"type":"result", "is_error":true, "result":event["error"]["message"]}),
+            Some("error") => json!({"type":"result", "is_error":true, "result":event["message"]}),
+            _ => Value::Null,
+        },
+        Provider::Antigravity => match event["event"].as_str() {
+            Some("init") => init(&event["conversation_id"]),
+            Some("result") => {
+                let result = &event["result"];
+                let failed = result["status"] != "SUCCESS";
+                json!({"type":"result", "is_error":failed, "num_turns":result["num_turns"],
+                    "result":if failed { &result["error"] } else { &result["response"] }})
+            }
+            Some("step_update") if event["step_update"]["step_type"] == "agent_response" => {
+                json!({"type":"text", "text":event["step_update"]["text_delta"]})
+            }
+            _ => Value::Null,
+        },
+    }
+}
 
 /// The short protocol for quick changes (notes from the editor): one change, no full workflow.
 fn quick_file(editor: &Path) -> PathBuf {
@@ -65,7 +233,7 @@ fn home() -> PathBuf {
     std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
 }
 
-/// Apps opened from the Finder get a bare PATH; the toolkit needs node, ffmpeg, mlx_whisper, uvx and claude.
+/// Apps opened from the Finder get a bare PATH.
 fn tool_path(shim_dir: &Path) -> String {
     let h = home();
     let mut dirs: Vec<String> = vec![
@@ -89,12 +257,56 @@ fn tool_path(shim_dir: &Path) -> String {
     dirs.join(":")
 }
 
+fn managed_codex(root: &Path) -> Option<PathBuf> {
+    std::fs::read_dir(root).ok()?.flatten().filter_map(|entry| {
+        let version = entry.file_name().into_string().ok()?;
+        let parts = version.split('.').map(str::parse::<u32>).collect::<Result<Vec<_>, _>>().ok()?;
+        let bin = entry.path().join("bin/codex");
+        (parts.len() == 3 && bin.is_file() && root.join(format!(".{version}.verified.json")).is_file())
+            .then_some((parts, bin))
+    }).max_by_key(|(parts, _)| parts.clone()).map(|(_, bin)| bin)
+}
+
+fn managed_antigravity(root: &Path) -> Option<PathBuf> {
+    let active = read_json(&root.join("active.json"));
+    let release = active["releaseId"].as_str()?;
+    if release.len() != 64 || !release.bytes().all(|byte| byte.is_ascii_hexdigit()) { return None; }
+    let bin = root.join("versions").join(release).join("antigravity");
+    bin.is_file().then_some(bin)
+}
+
 fn find_in(path: &str, exe: &str) -> Option<PathBuf> {
-    path.split(':').map(|d| Path::new(d).join(exe)).find(|p| p.is_file())
+    let installed = path.split(':').map(|dir| Path::new(dir).join(exe)).find(|file| file.is_file());
+    let platform = if cfg!(target_arch = "aarch64") { "darwin-arm64" } else { "darwin-x64" };
+    match exe {
+        "codex" => managed_codex(&home().join("Library/Application Support/OpenBot/provider-runtimes/codex").join(platform)).or(installed),
+        "agy" => installed.or_else(|| managed_antigravity(&home().join(".t3/tools/antigravity-acp").join(platform))),
+        _ => installed,
+    }
 }
 
 fn read_json(p: &Path) -> Value {
     std::fs::read_to_string(p).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null)
+}
+
+// Keep the live turn in job.json. Snapshot only the conversation when another turn
+// starts so tool logs and the original brief do not accumulate on every revision.
+fn remember_turn(e: &Path, revision: bool) -> Result<(), String> {
+    let path = e.join("conversation.json");
+    let mut turns: Vec<Value> = if revision && path.exists() {
+        serde_json::from_slice(&std::fs::read(&path).map_err(|x| x.to_string())?).map_err(|x| x.to_string())?
+    } else { Vec::new() };
+    let prev = read_json(&e.join("job.json"));
+    if revision && prev["id"].is_string() && !turns.iter().any(|t| t["id"] == prev["id"]) {
+        let mut turn = json!({});
+        for key in ["id","provider","revision","state","summary","result","message","startedAt","steering"] {
+            if let Some(value) = prev.get(key) { turn[key] = value.clone(); }
+        }
+        let brief = prev["brief"].as_str().unwrap_or_default();
+        turn["brief"] = json!(brief.split("\n---\nThe original brief:\n\n").next().unwrap_or_default());
+        turns.push(turn);
+    }
+    write_atomic(&path, &serde_json::to_vec_pretty(&turns).unwrap()).map_err(|x| x.to_string())
 }
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -112,6 +324,77 @@ fn write_atomic(p: &Path, bytes: &[u8]) -> std::io::Result<()> {
         return Err(e);
     }
     Ok(())
+}
+
+fn lock_timeline(dir: &Path) -> std::io::Result<std::fs::File> {
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true).open(dir.join("edit.json.lock"))?;
+    file.lock()?;
+    Ok(file)
+}
+
+/// The window's save of Edit/edit.json, refused (with what's there) unless the file is still at `base_rev`.
+///
+/// Never writes over what it can't check: a file that exists but can't be read or parsed is an error (the window
+/// keeps its copy and tries again later), not "no file" — overwriting it would drop whatever the agent wrote. A
+/// file that is gone while the window built on a saved rev (a new edit archived it to Edit/history/) is a
+/// conflict with no edit: the window's old timeline must not come back as the new edit's.
+fn save_edit(folder: &Path, mut edit: Value, base_rev: i64) -> Value {
+    let _lock = match lock_timeline(&folder.join("Edit")) {
+        Ok(lock) => lock,
+        Err(e) => return json!({ "ok": false, "error": format!("Cannot lock timeline: {e}") }),
+    };
+    let file = folder.join("Edit/edit.json");
+    let cur = match std::fs::read(&file) {
+        Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+            Ok(v) => v,
+            Err(e) => return json!({ "ok": false, "error": format!("edit.json can’t be read right now ({e}); not overwritten") }),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if base_rev > 0 {
+                return json!({ "ok": false, "conflict": true, "edit": Value::Null });
+            }
+            Value::Null
+        }
+        Err(e) => return json!({ "ok": false, "error": format!("edit.json can’t be read right now ({e}); not overwritten") }),
+    };
+    let cur_rev = cur.get("rev").and_then(|v| v.as_i64()).unwrap_or(0);
+    if !cur.is_null() && cur_rev != base_rev {
+        return json!({ "ok": false, "conflict": true, "edit": cur });
+    }
+    let Some(o) = edit.as_object_mut() else {
+        return json!({ "ok": false, "error": "not a timeline" });
+    };
+    let rev = o.get("rev").and_then(|v| v.as_i64()).unwrap_or(0).max(cur_rev + 1);
+    o.insert("rev".into(), json!(rev));
+    o.insert("updatedAt".into(), json!(now_iso()));
+    match serde_json::to_vec_pretty(&edit).map_err(|e| e.to_string()).and_then(|b| write_atomic(&file, &b).map_err(|e| e.to_string())) {
+        Ok(()) => json!({ "ok": true, "edit": edit }),
+        Err(e) => json!({ "ok": false, "error": e }),
+    }
+}
+
+/// A new edit starts from a clean timeline: the current one moves to Edit/history/ (returned, to put back if the
+/// agent doesn't start). An archive that already has that name is never overwritten.
+fn archive_edit(edit_dir: &Path) -> Option<PathBuf> {
+    let cur = edit_dir.join("edit.json");
+    if !cur.exists() {
+        return None;
+    }
+    let hist = edit_dir.join("history");
+    let _ = std::fs::create_dir_all(&hist);
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let to = (0..1000)
+        .map(|n| hist.join(if n == 0 { format!("edit-{stamp}.json") } else { format!("edit-{stamp}-{n}.json") }))
+        .find(|p| !p.exists())?;
+    std::fs::rename(&cur, &to).ok().map(|_| to)
+}
+
+/// Puts an archived timeline back when the agent never started (unless something wrote a new one meanwhile).
+fn unarchive_edit(edit_dir: &Path, archived: &Path) {
+    let cur = edit_dir.join("edit.json");
+    if !cur.exists() {
+        let _ = std::fs::rename(archived, cur);
+    }
 }
 
 fn now_iso() -> String {
@@ -138,13 +421,22 @@ fn kill_group(pid: u32) {
 
 impl EditJobs {
     pub fn new(app: AppHandle, data_root: PathBuf) -> Arc<EditJobs> {
+        let allowed = Arc::new(Mutex::new(Vec::new()));
+        let media_http = match MediaServer::start(allowed.clone()) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                eprintln!("mediaserver: failed to start ({e}); falling back to cdmedia://");
+                None
+            }
+        };
         Arc::new(EditJobs {
             app,
             data_root,
             job: Mutex::new(None),
             runs: Mutex::new(HashMap::new()),
             watcher: Mutex::new(None),
-            allowed: Mutex::new(Vec::new()),
+            allowed,
+            media_http,
             seq: AtomicU64::new(0),
         })
     }
@@ -178,7 +470,7 @@ impl EditJobs {
         };
         let path = tool_path(&self.data_root.join("editor/bin"));
         let mut missing = vec![];
-        for exe in ["node", "ffmpeg", "claude"] {
+        for exe in ["node", "ffmpeg"] {
             if find_in(&path, exe).is_none() {
                 missing.push(exe);
             }
@@ -190,13 +482,19 @@ impl EditJobs {
             return json!({ "ok": false, "error": format!("Missing on this Mac: {} (see `cdedit doctor`).", missing.join(", ")) });
         }
         let kit = self.brand_kit();
-        json!({ "ok": true, "editor": editor, "kit": kit, "fonts": self.data_root.join("editor/fonts") })
+        let settings = read_json(&self.data_root.join("editor.json"));
+        let providers = [Provider::Claude, Provider::Codex, Provider::Antigravity].map(|provider| {
+            let exe = provider.executable();
+            json!({ "id": provider, "exe": exe, "installed": find_in(&path, exe).is_some(),
+                "model": provider.model(&settings, false), "quickModel": provider.model(&settings, true) })
+        });
+        json!({ "ok": true, "editor": editor, "kit": kit, "fonts": self.data_root.join("editor/fonts"), "providers": providers })
     }
 
     /// The brand kit folder (editor settings, else the default).
     fn brand_kit(&self) -> PathBuf {
         let settings = read_json(&self.data_root.join("editor.json"));
-        settings.get("brandKit").and_then(|v| v.as_str()).map(PathBuf::from).unwrap_or_else(|| home().join("Documents/Projects/victorjaro-site/assets"))
+        settings.get("brandKit").and_then(|v| v.as_str()).map(PathBuf::from).unwrap_or_else(|| editor_root().unwrap_or_default().join("kit"))
     }
 
     fn command(&self, program: &str, folder: &Path) -> Result<Command, String> {
@@ -225,7 +523,7 @@ impl EditJobs {
         {
             // The project, plus what the editor draws graphics with: the scene templates and api, the brand kit
             // (background, images) and the brand fonts.
-            let mut roots = vec![folder.to_path_buf(), self.brand_kit(), self.data_root.join("editor/fonts")];
+            let mut roots = vec![folder.to_path_buf(), self.brand_kit(), self.data_root.join("editor/fonts"), self.data_root.join("editor/motion/previews")];
             if let Some(ed) = editor_root() {
                 roots.push(ed.join("scenes"));
                 roots.push(ed.join("lib/scene"));
@@ -261,11 +559,13 @@ impl EditJobs {
             "job": read_json(&e.join("job.json")),
             "brief": std::fs::read_to_string(e.join("brief.md")).ok(),
             "session": read_json(&e.join("session.json")),
+            "conversation": read_json(&e.join("conversation.json")),
             "log": log,
             "running": self.running().as_deref() == Some(folder),
             "busyElsewhere": self.running().map_or(false, |f| f != folder),
             "exports": exports(folder),
             "toolkit": self.toolkit(),
+            "mediaBase": self.media_http.as_ref().map(|s| s.base_url()),
         })
     }
 
@@ -281,7 +581,7 @@ impl EditJobs {
             let Ok(ev) = res else { return };
             for p in ev.paths {
                 let Some(name) = p.file_name().and_then(|n| n.to_str()) else { continue };
-                if !matches!(name, "edit.json" | "job.json" | "brief.md") {
+                if !matches!(name, "edit.json" | "job.json" | "brief.md" | "session.json") {
                     continue;
                 }
                 let n = me.seq.fetch_add(1, Ordering::SeqCst) + 1;
@@ -304,22 +604,8 @@ impl EditJobs {
     }
 
     /// Saves the window's version of edit.json if nobody changed it since the window read `base_rev`.
-    pub fn save(&self, folder: &Path, mut edit: Value, base_rev: i64) -> Value {
-        let file = folder.join("Edit/edit.json");
-        let cur = read_json(&file);
-        let cur_rev = cur.get("rev").and_then(|v| v.as_i64()).unwrap_or(0);
-        if !cur.is_null() && cur_rev != base_rev {
-            return json!({ "ok": false, "conflict": true, "edit": cur });
-        }
-        if let Some(o) = edit.as_object_mut() {
-            let rev = o.get("rev").and_then(|v| v.as_i64()).unwrap_or(0).max(cur_rev + 1);
-            o.insert("rev".into(), json!(rev));
-            o.insert("updatedAt".into(), json!(now_iso()));
-        }
-        match serde_json::to_vec_pretty(&edit).map_err(|e| e.to_string()).and_then(|b| write_atomic(&file, &b).map_err(|e| e.to_string())) {
-            Ok(()) => json!({ "ok": true, "edit": edit }),
-            Err(e) => json!({ "ok": false, "error": e }),
-        }
+    pub fn save(&self, folder: &Path, edit: Value, base_rev: i64) -> Value {
+        save_edit(folder, edit, base_rev)
     }
 
     // ---- the agent ---------------------------------------------------------------------------------------
@@ -335,8 +621,86 @@ impl EditJobs {
     /// Starts the editing agent on a project with this brief. `resume`: continue the last session (revisions).
     /// `quick`: the person's notes from the editor, done in a fresh, small session with the quick-change protocol
     /// (QUICK.md): only what's asked, no phases, no re-reading the whole project.
-    pub fn start(self: &Arc<Self>, folder: &Path, brief: &str, resume: bool, quick: bool, model: Option<String>) -> Result<(), String> {
+    pub fn start(self: &Arc<Self>, folder: &Path, brief: &str, resume: bool, quick: bool, model: Option<String>, provider: Provider) -> Result<(), String> {
         let resume = resume || quick;
+        let mode = if quick { RunMode::Quick } else if resume { RunMode::Revision } else { RunMode::New };
+        self.preflight(folder)?;
+        let settings = read_json(&self.data_root.join("editor.json"));
+        let model = model.as_deref().filter(|name| !name.trim().is_empty()).unwrap_or_else(|| provider.model(&settings, quick)).to_string();
+        let cmd = self.command(provider.executable(), folder)?;
+
+        let e = folder.join("Edit");
+        std::fs::create_dir_all(&e).map_err(|x| x.to_string())?;
+        remember_turn(&e, resume)?;
+        write_atomic(&e.join("brief.md"), brief.as_bytes()).map_err(|x| x.to_string())?;
+
+        let session = read_json(&e.join("session.json"));
+        let resume_id = if resume && !quick { provider.session(&session, folder).map(str::to_string) } else { None };
+
+        // A fresh job file (the agent's `cdedit status` calls move it along). A revision keeps the timeline.
+        let job_id = format!("job-{}", chrono::Utc::now().timestamp_millis());
+        let job = json!({
+            "id": job_id, "state": "running", "startedAt": now_iso(), "updatedAt": now_iso(), "brief": brief,
+            "revision": resume, "quick": quick, "phase": "prepare", "message": if quick { "Reading your notes" } else { "Starting the editor" },
+            "progress": null, "phases": default_phases(), "log": [], "provider": provider, "model": model,
+        });
+        write_atomic(&e.join("job.json"), serde_json::to_vec_pretty(&job).unwrap().as_slice()).map_err(|x| x.to_string())?;
+        // A new edit starts from a clean timeline; the old one is kept in Edit/history/ (and put back if the
+        // agent doesn't start: a failed start must not leave the project without its edit).
+        let archived = if resume {
+            None
+        } else {
+            let _ = std::fs::remove_file(e.join("job.log"));
+            let _ = std::fs::remove_file(e.join("session.json"));
+            let _lock = lock_timeline(&e).map_err(|err| err.to_string())?;
+            let archived = archive_edit(&e);
+            if archived.is_none() && e.join("edit.json").try_exists().map_err(|err| err.to_string())? {
+                return Err("Cannot archive existing timeline".into());
+            }
+            archived
+        };
+
+        self.launch(cmd, folder, provider, &model, mode, resume_id.as_deref(), None, archived)
+    }
+
+    /// Resumes an interrupted editing session recorded in `Edit/session.json`, preserving `edit.json`, `job.log`,
+    /// `brief.md`, and completed phases. Optional `message` steers the agent on the resumed turn.
+    pub fn resume(self: &Arc<Self>, folder: &Path, message: Option<String>, model: Option<String>) -> Result<(), String> {
+        self.preflight(folder)?;
+        let e = folder.join("Edit");
+        let session = read_json(&e.join("session.json"));
+        let (provider, session_id) = Provider::from_session(&session, folder)
+            .ok_or_else(|| "No resumable session found for this project.".to_string())?;
+        let session_id = session_id.to_string();
+        let cmd = self.command(provider.executable(), folder)?;
+        let prev_job = read_json(&e.join("job.json"));
+        let was_revision = prev_job["revision"] == json!(true);
+        let brief = std::fs::read_to_string(e.join("brief.md"))
+            .ok()
+            .or_else(|| prev_job["brief"].as_str().map(String::from))
+            .unwrap_or_default();
+        let settings = read_json(&self.data_root.join("editor.json"));
+        let model = model.as_deref().filter(|name| !name.trim().is_empty()).unwrap_or_else(|| provider.model(&settings, false)).to_string();
+        let (phase, phases) = resumed_phases(&prev_job);
+        let mut steering = prev_job["steering"].as_array().cloned().unwrap_or_default();
+        if let Some(msg) = message.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            steering.push(json!(msg));
+        }
+        let job_id = format!("job-{}", chrono::Utc::now().timestamp_millis());
+        let job = json!({
+            "id": job_id, "state": "running", "startedAt": now_iso(), "updatedAt": now_iso(), "brief": brief,
+            "revision": was_revision, "steering": steering, "quick": false, "phase": phase, "message": "Resuming the editor",
+            "progress": null, "phases": phases,
+            "log": prev_job.get("log").cloned().filter(|v| v.is_array()).unwrap_or_else(|| json!([])),
+            "provider": provider, "model": model,
+        });
+        write_atomic(&e.join("job.json"), serde_json::to_vec_pretty(&job).unwrap().as_slice()).map_err(|x| x.to_string())?;
+
+        let note = message.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        self.launch(cmd, folder, provider, &model, RunMode::Continue { revision: was_revision }, Some(&session_id), note, None)
+    }
+
+    fn preflight(&self, folder: &Path) -> Result<(), String> {
         if let Some(f) = self.running() {
             return Err(if f == folder { "An edit is already running for this project.".into() } else { "Another project is being edited right now. Wait for it or stop it first.".into() });
         }
@@ -347,87 +711,91 @@ impl EditJobs {
         if takes(folder).is_empty() {
             return Err("No takes yet: record some in the Record step first.".into());
         }
+        Ok(())
+    }
+
+    fn launch(self: &Arc<Self>, mut cmd: Command, folder: &Path, provider: Provider, model: &str, mode: RunMode, resume_id: Option<&str>, note: Option<&str>, archived: Option<PathBuf>) -> Result<(), String> {
         let editor = editor_root().ok_or("no toolkit")?;
-        let e = folder.join("Edit");
-        std::fs::create_dir_all(&e).map_err(|x| x.to_string())?;
-        write_atomic(&e.join("brief.md"), brief.as_bytes()).map_err(|x| x.to_string())?;
-
-        let session = read_json(&e.join("session.json"));
-        // Claude keeps sessions per working directory: one from before the folder moved (or was renamed) can't be
-        // resumed, so the revision starts a fresh session (everything it needs is in the project's files).
-        let same_folder = session.get("folder").and_then(|v| v.as_str()) == Some(&folder.display().to_string());
-        let resume_id = if resume && !quick && same_folder { session.get("sessionId").and_then(|v| v.as_str()).map(String::from) } else { None };
-        // A fresh job file (the agent's `cdedit status` calls move it along). A revision keeps the timeline.
-        let job_id = format!("job-{}", chrono::Utc::now().timestamp_millis());
-        let phases: Vec<Value> = PHASES.iter().enumerate().map(|(i, (id, label))| json!({ "id": id, "label": label, "state": if i == 0 { "active" } else { "pending" } })).collect();
-        let job = json!({
-            "id": job_id, "state": "running", "startedAt": now_iso(), "updatedAt": now_iso(), "brief": brief,
-            "revision": resume, "quick": quick, "phase": "prepare", "message": if quick { "Reading your notes" } else { "Starting the editor" },
-            "progress": null, "phases": phases, "log": [],
-        });
-        write_atomic(&e.join("job.json"), serde_json::to_vec_pretty(&job).unwrap().as_slice()).map_err(|x| x.to_string())?;
-        if !resume {
-            let _ = std::fs::remove_file(e.join("job.log"));
-            let _ = std::fs::remove_file(e.join("session.json"));
-            // A new edit starts from a clean timeline; the old one is kept in Edit/history/.
-            let cur = e.join("edit.json");
-            if cur.exists() {
-                let hist = e.join("history");
-                let _ = std::fs::create_dir_all(&hist);
-                let _ = std::fs::rename(&cur, hist.join(format!("edit-{}.json", chrono::Local::now().format("%Y%m%d-%H%M%S"))));
-            }
-        }
-
         let settings = read_json(&self.data_root.join("editor.json"));
+        let quick = mode == RunMode::Quick;
+        let protocol = if quick { quick_file(&editor) } else { skill_file(&editor) };
+        let instructions = std::fs::read_to_string(&protocol).map_err(|err| format!("{}: {err}", protocol.display()))?;
+        let e = folder.join("Edit");
+
         let brand = self.brand_kit();
         let libs: Vec<PathBuf> = match settings.get("brollLibrary") {
             Some(Value::Array(a)) => a.iter().filter_map(|v| v.as_str()).map(PathBuf::from).collect(),
             Some(Value::String(s)) => vec![PathBuf::from(s)],
-            _ => vec![PathBuf::from("/Volumes/Media/Youtube/LongForm/B-roll")],
+            _ => Vec::new(),
         };
-        let quick_prompt = format!(
-            "Make the changes listed in Edit/brief.md, following your quick-change instructions: only what's asked, then `cdedit finish` with one line per note. The full editing instructions (read only the section a note needs) are at {}.",
-            skill_file(&editor).display()
-        );
-        let prompt = if quick {
-            quick_prompt.as_str()
-        } else if resume_id.is_some() || resume {
-            "The person asked for changes to this edit. Read Edit/brief.md (it starts with **Revision**) and follow the Revisions section of your instructions: change only what's asked, then `cdedit finish` with a short summary of what changed."
-        } else {
-            "Edit this video. The project folder is your working directory and Edit/brief.md is what the person asked for. Follow your content-desk-edit instructions from start to finish, reporting each phase with `cdedit status`, and end with `cdedit finish`."
-        };
-        let mut cmd = self.command("claude", folder)?;
-        cmd.arg("-p").arg(prompt)
-            .args(["--output-format", "stream-json", "--verbose", "--permission-mode", "bypassPermissions"])
-            .arg("--append-system-prompt-file").arg(if quick { quick_file(&editor) } else { skill_file(&editor) })
-            .arg("--add-dir").arg(&editor)
-            .arg("--add-dir").arg(&brand)
-            .arg("--add-dir").arg(&self.data_root.join("editor"));
-        for l in &libs {
-            if l.exists() {
-                cmd.arg("--add-dir").arg(l);
+        let prompt = build_prompt(mode, &editor, note);
+        let task = build_task(mode, &instructions, &prompt, &self.data_root.join("editor/bin/cdedit"), &protocol);
+        let executable = cmd.get_program().to_owned();
+        cmd.env("CDEDIT_AGENT", provider.executable()).env("CDEDIT_MODEL", model).env("CDEDIT_AGENT_BIN", executable);
+        match provider {
+            Provider::Claude => {
+                cmd.arg("-p").arg(&prompt)
+                    .args(["--output-format", "stream-json", "--verbose", "--permission-mode", "bypassPermissions"])
+                    .arg("--append-system-prompt-file").arg(&protocol)
+                    .arg("--add-dir").arg(&editor)
+                    .arg("--add-dir").arg(&brand)
+                    .arg("--add-dir").arg(self.data_root.join("editor"));
+                for library in libs.iter().filter(|dir| dir.exists()) {
+                    cmd.arg("--add-dir").arg(library);
+                }
+                if let Some(id) = resume_id { cmd.args(["--resume", id]); }
+                cmd.args(["--model", model]);
+            }
+            Provider::Codex => {
+                cmd.args(["exec", "--json", "--skip-git-repo-check", "--sandbox", "workspace-write", "--model", model])
+                    .arg("--add-dir").arg(self.data_root.join("editor"));
+                if let Some(id) = resume_id { cmd.args(["resume", id]); }
+                cmd.arg(task);
+            }
+            Provider::Antigravity => {
+                // Print mode silently declines interactive shell confirmations. Keep the
+                // terminal sandbox and expose the shim's actual JS imports as well.
+                cmd.args(["--output-format", "stream-json", "--model", model, "--sandbox", "--mode", "auto"])
+                    .args(["--settings", r#"{"permissions":{"allow":["command(cdedit)"]}}"#])
+                    .arg("--add-dir").arg(self.data_root.join("editor"));
+                cmd.arg("--add-dir").arg(&editor);
+                if let Some(root) = editor.parent() {
+                    cmd.arg("--add-dir").arg(root.join("app/ui/shared"));
+                    cmd.arg("--add-dir").arg(root.join("agents/content-desk-edit"));
+                }
+                if brand.is_dir() { cmd.arg("--add-dir").arg(&brand); }
+                for library in libs.iter().filter(|dir| dir.is_dir()) {
+                    cmd.arg("--add-dir").arg(library);
+                }
+                // The CLI can pick its last workspace root for shell commands.
+                cmd.arg("--add-dir").arg(folder);
+                if let Some(id) = resume_id { cmd.args(["--conversation", id]); }
+                cmd.arg("-p").arg(format!("{task}\nUse project directory {} for every command and edit.", folder.display()));
             }
         }
-        if let Some(id) = &resume_id {
-            cmd.arg("--resume").arg(id);
-        }
-        // Every job runs on Opus unless editor.json says otherwise ("model"; "quickModel" for quick changes only).
-        let setting = |k: &str| settings.get(k).and_then(|v| v.as_str()).filter(|m| !m.is_empty()).map(String::from);
-        let model = model
-            .filter(|m| !m.is_empty())
-            .or_else(|| if quick { setting("quickModel") } else { None })
-            .or_else(|| setting("model"))
-            .or_else(|| Some(DEFAULT_MODEL.to_string()));
-        if let Some(m) = model {
-            cmd.arg("--model").arg(m);
-        }
-        let mut child = cmd.spawn().map_err(|x| format!("Couldn’t start claude: {x}"))?;
+        let mut child = cmd.spawn().map_err(|err| {
+            if let Some(a) = &archived {
+                if let Ok(_lock) = lock_timeline(&e) { unarchive_edit(&e, a); }
+            }
+            let message = format!("Couldn’t start {}: {err}", provider.executable());
+            self.finished(folder, None, None, false, std::slice::from_ref(&message));
+            message
+        })?;
         let pid = child.id();
-        let stdout = child.stdout.take().ok_or("claude stdout missing")?;
-        let stderr = child.stderr.take().ok_or("claude stderr missing")?;
+        let stdout = child.stdout.take().ok_or("agent stdout missing")?;
+        let stderr = child.stderr.take().ok_or("agent stderr missing")?;
         let cancelled = Arc::new(AtomicBool::new(false));
         *mlock(&self.job) = Some(Job { folder: folder.to_path_buf(), pid, cancelled: cancelled.clone() });
-        self.log(folder, "status", if quick { "Working on your notes" } else if resume { "Revision started" } else { "Edit started" });
+        let status_line = match mode {
+            RunMode::Quick => "Working on your notes",
+            RunMode::Revision => "Revision started",
+            RunMode::Continue { .. } => "Edit resumed",
+            RunMode::New => "Edit started",
+        };
+        self.log(folder, "status", status_line);
+        if let Some(msg) = note {
+            self.log(folder, "text", &format!("You: {msg}"));
+        }
         let _ = self.app.emit("edit:job", json!({ "folder": folder, "running": true }));
 
         let err_tail: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
@@ -454,7 +822,14 @@ impl EditJobs {
                 let mut result: Option<Value> = None;
                 for line in BufReader::new(stdout).lines().map_while(Result::ok) {
                     let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
-                    me.on_stream(&folder, &v, &mut result);
+                    let event = normalize(provider, v);
+                    if !quick && event["type"] == "system" && event["subtype"] == "init" {
+                        if let Some(id) = event["session_id"].as_str().filter(|id| !id.is_empty() && !id.starts_with('-')) {
+                            let session = json!({ "provider": provider, "sessionId": id, "at": now_iso(), "folder": folder });
+                            let _ = write_atomic(&folder.join("Edit/session.json"), session.to_string().as_bytes());
+                        }
+                    }
+                    me.on_stream(&folder, &event, &mut result);
                 }
                 let status = child.wait().ok();
                 let tail = mlock(&err_tail).clone();
@@ -466,9 +841,9 @@ impl EditJobs {
 
     fn on_stream(&self, folder: &Path, v: &Value, result: &mut Option<Value>) {
         match v["type"].as_str() {
-            Some("system") if v["subtype"] == "init" => {
-                if let Some(id) = v["session_id"].as_str() {
-                    let _ = write_atomic(&folder.join("Edit/session.json"), json!({ "sessionId": id, "at": now_iso(), "folder": folder.display().to_string() }).to_string().as_bytes());
+            Some(kind @ ("text" | "tool")) => {
+                if let Some(text) = v["text"].as_str().filter(|text| !text.trim().is_empty()) {
+                    self.log(folder, kind, text);
                 }
             }
             Some("assistant") => {
@@ -514,7 +889,7 @@ impl EditJobs {
         let file = folder.join("Edit/job.json");
         let mut job = read_json(&file);
         let ready = job["ready"] == json!(true);
-        let is_error = result.as_ref().map_or(true, |r| r["is_error"] == json!(true));
+        let is_error = code != Some(0) || result.as_ref().map_or(true, |r| r["is_error"] != json!(false));
         let state = if cancelled { "cancelled" } else if ready && !is_error { "done" } else { "failed" };
         if let Some(o) = job.as_object_mut() {
             o.insert("state".into(), json!(state));
@@ -533,10 +908,13 @@ impl EditJobs {
                 "failed" => {
                     let why = result
                         .as_ref()
+                        .filter(|result| result["is_error"] == true)
                         .and_then(|r| r["result"].as_str().map(String::from))
                         .filter(|s| !s.is_empty())
                         .or_else(|| err_tail.last().cloned())
-                        .unwrap_or_else(|| format!("The editor stopped (exit {}).", code.unwrap_or(-1)));
+                        .unwrap_or_else(|| if code == Some(0) && !ready {
+                            "The agent exited without running cdedit finish. Check its permissions and the job log.".to_string()
+                        } else { format!("The editor stopped (exit {}).", code.unwrap_or(-1)) });
                     let why: String = if ready { why } else { format!("Didn’t finish. {why}") };
                     o.insert("message".into(), json!(why.chars().take(600).collect::<String>()));
                     if let Some(ph) = o.get_mut("phases").and_then(|p| p.as_array_mut()) {
@@ -583,15 +961,23 @@ impl EditJobs {
             Err(e) => return json!({ "ok": false, "error": e }),
         };
         cmd.arg(editor.join("bin/cdedit.mjs")).args(&args).arg("--project").arg(folder);
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(e) => return json!({ "ok": false, "error": e.to_string() }),
+        // Make the final duplicate check and registration indivisible. Never publish a placeholder PID.
+        let (mut child, stdout, stderr) = {
+            let mut runs = mlock(&self.runs);
+            if runs.contains_key(&tag) {
+                return json!({ "ok": false, "error": "Already running" });
+            }
+            let mut child = match cmd.spawn() {
+                Ok(c) => c,
+                Err(e) => return json!({ "ok": false, "error": e.to_string() }),
+            };
+            let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
+                let _ = child.kill();
+                return json!({ "ok": false, "error": "Couldn’t capture cdedit output" });
+            };
+            runs.insert(tag.clone(), child.id());
+            (child, stdout, stderr)
         };
-        let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
-            let _ = child.kill();
-            return json!({ "ok": false, "error": "Couldn’t capture cdedit output" });
-        };
-        mlock(&self.runs).insert(tag.clone(), child.id());
         let (app, folder2, tag2) = (self.app.clone(), folder.to_path_buf(), tag.clone());
         let out_task = tauri::async_runtime::spawn_blocking(move || {
             let mut tail: VecDeque<String> = VecDeque::with_capacity(61);
@@ -646,7 +1032,10 @@ impl EditJobs {
 
     /// Serves a file from an open project (`cdmedia://localhost/<url-encoded absolute path>`), with ranges.
     pub fn serve(&self, req: &tauri::http::Request<Vec<u8>>) -> tauri::http::Response<Vec<u8>> {
-        let b = tauri::http::Response::builder().header("Access-Control-Allow-Origin", "*").header("Accept-Ranges", "bytes");
+        let b = tauri::http::Response::builder()
+            .header("Access-Control-Allow-Origin", "*")
+            .header("Access-Control-Expose-Headers", "Content-Range, Content-Length, Accept-Ranges")
+            .header("Accept-Ranges", "bytes");
         let raw = req.uri().path();
         let decoded = urlencoding::decode(raw.trim_start_matches('/')).map(|s| s.into_owned()).unwrap_or_default();
         let path = PathBuf::from(if decoded.starts_with('/') { decoded } else { format!("/{decoded}") });
@@ -655,7 +1044,14 @@ impl EditJobs {
             return build_resp(b.status(403), Vec::new());
         }
         let range_hdr = req.headers().get("range").and_then(|v| v.to_str().ok());
-        serve_file(&path, range_hdr)
+        let t0 = std::time::Instant::now();
+        let resp = serve_file(&path, range_hdr);
+        // A slow read stalls preview playback: leave a trace (the window logs the stall itself).
+        let ms = t0.elapsed().as_millis();
+        if ms > 40 {
+            eprintln!("cdmedia: {} ms for {} ({})", ms, path.file_name().and_then(|n| n.to_str()).unwrap_or("?"), range_hdr.unwrap_or("no range"));
+        }
+        resp
     }
 }
 
@@ -667,7 +1063,10 @@ const CDMEDIA_CHUNK_BYTES: u64 = 8 << 20;
 const CDMEDIA_MAX_FULL_BYTES: u64 = 16 << 20;
 
 fn serve_file(path: &Path, range_header: Option<&str>) -> tauri::http::Response<Vec<u8>> {
-    let b = tauri::http::Response::builder().header("Access-Control-Allow-Origin", "*").header("Accept-Ranges", "bytes");
+    let b = tauri::http::Response::builder()
+        .header("Access-Control-Allow-Origin", "*")
+        .header("Access-Control-Expose-Headers", "Content-Range, Content-Length, Accept-Ranges")
+        .header("Accept-Ranges", "bytes");
     let Ok(mut f) = std::fs::File::open(path) else { return build_resp(b.status(404), Vec::new()) };
     let len = f.metadata().map(|m| m.len()).unwrap_or(0);
     let ctype = match path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref() {
@@ -764,6 +1163,137 @@ mod tests {
     use super::*;
 
     #[test]
+    fn conversation_snapshots_each_turn_once_without_repeating_the_brief() {
+        let dir = std::env::temp_dir().join(format!("desk-chat-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        remember_turn(&dir, false).unwrap();
+        let job = json!({"id":"one","brief":"fix it\n---\nThe original brief:\n\nold","result":"fixed","log":["tool"]});
+        write_atomic(&dir.join("job.json"), job.to_string().as_bytes()).unwrap();
+        remember_turn(&dir, true).unwrap();
+        remember_turn(&dir, true).unwrap();
+        assert_eq!(read_json(&dir.join("conversation.json")), json!([{"id":"one","brief":"fix it","result":"fixed"}]));
+        remember_turn(&dir, false).unwrap();
+        assert_eq!(read_json(&dir.join("conversation.json")), json!([]));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn managed_clis_follow_verified_versions_and_active_release() {
+        let root = std::env::temp_dir().join(format!("cd-providers-{}", std::process::id()));
+        for version in ["0.9.0", "0.10.0", "0.11.0"] {
+            let bin = root.join(version).join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            std::fs::write(bin.join("codex"), "").unwrap();
+            if version != "0.11.0" { std::fs::write(root.join(format!(".{version}.verified.json")), "{}").unwrap(); }
+        }
+        assert_eq!(managed_codex(&root), Some(root.join("0.10.0/bin/codex")));
+        let release = "a".repeat(64);
+        let dir = root.join("versions").join(&release);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("antigravity"), "").unwrap();
+        std::fs::write(root.join("active.json"), json!({"releaseId":release}).to_string()).unwrap();
+        assert_eq!(managed_antigravity(&root), Some(dir.join("antigravity")));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn agent_settings_and_sessions_are_isolated() {
+        let settings = json!({"model":"legacy", "quickModel":"fast", "codex":{"quickModel":"custom"}});
+        assert_eq!(Provider::Claude.model(&settings, true), "fast");
+        assert_eq!(Provider::Codex.model(&settings, false), "gpt-6.3-astra");
+        assert_eq!(Provider::Codex.model(&settings, true), "custom");
+        assert_eq!(Provider::Antigravity.model(&settings, true), "gemini-4-neon-medium");
+        let folder = Path::new("/project");
+        let mut session = json!({"folder":folder,"sessionId":"one"});
+        assert_eq!(Provider::Claude.session(&session, folder), Some("one"));
+        assert_eq!(Provider::Codex.session(&session, folder), None);
+        session["provider"] = json!(Provider::Codex);
+        assert_eq!(Provider::Codex.session(&session, folder), Some("one"));
+        assert_eq!(Provider::Codex.session(&session, Path::new("/moved")), None);
+        assert_eq!(Provider::Antigravity.session(&session, folder), None);
+        assert_eq!(Provider::from_session(&json!({"folder":folder,"sessionId":"legacy"}), folder), Some((Provider::Claude, "legacy")));
+        assert_eq!(Provider::from_session(&session, folder), Some((Provider::Codex, "one")));
+        assert_eq!(Provider::from_session(&json!({"provider":"antigravity","folder":folder,"sessionId":"conv-1"}), folder), Some((Provider::Antigravity, "conv-1")));
+        assert_eq!(Provider::from_session(&json!({"provider":"unknown","folder":folder,"sessionId":"one"}), folder), None);
+        assert_eq!(Provider::from_session(&json!({"provider":"codex","folder":folder,"sessionId":"-flag"}), folder), None);
+    }
+
+    #[test]
+    fn resume_preserves_completed_phases_and_re_activates_failed_phase() {
+        let prev = json!({
+            "phase": "screens",
+            "phases": [
+                {"id": "prepare", "label": "Reading the takes", "state": "done"},
+                {"id": "transcribe", "label": "Transcribing", "state": "skipped"},
+                {"id": "screens", "label": "Recording screens", "state": "failed"},
+                {"id": "finish", "label": "Making previews", "state": "pending"}
+            ]
+        });
+        let (phase, phases) = resumed_phases(&prev);
+        assert_eq!(phase, "screens");
+        assert_eq!(phases[0]["state"], "done");
+        assert_eq!(phases[1]["state"], "skipped");
+        assert_eq!(phases[2]["state"], "active");
+        assert_eq!(phases[3]["state"], "pending");
+
+        // Stopped job keeps its already-active phase active.
+        let stopped = json!({
+            "phase": "screens",
+            "phases": [
+                {"id": "prepare", "label": "Reading the takes", "state": "done"},
+                {"id": "screens", "label": "Recording screens", "state": "active"},
+                {"id": "finish", "label": "Making previews", "state": "pending"}
+            ]
+        });
+        let (phase, phases) = resumed_phases(&stopped);
+        assert_eq!(phase, "screens");
+        assert_eq!(phases[0]["state"], "done");
+        assert_eq!(phases[1]["state"], "active");
+
+        // Missing phases falls back to default.
+        let (phase, phases) = resumed_phases(&Value::Null);
+        assert_eq!(phase, "prepare");
+        assert_eq!(phases.len(), PHASES.len());
+        assert_eq!(phases[0]["state"], "active");
+    }
+
+    #[test]
+    fn continue_prompt_distinguishes_initial_edit_from_revision() {
+        let ed = Path::new("/repo/editor");
+        let cont_init = build_prompt(RunMode::Continue { revision: false }, ed, None);
+        assert!(cont_init.contains("Continue the edit from where you left off"));
+        assert!(!cont_init.contains("**Revision**"));
+        let cont_blank = build_prompt(RunMode::Continue { revision: false }, ed, Some("   \n  "));
+        assert_eq!(cont_blank, cont_init);
+        let steered = build_prompt(RunMode::Continue { revision: false }, ed, Some("Screen recording permissions are granted now. Skip the pricing page."));
+        assert!(steered.contains("Screen recording permissions are granted now. Skip the pricing page."));
+        assert!(steered.contains("continue the edit from where you left off"));
+        let cont_rev = build_prompt(RunMode::Continue { revision: true }, ed, None);
+        assert!(cont_rev.contains("Continue the revision from where you left off"));
+        let steered_rev = build_prompt(RunMode::Continue { revision: true }, ed, Some("Keep the intro intact"));
+        assert!(steered_rev.contains("Keep the intro intact"));
+        assert!(steered_rev.contains("continue the revision from where you left off"));
+        let task = build_task(RunMode::Continue { revision: false }, "LONG SKILL", &steered, Path::new("/shim/cdedit"), Path::new("/repo/SKILL.md"));
+        assert!(!task.contains("LONG SKILL"));
+        assert!(task.contains("Skip the pricing page."));
+        assert!(task.contains("/shim/cdedit"));
+        assert!(task.contains("/repo/SKILL.md"));
+    }
+
+    #[test]
+    fn agent_completion_requires_a_terminal_event() {
+        let codex = |event| normalize(Provider::Codex, event);
+        let agy = |event| normalize(Provider::Antigravity, event);
+        assert_eq!(codex(json!({"type":"thread.started","thread_id":"thread"}))["session_id"], "thread");
+        assert_eq!(codex(json!({"type":"turn.failed","error":{"message":"failed"}}))["result"], "failed");
+        assert_eq!(codex(json!({"type":"turn.completed"}))["is_error"], false);
+        assert_eq!(agy(json!({"event":"init","conversation_id":"conversation"}))["session_id"], "conversation");
+        assert_eq!(agy(json!({"event":"result","result":{"status":"SUCCESS"}}))["is_error"], false);
+        assert_eq!(agy(json!({"event":"result","result":{}}))["is_error"], true);
+        assert!(agy(json!({"event":"step_update","step_update":{"step_type":"thinking"}})).is_null());
+    }
+
+    #[test]
     fn write_atomic_handles_concurrent_writes() {
         let dir = std::env::temp_dir().join(format!("cd-atomic-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
@@ -816,6 +1346,102 @@ mod tests {
         let r_bad = serve_file(&large, Some("bytes=99999999-"));
         assert_eq!(r_bad.status(), 416);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn project(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("cd-save-{tag}-{}-{}", std::process::id(), TMP_SEQ.fetch_add(1, Ordering::Relaxed)));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Edit")).unwrap();
+        dir
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn desktop_and_node_share_the_same_exclusive_lock() {
+        let dir = project("lock");
+        let edit = dir.join("Edit");
+        let lock = lock_timeline(&edit).unwrap();
+        let try_node = || std::process::Command::new("node")
+            .arg("-e")
+            .arg(r#"const fs = require('fs');
+                try { fs.closeSync(fs.openSync(process.argv[1], fs.constants.O_RDWR | fs.constants.O_NONBLOCK | 0x20)); }
+                catch (e) { if (e.code === 'EAGAIN') process.exit(42); throw e; }"#)
+            .arg(edit.join("edit.json.lock")).status().unwrap().code();
+        assert_eq!(try_node(), Some(42));
+        drop(lock);
+        assert_eq!(try_node(), Some(0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_refuses_stale_writes_and_bumps_rev() {
+        let dir = project("stale");
+        let file = dir.join("Edit/edit.json");
+        std::fs::write(&file, json!({"version":1,"rev":3,"title":"agent"}).to_string()).unwrap();
+        // Built on rev 2: refused, and the agent's file is handed back untouched.
+        let r = save_edit(&dir, json!({"version":1,"rev":3,"title":"window"}), 2);
+        assert_eq!(r["conflict"], true);
+        assert_eq!(r["edit"]["title"], "agent");
+        assert_eq!(read_json(&file)["title"], "agent");
+        // Built on rev 3: saved, at a rev past it.
+        let r = save_edit(&dir, json!({"version":1,"rev":3,"title":"window"}), 3);
+        assert_eq!(r["ok"], true);
+        assert_eq!(read_json(&file)["rev"], 4);
+        assert_eq!(read_json(&file)["title"], "window");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_never_overwrites_an_edit_json_it_cannot_read() {
+        let dir = project("garbled");
+        let file = dir.join("Edit/edit.json");
+        // Half-written by something that doesn't write atomically, or hand-edited with a typo.
+        std::fs::write(&file, b"{\"version\":1,\"rev\":7,\"clips\":[").unwrap();
+        let r = save_edit(&dir, json!({"version":1,"rev":2,"title":"window"}), 1);
+        assert_eq!(r["ok"], false);
+        assert!(r["error"].as_str().unwrap().contains("not overwritten"), "{r}");
+        assert_eq!(std::fs::read(&file).unwrap(), b"{\"version\":1,\"rev\":7,\"clips\":[");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_does_not_bring_back_a_timeline_a_new_edit_archived() {
+        let dir = project("archived");
+        let file = dir.join("Edit/edit.json");
+        // The window last saved rev 5, then a new edit moved edit.json to history/.
+        let r = save_edit(&dir, json!({"version":1,"rev":6,"title":"old"}), 5);
+        assert_eq!(r["ok"], false);
+        assert_eq!(r["conflict"], true);
+        assert!(r["edit"].is_null());
+        assert!(!file.exists());
+        // No timeline ever saved (base 0): the first save writes it.
+        let r = save_edit(&dir, json!({"version":1,"title":"first"}), 0);
+        assert_eq!(r["ok"], true);
+        assert_eq!(read_json(&file)["rev"], 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_new_edit_that_cannot_start_keeps_the_current_timeline() {
+        let dir = project("archive");
+        let e = dir.join("Edit");
+        std::fs::write(e.join("edit.json"), b"{\"rev\":4}").unwrap();
+        let first = archive_edit(&e).unwrap();
+        assert!(!e.join("edit.json").exists());
+        // Two archives in the same second never overwrite each other.
+        std::fs::write(e.join("edit.json"), b"{\"rev\":5}").unwrap();
+        let second = archive_edit(&e).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read(&first).unwrap(), b"{\"rev\":4}");
+        // The agent didn't start: the timeline goes back.
+        unarchive_edit(&e, &second);
+        assert_eq!(std::fs::read(e.join("edit.json")).unwrap(), b"{\"rev\":5}");
+        // ...but never over one written meanwhile.
+        unarchive_edit(&e, &first);
+        assert_eq!(std::fs::read(e.join("edit.json")).unwrap(), b"{\"rev\":5}");
+        assert!(first.exists());
+        assert!(archive_edit(&dir.join("nowhere")).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -24,6 +24,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readJSON, writeJSON, UserError } from './util.mjs';
+import { HOUSE_STYLE } from '../../app/ui/shared/house-style.mjs';
 
 export const EDITOR_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -33,16 +34,17 @@ export function dataRoot() {
 }
 
 export const DEFAULTS = {
-  brandKit: path.join(os.homedir(), 'Documents/Projects/victorjaro-site/assets'),
-  brollLibrary: ['/Volumes/Media/Youtube/LongForm/B-roll'],
+  brandKit: path.join(EDITOR_ROOT, 'kit'),
+  brollLibrary: [],
   defaults: {
-    pace: 'tight',            // tight | natural | raw: how much of the pauses survive
-    look: 'warm-cinema',      // warm-cinema | clean | none
-    lookStrength: 0.8,
-    audioPreset: 'dji-mic-2', // dji-mic-2 | neutral | none
-    lufs: -14,
-    truePeak: -1,
-    exportCodec: 'hevc',      // hevc (10-bit, default) | h264 | prores
+    pace: 'tight',                        // tight | natural | raw: how much of the pauses survive
+    look: HOUSE_STYLE.grade.look,         // locked to HOUSE_STYLE
+    lookStrength: HOUSE_STYLE.grade.strength,
+    audioPreset: HOUSE_STYLE.audio.preset,
+    lufs: HOUSE_STYLE.audio.lufs,
+    truePeak: HOUSE_STYLE.audio.truePeak,
+    exportCodec: HOUSE_STYLE.render.codec,
+    houseStyleVersion: HOUSE_STYLE.version,
   },
 };
 
@@ -50,11 +52,21 @@ export function settingsFile() { return path.join(dataRoot(), 'editor.json'); }
 
 export function loadSettings() {
   const s = readJSON(settingsFile(), {});
+  // Machine settings may set pace/exportCodec/paths, but look & sound always stay locked to HOUSE_STYLE.
   return {
     ...DEFAULTS,
     ...s,
     brollLibrary: [].concat(s.brollLibrary ?? DEFAULTS.brollLibrary),
-    defaults: { ...DEFAULTS.defaults, ...(s.defaults || {}) },
+    defaults: {
+      ...DEFAULTS.defaults,
+      ...(s.defaults || {}),
+      look: HOUSE_STYLE.grade.look,
+      lookStrength: HOUSE_STYLE.grade.strength,
+      audioPreset: HOUSE_STYLE.audio.preset,
+      lufs: HOUSE_STYLE.audio.lufs,
+      truePeak: HOUSE_STYLE.audio.truePeak,
+      houseStyleVersion: HOUSE_STYLE.version,
+    },
   };
 }
 
@@ -73,7 +85,6 @@ export function brandKit(settings = loadSettings()) {
     root,
     tokens: f('tokens.json'),
     fonts: { rubik: f('fonts/Rubik-Variable.ttf'), rubikItalic: f('fonts/Rubik-Italic-Variable.ttf'), mono: f('fonts/FiraMono-Medium.ttf'), monoRegular: f('fonts/FiraMono-Regular.ttf') },
-    network: f('background/network-field.js'),
     backgroundLoop: f('background/network-bg-3840x2160-loop20s-30fps.mp4'),
     backgroundStill: f('background/network-bg-3840x2160.png'),
     portrait: f('brand/portrait-cutout.webp'),
@@ -85,8 +96,8 @@ export function brandKit(settings = loadSettings()) {
 
 export function requireBrandKit(settings) {
   const kit = brandKit(settings);
-  if (!fs.existsSync(kit.network) || !fs.existsSync(kit.fonts.rubik)) {
-    throw new UserError(`The brand kit isn't at ${kit.root} (needs background/network-field.js and fonts/). Set it with: cdedit settings --brand-kit <folder>`);
+  if (!Object.values(kit.fonts).every(file => fs.existsSync(file))) {
+    throw new UserError(`The brand kit isn't at ${kit.root} (needs Rubik and Fira Mono in fonts/). Set it with: cdedit settings --brand-kit <folder>`);
   }
   return kit;
 }

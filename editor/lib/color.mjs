@@ -11,8 +11,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { hashKey } from './util.mjs';
+import { HOUSE_STYLE, LOOKS as HOUSE_LOOKS } from '../../app/ui/shared/house-style.mjs';
 
-export const LOOKS = ['warm-cinema', 'clean', 'none'];
+export const LOOKS = [...HOUSE_LOOKS];
+export const COLOR_VERSION = HOUSE_STYLE.colorVersion;
 const SIZE = 33;
 
 const clamp01 = (v) => (v < 0 ? 0 : v > 1 ? 1 : v);
@@ -148,7 +150,7 @@ function clean([r, g, b]) {
 
 const LOOK = { 'warm-cinema': warmCinema, clean, none: (c) => c };
 
-export function transform({ input = 'sdr', correction = {}, look = 'warm-cinema', strength = 0.8 } = {}) {
+export function transform({ input = 'sdr', correction = {}, look = HOUSE_STYLE.grade.look, strength = HOUSE_STYLE.grade.strength } = {}) {
   const inF = INPUT[input] || INPUT.sdr, lookF = LOOK[look] || LOOK.none;
   return (rgb) => {
     const base = correct(inF(rgb), correction);
@@ -169,8 +171,8 @@ export function cube(fn, size = SIZE, title = 'content-desk') {
 
 /** Path of the LUT for these settings, generated on first use (content-addressed, in Edit/luts/). */
 export async function lutFile(dir, opts) {
-  const o = { input: opts.input || 'sdr', correction: opts.correction || {}, look: opts.look || 'none', strength: opts.strength ?? 0.8 };
-  const key = await hashKey(JSON.stringify(o) + ':v2');
+  const o = { input: opts.input || 'sdr', correction: opts.correction || {}, look: opts.look || 'none', strength: opts.strength ?? HOUSE_STYLE.grade.strength };
+  const key = await hashKey(JSON.stringify(o) + `:v${COLOR_VERSION}`);
   const f = path.join(dir, `${o.input}-${o.look}-${key}.cube`);
   if (!fs.existsSync(f)) {
     fs.mkdirSync(dir, { recursive: true });

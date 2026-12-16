@@ -1,0 +1,51 @@
+<!doctype html>
+<!-- Mask reveal: a lower third over the A-roll. An orange sweep crosses left to right and wipes the name in behind
+     it; it leaves the same way it came, to the right. A name, a tool or a place, 1-3 words. Bottom left, clear of
+     the speaker's circle. GSAP block (HyperFrames' lt-mask-reveal, in the brand). Exit anchored to the end.
+     props: { text: "Supabase" } -->
+<html>
+<head>
+<meta charset="utf-8">
+<script type="application/json" id="cd-meta">{"duration": 4, "layer": "over", "label": "mask reveal", "defaults": {"text": "Supabase"}}</script>
+<style>
+  .lt { position: absolute; left: 140px; bottom: 128px; }
+  .wrap { position: relative; padding: 4px 0; }
+  .name {
+    font-size: 76px; font-weight: 800; letter-spacing: -0.025em; line-height: 1;
+    color: var(--cream); white-space: nowrap;
+    text-shadow: 0 2px 24px rgba(11, 10, 9, 0.55), 0 1px 3px rgba(11, 10, 9, 0.5);
+  }
+  .track { position: absolute; inset: 0; }
+  .sweep { position: absolute; top: 0; bottom: 0; left: -4px; width: 9px; background: var(--orange); border-radius: 2px; }
+
+  .lt{border-radius:4px;padding:24px 40px;background:#f3ecdf;box-shadow:0 14px 40px #0002}.name{color:#191b20;letter-spacing:-.05em}.track,.sweep{border-radius:0}
+</style>
+</head>
+<body>
+  <div class="lt">
+    <div class="wrap">
+      <div class="name" id="name"></div>
+      <div class="track" id="track"><div class="sweep" id="sweep"></div></div>
+    </div>
+  </div>
+  <script>
+    const p = window.__cdProps || {};
+    const D = window.__cdMeta.duration;
+    const name = document.getElementById('name');
+    name.textContent = String(p.text || '').replace(/\*/g, '');
+    const track = document.getElementById('track');
+    const sweep = document.getElementById('sweep');
+
+    const tl = gsap.timeline({ paused: true });
+    // In: the sweep appears, crosses the name (the track is as wide as the name, so xPercent 100 = its width) and
+    // the name is wiped in right behind it.
+    tl.fromTo(sweep, { opacity: 0 }, { opacity: 1, duration: 0.1, ease: 'none' }, 0.12);
+    tl.fromTo(track, { xPercent: 0 }, { xPercent: 100, duration: 0.6, ease: 'power3.inOut' }, 0.14);
+    tl.fromTo(name, { clipPath: 'inset(-20% 100% -20% 0)' }, { clipPath: 'inset(-20% 0% -20% 0)', duration: 0.56, ease: 'power3.inOut' }, 0.18);
+    tl.to(sweep, { opacity: 0, duration: 0.16, ease: 'none' }, 0.66);
+    // Out: un-wipe to the right, shorter than the way in.
+    tl.to(name, { clipPath: 'inset(-20% 0% -20% 100%)', duration: 0.36, ease: 'power2.out' }, Math.max(1.6, D - 0.42));
+    window.__timelines = { main: tl };
+  </script>
+</body>
+</html>

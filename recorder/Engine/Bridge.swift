@@ -38,6 +38,13 @@ final class Bridge {
         let m = model
         m.link.preview.onFrame = { [weak self] jpeg in self?.sendFrame(jpeg) }
         m.link.preview.onClear = { [weak self] in self?.send(["t": "previewClear"]) }
+        m.link.onSubjects = { [weak self] list in
+            guard let self, self.lock.withLock({ self.previewOn }) || list.isEmpty else { return }
+            self.send(["t": "subjects", "s": list.map {
+                ["id": $0.id, "x": $0.x, "y": $0.y, "w": $0.w, "h": $0.h, "kind": $0.kind, "focus": $0.focus, "fixed": $0.fixed,
+                 "group": $0.group ?? -1] as [String: Any]
+            }])
+        }
 
         let state: [AnyPublisher<Void, Never>] = [
             m.link.objectWillChange.map { _ in () }.eraseToAnyPublisher(),
@@ -113,6 +120,7 @@ final class Bridge {
         case "visible":
             let on = o["on"] as? Bool ?? false
             lock.withLock { previewOn = on }
+            m.link.setVisible(on)
             m.audio.wanted = on
             if on { m.audio.refreshDevices() }
         case "record": m.takes.toggleRecord()
@@ -134,7 +142,7 @@ final class Bridge {
             case "deleteFromPhone": m.takes.deleteFromPhone = v as? Bool ?? m.takes.deleteFromPhone
             case "transcribe": m.transcripts.enabled = v as? Bool ?? m.transcripts.enabled
             case "language": if let l = v as? String, !l.isEmpty { m.transcripts.languageID = l }
-            case "minPause": if let p = v as? Double { m.transcripts.minPause = (min(max(p, 0.4), 3) * 10).rounded() / 10 }
+            case "minPause": if let p = v as? Double { m.transcripts.minPause = (min(max(p, TranscriptCenter.minPauseRange.lowerBound), TranscriptCenter.minPauseRange.upperBound) * 10).rounded() / 10 }
             case "snapSensitivity": if let p = v as? Double { m.transcripts.snapSensitivity = min(max(p, 0), 1) }
             default: break
             }
@@ -226,6 +234,7 @@ final class Bridge {
         var format: String
         var running: Bool
         var recording: Bool
+        var noSignal: Bool
         var permissionDenied: Bool
         var monitor: Bool
     }
@@ -303,7 +312,7 @@ final class Bridge {
             audio: AudioSnap(devices: m.audio.devices.map { DeviceSnap(id: $0.id, name: $0.name, isDJI: $0.isDJI) },
                              selectedID: m.audio.selectedID, levels: m.audio.levels, format: m.audio.formatText,
                              running: m.audio.isRunning, recording: m.audio.isRecording,
-                             permissionDenied: m.audio.permissionDenied, monitor: m.audio.monitor),
+                             noSignal: m.audio.noSignal, permissionDenied: m.audio.permissionDenied, monitor: m.audio.monitor),
             installer: InstallerSnap(phase: phase, message: m.installer.phase.message, working: m.installer.phase.isWorking,
                                      signedUntil: m.installer.signedUntil, sourceFound: m.installer.sourceRoot != nil),
             takes: m.takes.takes.map { t in

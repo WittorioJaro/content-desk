@@ -3,26 +3,35 @@
 // `cdedit help` lists the commands; the workflow is agents/content-desk-edit/SKILL.md.
 import fs from 'node:fs';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { loadMotionIndex, loadMotionUsage, planMotionSequence, materializeMotionGraphic, searchMotionLibrary } from '../lib/motion-library.mjs';
+import { galleryList, preview, publishDesign } from '../lib/gallery.mjs';
+import { motionIssues, motionPlacements } from '../lib/motion-edit.mjs';
 import { requireProject, loadSettings, saveSettings, requireBrandKit, brandKit, EDITOR_ROOT } from '../lib/config.mjs';
+import { trackEdit, saveEdit } from '../lib/timeline-store.mjs';
 import { UserError, readJSON, writeJSON, writeText, tc, parseTime, round3, which, FFMPEG, must } from '../lib/util.mjs';
 import { probe } from '../lib/media.mjs';
 import { transcribeAll, audio16k } from '../lib/transcribe.mjs';
 import { analyzeSource, loadEnvelope } from '../lib/analyze.mjs';
-import { cutsMarkdown, planToClips, readPlan, summary as cutSummary, numbered, snapsInClips, unresolvedSnaps, PACES } from '../lib/cut.mjs';
+import { cutsMarkdown, planToClips, readPlan, summary as cutSummary, numbered, snapsInClips, unresolvedSnaps, auditCut, PACES } from '../lib/cut.mjs';
 import { render, renderFrame } from '../lib/render.mjs';
+import { cuesFor } from '../lib/captions.mjs';
 import { makeProxies } from '../lib/proxy.mjs';
+import { makeFlat } from '../lib/flat.mjs';
 import { renderScene, sceneStill } from '../lib/scene/render.mjs';
+import { continuityChecks } from '../lib/scene/qa.mjs';
+import { buildReviewPacket, runIndependentReview } from '../lib/review.mjs';
 import { makeStrips } from '../lib/strip.mjs';
 import * as broll from '../lib/broll.mjs';
 import { recordWeb, recordNative, frameRecording } from '../lib/screen.mjs';
 import { update as jobUpdate, finishJob, readJob, PHASES } from '../lib/job.mjs';
+import { brandItems, productLabels } from '../lib/brands.mjs';
 import { inventory, assetSheet } from '../lib/assets.mjs';
 import { syncFile, isGood } from '../lib/sync.mjs';
 import { findFace } from '../lib/face.mjs';
 import { readWav16k, alignReference } from '../lib/refalign.mjs';
 import { mergeRanges, scoreCut, scoreMarkdown } from '../lib/cutscore.mjs';
-import { emptyEdit, layout, resolveOverlays, resolveZooms, outToSrc, srcToOut, check, fixSlivers, removeItem, syncPieces, splitClip, removeRange, removeClip, trimClip, cutsKey, needsRender, renderKey, VERSION, KINDS, OVERLAY_STYLES } from '../../app/ui/shared/timeline.mjs';
+import { emptyEdit, layout, resolveOverlays, resolveZooms, outToSrc, srcToOut, check, fixSlivers, fixPushZooms, sceneContext, removeItem, syncPieces, splitClip, removeRange, removeClip, trimClip, cutsKey, needsRender, renderKey, VERSION, KINDS, OVERLAY_STYLES, CAPTION_STYLES } from '../../app/ui/shared/timeline.mjs';
+import { HOUSE_STYLE, defaultStyleFields, isStylePath, houseValueForPath, validateStyleValue, inspectHouseStyle, recordStyleOverride, resetToHouseStyle } from '../../app/ui/shared/house-style.mjs';
 
 // ---- args -----------------------------------------------------------------------------------------------
 
@@ -46,6 +55,20 @@ const sub = pos[1];
 const JSON_OUT = !!flags.json;
 const out = (human, data) => { if (JSON_OUT) console.log(JSON.stringify(data ?? human, null, flags.json === 'compact' ? 0 : 2)); else console.log(human); };
 const log = (m) => { if (!JSON_OUT) console.error(`· ${m}`); };
+function editStyle(P) {
+  const brief = fs.existsSync(P.brief) ? fs.readFileSync(P.brief, 'utf8') : '';
+  if (brief.startsWith('**Revision**')) return;
+  return /^Style:\s*\*\*(standard|full|raw)\*\*/im.exec(brief)?.[1].toLowerCase();
+}
+
+function checkMotion(P, edit, report) {
+  if (!editStyle(P)) return;
+  for (const issue of motionIssues(edit, P.root, loadMotionIndex({ save: false }))) {
+    const target = issue.code === 'ADJACENT_TEMPLATE' ? report.errors : report.warnings;
+    target.push(issue.message + '. Vary the treatment with cdedit graphic search or omit the insert.');
+  }
+}
+
 const projectDir = () => flags.project || process.env.CDEDIT_PROJECT || process.cwd();
 const num = (v, name) => { const n = Number(v); if (!Number.isFinite(n)) throw new UserError(`--${name} must be a number`); return n; };
 const jsonFlag = (v, name) => { if (v == null || v === true) return undefined; try { return JSON.parse(v); } catch (e) { throw new UserError(`--${name} is not valid JSON: ${e.message}`); } };
@@ -54,9 +77,8 @@ function loadEdit(P) {
   if (!fs.existsSync(P.timeline)) throw new UserError(`No edit.json in ${P.edit}. Run: cdedit init --project "${P.root}"`);
   const e = readJSON(P.timeline);
   if (e.version !== VERSION) throw new UserError(`edit.json version ${e.version} (expected ${VERSION})`);
-  return e;
+  return trackEdit(e);
 }
-function saveEdit(P, edit) { edit.rev = (edit.rev || 0) + 1; edit.updatedAt = new Date().toISOString(); writeJSON(P.timeline, edit); }
 
 /** --at: "A1@83.2" / "A1@1:23.2" (source moment) or "83.2" / "out@1:23" (output time), or --say "words". */
 /** A file on a drive that isn't connected (/Volumes/<name> missing): unavailable right now, not a broken edit. */
@@ -184,7 +206,9 @@ Project (all take --project <folder>; default: current folder)
   timeline                                         everything on the timeline, readable
   at OUT_TIME                                      one moment: source time, words said, what's on screen, free room
   check                                            validate edit.json (files, overlaps, house rules)
-  set key=value ...                                e.g. grade.look=warm-cinema grade.strength=0.7 sources.A1.correct.exposure=0.2
+  style [show|reset]                               show house style & deviations, or reset look/sound to house style
+  captions [show|on|off] [--style pop|karaoke]     burned-in captions, word by word (off by default: only when asked)
+  set key=value ... [--override --reason "..."]    change settings (house-style look/sound keys require --override --reason)
   status --phase ID --message "..." [--skip a,b]   report progress to the app (phases: ${PHASES.map(([id]) => id).join(', ')})
 
 Placing
@@ -197,12 +221,13 @@ Placing
   remove ID
 
 Graphics (brand scenes, rendered with the motion kit)
-  graphic templates                                 the starting points and their props
-  graphic new ID --template NAME [--props JSON] [--dur S] [--label L]
-  graphic still ID [--t S] [--out F]                one frame (PNG) to look at while working
+  graphic templates                                 indexed templates and props
+  graphic plan --beats JSON                         rank an ordered set of {at, query} beats
+  graphic search "intent" [--category C] [--layer L] ranked for this timeline
+  graphic new ID [--template NAME|--html] [--save library-name] [--props JSON] [--dur S] [--label L]
+  graphic still ID [--t S] [--out F]                one frame (PNG, composited over A-roll for "over" when placed)
   graphic copy FROM TO                              a new graphic with FROM's scene and props
-  graphic render ID [--dur S]                       final + preview + poster.jpg + sheet.jpg (with the editor's
-                                                   changes on the placed overlay: props, transform, anim)
+  graphic render ID [--dur S] [--force]             final + preview + poster.jpg + beat-aware sheet.jpg + pixel QA
 
 B-roll library
   broll scan [--limit N]        index new clips (contact sheets); lists the ones still to describe
@@ -217,11 +242,13 @@ Screen recordings
 
 Look, check, export
   frame --t OUT_SECONDS [--out F] [--width 1280]   one frame of the final picture (PNG)
+  review [--strips] [--verify] [--model <id>]      full acoustic + continuity + visual QA report (+ transition strips)
   eval reference FILE [--force]                     what a finished manual edit of these takes kept (its audio
                                                    matched back onto the sources) -> Edit/eval/reference.json
   eval score [--plan FILE | --edit FILE]            this cut (or a cut plan, or another edit.json) vs the reference,
                                                    word by word -> Edit/eval/score.md
   proxy                                             previews for the app's editor
+  flat --clips JSON --fps N                         the cut as one preview file, for the app's player (cached per clip)
   strip [--force]                                   filmstrip + waveform of each source (the editor's A-roll track)
   render [--draft] [--from T --to T] [--codec hevc|h264|prores] [--out F]
   finish --summary "..."                            check + previews + hand over to the app
@@ -233,7 +260,7 @@ Look, check, export
     const s = loadSettings(), kit = brandKit(s);
     const rows = [
       ['ffmpeg', which('ffmpeg')], ['ffprobe', which('ffprobe')], ['mlx_whisper', which('mlx_whisper')], ['uvx (fonts)', which('uvx')],
-      ['brand kit', fs.existsSync(kit.network) ? kit.root : null], ['B-roll library', s.brollLibrary.filter((l) => fs.existsSync(l)).join(', ') || null],
+      ['brand kit', Object.values(kit.fonts).every(file => fs.existsSync(file)) ? kit.root : null], ['B-roll library', s.brollLibrary.length ? s.brollLibrary.filter((l) => fs.existsSync(l)).join(', ') || null : 'optional, unset'],
     ];
     let chrome = null;
     try { const { chromium } = await import('playwright'); chrome = fs.existsSync(chromium.executablePath()) ? 'playwright chromium' : (fs.existsSync('/Applications/Google Chrome.app') ? 'Google Chrome' : null); } catch { chrome = null; }
@@ -261,8 +288,9 @@ Look, check, export
     }
     if (!files.length) throw new UserError(`No takes in ${P.recordings} (record some in the Record step, or pass --source <file>)`);
     for (const d of ['transcripts', 'analysis', 'graphics', 'screens', 'proxies', 'luts', 'work']) fs.mkdirSync(path.join(P.edit, d), { recursive: true });
-    const existing = fs.existsSync(P.timeline) && !flags.fresh ? readJSON(P.timeline) : null;
-    const edit = existing || emptyEdit();
+    const original = fs.existsSync(P.timeline) ? readJSON(P.timeline) : null;
+    const existing = flags.fresh ? null : original;
+    const edit = trackEdit(existing || emptyEdit(), original);
     const byPath = new Map(Object.entries(edit.sources).map(([k, s]) => [P.abs(s.path), k]));
     let n = Object.keys(edit.sources).length;
     for (const f of files) {
@@ -278,10 +306,8 @@ Look, check, export
     }
     const first = Object.values(edit.sources)[0];
     if (!existing) {
-      const s = loadSettings().defaults;
       edit.fps = first.fps; edit.width = first.width; edit.height = first.height;
-      edit.grade = { look: s.look, strength: s.lookStrength };
-      edit.audio = { preset: s.audioPreset, lufs: s.lufs, truePeak: s.truePeak };
+      Object.assign(edit, defaultStyleFields());
     }
     if (flags.title) edit.title = String(flags.title);
     if (!edit.title) {
@@ -362,12 +388,20 @@ Look, check, export
     const analyses = {};
     for (const [src, s] of Object.entries(edit.sources)) {
       log(`analyzing ${src}`);
-      analyses[src] = await analyzeSource(P, src, s, tr[src], { force: !!flags.force });
+      analyses[src] = await analyzeSource(P, src, s, tr[src], {
+        force: !!flags.force,
+        align: !flags['no-align'],
+        recoverHoles: !flags['no-holes'],
+        log,
+      });
     }
     writeText(P.cuts, cutsMarkdown(edit, analyses));
     const all = numbered(edit, analyses);
     const flagged = all.filter((p) => p.flags.length).length;
-    out(`${all.length} phrases (${flagged} flagged) -> ${P.cuts}\nRead it, write ${P.cutPlan}, then: cdedit cut apply`, { phrases: all.length, flagged, cuts: P.cuts });
+    const recovered = Object.values(analyses).reduce((a, x) => a + (x.recoveredWords || 0), 0);
+    const aligned = Object.values(analyses).reduce((a, x) => a + (x.alignedWords || 0), 0);
+    const extra = [aligned ? `${aligned} CTC-aligned words` : null, recovered ? `${recovered} hole-recovered words` : null].filter(Boolean).join(', ');
+    out(`${all.length} phrases (${flagged} flagged${extra ? `; ${extra}` : ''}) -> ${P.cuts}\nRead it, write ${P.cutPlan}, then: cdedit cut apply`, { phrases: all.length, flagged, aligned, recovered, cuts: P.cuts });
   },
 
   async cut() {
@@ -384,7 +418,8 @@ Look, check, export
     if (edit.cutApplied && edit.clips?.length && cutsKey(edit) !== edit.cutApplied && !flags.force) {
       throw new UserError('the cuts were changed by hand in the editor since the cut plan made them, and re-applying the plan would undo that. Make targeted changes with `cdedit clip remove|trim|split` instead (pass --force only if the person asked to redo all the cuts)');
     }
-    const clips = planToClips(edit, analyses, envs, plan);
+    const style = editStyle(P);
+    const clips = planToClips(edit, analyses, envs, plan, style);
     // A sure snap still in the cut is a take the speaker marked as a mistake: never leave one in silently.
     const open = unresolvedSnaps(clips, analyses, plan);
     if (open.length) {
@@ -395,7 +430,7 @@ Look, check, export
     }
     edit.clips = clips;
     edit.cutApplied = cutsKey(edit);
-    edit.pace = plan.pace || 'tight';
+    edit.pace = style === 'standard' ? style : plan.pace || 'tight';
     saveEdit(P, edit);
     const s = cutSummary(edit, clips);
     const { errors, warnings } = check(edit);
@@ -405,7 +440,9 @@ Look, check, export
       const c = lay.clips.find((k) => k.id === x.clip), ph = numbered(edit, analyses).find((p) => p.src === x.src && x.t >= p.start - 0.3 && x.t <= p.end + 0.3);
       warnings.push(`click (maybe a quick snap) still in the cut at ${x.src}@${x.t} (out ${tc(c.start + x.t - c.in)}, clip ${x.clip}${ph ? `, near #${ph.n}` : ''}): if the words before it come again after it, it's a snap: drop the first try`);
     }
-    out(`${s.clips} clips, ${tc(s.keptSeconds, false)} kept of ${tc(s.sourceSeconds, false)} (${s.removedPercent}% removed), pace ${edit.pace}${warnings.length ? `\nwarnings:\n- ${warnings.join('\n- ')}` : ''}${errors.length ? `\nERRORS:\n- ${errors.join('\n- ')}` : ''}`, { ...s, warnings, errors });
+    const auditIssues = auditCut(edit, clips, analyses, envs);
+    for (const iss of auditIssues) warnings.push(iss.message);
+    out(`${s.clips} clips, ${tc(s.keptSeconds, false)} kept of ${tc(s.sourceSeconds, false)} (${s.removedPercent}% removed), pace ${edit.pace}${warnings.length ? `\nwarnings:\n- ${warnings.join('\n- ')}` : ''}${errors.length ? `\nERRORS:\n- ${errors.join('\n- ')}` : ''}`, { ...s, warnings, errors, auditIssues });
   },
 
   async clip() {
@@ -453,7 +490,9 @@ Look, check, export
   async timeline() {
     const P = requireProject(projectDir()), edit = loadEdit(P);
     const lay = layout(edit), ovs = resolveOverlays(edit, lay), zs = resolveZooms(edit, lay);
-    const lines = [`"${edit.title}"  ${tc(lay.duration)}  ${edit.width}x${edit.height}@${edit.fps}  grade ${edit.grade?.look} ${edit.grade?.strength}  audio ${edit.audio?.preset} ${edit.audio?.lufs} LUFS`, `clips: ${lay.clips.length}`];
+    const st = inspectHouseStyle(edit);
+    const devTag = st.deviations.length ? `  [${st.deviations.length} style ${st.unrecorded.length ? 'drift' : 'override'}${st.deviations.length > 1 ? 's' : ''}]` : `  [house v${st.version}]`;
+    const lines = [`"${edit.title}"  ${tc(lay.duration)}  ${edit.width}x${edit.height}@${edit.fps}  grade ${edit.grade?.look} ${edit.grade?.strength}  audio ${edit.audio?.preset} ${edit.audio?.lufs} LUFS${devTag}`, `clips: ${lay.clips.length}`];
     lines.push('overlays:');
     for (const o of ovs) lines.push(`  ${o.id.padEnd(6)} ${o.kind.padEnd(11)} ${o.layer.padEnd(4)} ${tc(o.start)}–${tc(o.end)} (${o.dur.toFixed(1)}s)  ${o.label || ''}${o.anchorCut ? '  ⚠ anchor cut' : ''}`);
     lines.push('zooms:');
@@ -514,27 +553,114 @@ Look, check, export
     const { files, offline } = await overlayFiles(P, edit);
     for (const [k, s] of Object.entries(edit.sources)) if (!fs.existsSync(P.abs(s.path))) throw new UserError(`source ${k} is missing: ${s.path}`);
     const r = check(edit, { files });
+    r.warnings.push(...continuityChecks(edit));
+    checkMotion(P, edit, r);
     r.warnings.push(...offlineWarning(offline));
     out(r.errors.length ? `✗ ${r.errors.length} error(s):\n- ${r.errors.join('\n- ')}${r.warnings.length ? `\nwarnings:\n- ${r.warnings.join('\n- ')}` : ''}` : `✓ edit.json is valid${r.warnings.length ? `\nwarnings:\n- ${r.warnings.join('\n- ')}` : ''}`, r);
     if (r.errors.length) process.exitCode = 2;
   },
 
+  /** Burned-in captions (off by default): cdedit captions [show|on|off] [--style pop|karaoke]. */
+  async captions() {
+    const P = requireProject(projectDir()), edit = loadEdit(P);
+    if (sub === 'on') {
+      const style = flags.style || edit.captions?.style || 'pop';
+      if (!CAPTION_STYLES.includes(style)) throw new UserError(`--style is one of: ${CAPTION_STYLES.join(', ')}`);
+      edit.captions = { style };
+      saveEdit(P, edit);
+    } else if (sub === 'off') {
+      delete edit.captions;
+      saveEdit(P, edit);
+      return out('captions off', { captions: null });
+    } else if (sub && sub !== 'show') throw new UserError('usage: cdedit captions [show|on|off] [--style pop|karaoke]');
+    if (!edit.captions) return out('captions are off (turn them on with: cdedit captions on [--style pop|karaoke])', { captions: null });
+    const lay = layout(edit), cues = cuesFor(P, edit, lay);
+    if (!cues.length) throw new UserError('captions are on, but there are no words to show: run `cdedit transcribe` first');
+    const lines = [`captions on (${edit.captions.style}): ${cues.length} groups over ${tc(lay.duration)}, off while graphics, titles and lower thirds are up`];
+    for (const c of cues.slice(0, Number(flags.limit || 12))) lines.push(`  ${tc(c.start)}–${tc(c.end)}  ${c.words.map((w) => w.w).join(' ')}`);
+    if (cues.length > Number(flags.limit || 12)) lines.push(`  … (${cues.length - Number(flags.limit || 12)} more; --limit N)`);
+    lines.push('look at one with: cdedit frame --t <seconds>');
+    out(lines.join('\n'), { captions: edit.captions, cues });
+  },
+
+  async style() {
+    const P = requireProject(projectDir()), edit = loadEdit(P);
+    if (sub === 'reset') {
+      resetToHouseStyle(edit);
+      saveEdit(P, edit);
+      const st = inspectHouseStyle(edit);
+      return out(`✓ reset to house style v${HOUSE_STYLE.version} (${HOUSE_STYLE.grade.look} ${HOUSE_STYLE.grade.strength}, ${HOUSE_STYLE.audio.preset} ${HOUSE_STYLE.audio.lufs} LUFS / ${HOUSE_STYLE.audio.truePeak} dBTP)\n  run \`cdedit proxy\` to update editor previews`, st);
+    }
+    if (sub && sub !== 'show') throw new UserError('usage: cdedit style [show|reset]');
+    const st = inspectHouseStyle(edit);
+    const lines = [
+      `House style v${HOUSE_STYLE.version}: look=${HOUSE_STYLE.grade.look} strength=${HOUSE_STYLE.grade.strength} · audio=${HOUSE_STYLE.audio.preset} ${HOUSE_STYLE.audio.lufs} LUFS / ${HOUSE_STYLE.audio.truePeak} dBTP`,
+      `Project: grade=${edit.grade?.look ?? '(default)'} ${edit.grade?.strength ?? '(default)'} · audio=${edit.audio?.preset ?? '(default)'} ${edit.audio?.lufs ?? '(default)'} LUFS / ${edit.audio?.truePeak ?? '(default)'} dBTP`,
+    ];
+    if (!st.deviations.length && !st.invalid.length) {
+      lines.push('✓ matches house style (no overrides or drift)');
+    } else {
+      for (const d of st.deviations) {
+        lines.push(d.overridden
+          ? `⚠ override: ${d.path} = ${JSON.stringify(d.actual)} (house: ${JSON.stringify(d.house)}) — "${d.reason}"`
+          : `✗ drift: ${d.path} = ${JSON.stringify(d.actual)} (house: ${JSON.stringify(d.house)}) — unrecorded`);
+      }
+      for (const e of st.invalid) lines.push(`✗ invalid: ${e}`);
+    }
+    out(lines.join('\n'), { houseStyle: HOUSE_STYLE, ...st });
+    if (!st.conforms) process.exitCode = 2;
+  },
+
   async set() {
     const P = requireProject(projectDir()), edit = loadEdit(P);
     const pairs = pos.slice(1);
-    if (!pairs.length) throw new UserError('usage: cdedit set key=value ... (values are JSON when they parse, text otherwise)');
+    if (!pairs.length) throw new UserError('usage: cdedit set key=value ... [--override --reason "..."]');
+    const wantOverride = !!flags.override;
+    const reason = typeof flags.reason === 'string' ? flags.reason.trim() : '';
+    const recorded = [];
     for (const p of pairs) {
       const i = p.indexOf('=');
       if (i < 1) throw new UserError(`not key=value: ${p}`);
       const k = p.slice(0, i), raw = p.slice(i + 1);
       let v; try { v = JSON.parse(raw); } catch { v = raw; }
-      if (/^(clips|overlays|zooms|sources|version|rev)$/.test(k)) throw new UserError(`set doesn't replace ${k} wholesale; use the specific commands`);
-      setPath(edit, k, v);
+      if (/^(clips|overlays|zooms|sources|version|rev|houseStyle|styleOverrides)$/.test(k)) {
+        throw new UserError(`set doesn't replace ${k} wholesale; use the specific commands`);
+      }
+      if (isStylePath(k)) {
+        const house = houseValueForPath(k);
+        if (house === undefined) {
+          throw new UserError(`${k} is part of the locked house style: set a specific leaf setting (e.g. grade.look, grade.strength, audio.preset, audio.lufs, audio.truePeak, sources.<id>.correct.exposure|temp|tint, overlays.<id>.correct.exposure|temp|tint)`);
+        }
+        const valErr = validateStyleValue(k, v);
+        if (valErr) throw new UserError(valErr);
+        const same = typeof v === 'number' && typeof house === 'number' ? Math.abs(v - house) < 1e-6 : v === house;
+        if (!same) {
+          if (!wantOverride || reason.length < 3) {
+            throw new UserError(`${k} is locked to the house style (${JSON.stringify(house)}). Only change it when the user explicitly asks: pass --override --reason "<why>" (this records the deviation in edit.json and surfaces it in the app)`);
+          }
+        }
+        // Apply to overlays by overlay id when path is overlays.<id>.correct.<field>
+        const om = k.match(/^overlays\.([^.]+)\.correct\.(exposure|temp|tint)$/);
+        if (om) {
+          const ov = (edit.overlays || []).find((x) => x.id === om[1]);
+          if (!ov) throw new UserError(`no overlay "${om[1]}"`);
+          if (!ov.correct) ov.correct = {};
+          ov.correct[om[2]] = v;
+        } else {
+          const sm = k.match(/^sources\.([^.]+)\.correct\.(exposure|temp|tint)$/);
+          if (sm && !edit.sources?.[sm[1]]) throw new UserError(`no source "${sm[1]}"`);
+          setPath(edit, k, v);
+        }
+        const rec = recordStyleOverride(edit, k, v, reason);
+        if (rec.overridden) recorded.push(`${k}=${JSON.stringify(v)} (${reason})`);
+      } else {
+        setPath(edit, k, v);
+      }
     }
     const { errors } = check(edit);
     if (errors.length) throw new UserError('that would make edit.json invalid:\n- ' + errors.join('\n- '));
     saveEdit(P, edit);
-    out(`set ${pairs.join(' ')}`);
+    out(`set ${pairs.join(' ')}${recorded.length ? `\nrecorded house-style override: ${recorded.join('; ')}` : ''}`);
   },
 
   async status() {
@@ -557,7 +683,8 @@ Look, check, export
       const sc = readJSON(path.join(gdir, 'scene.json'));
       const file = ['render.mov', 'render.mp4'].map((f) => path.join(gdir, f)).find((f) => fs.existsSync(f));
       if (!file) throw new UserError(`graphic ${id} isn't rendered yet: cdedit graphic render ${id}`);
-      Object.assign(o, { kind: sc.kind || 'graphic', layer: sc.layer, file: P.rel(file), scene: P.rel(path.join(gdir, 'scene.mjs')), rendered: sc.rendered, dur: flags.dur ? num(flags.dur, 'dur') : sc.duration, label: flags.label || sc.label || o.label });
+      const sceneEntry = fs.existsSync(path.join(gdir, 'scene.html')) ? 'scene.html' : 'scene.mjs';
+      Object.assign(o, { kind: sc.kind || 'graphic', layer: sc.layer, file: P.rel(file), scene: P.rel(path.join(gdir, sceneEntry)), rendered: sc.rendered, dur: flags.dur ? num(flags.dur, 'dur') : sc.duration, label: flags.label || sc.label || o.label });
       if (sc.minDur) o.minDur = sc.minDur; else delete o.minDur;
     } else if (fs.existsSync(path.join(sdir, 'screen.json'))) {
       const framed = path.join(sdir, 'framed.mp4'), rec = path.join(sdir, 'recording.mp4');
@@ -629,12 +756,19 @@ Look, check, export
     if (flags.focus) z.focus = String(flags.focus).split(',').map(Number);
     if (flags.note) z.note = String(flags.note);
     edit.zooms = (edit.zooms || []).filter((x) => x.id !== id).concat(z);
+    if (editStyle(P) === 'standard') {
+      const zooms = resolveZooms(edit), added = zooms.find(z => z.id === id);
+      const near = added && zooms.find(z => z.id !== id && Math.abs(z.start - added.start) < 45);
+      if (near) throw new UserError('Standard leaves 45 seconds between zooms. Skip this one or move it away from ' + near.id);
+    }
+    const snappedZ = !flags['no-snap'] ? fixPushZooms(edit, { only: [id] }) : [];
     const { errors } = check(edit);
     const mine = errors.filter((e) => e.includes(id));
     if (mine.length) throw new UserError(`can't add zoom ${id}:\n- ${mine.join('\n- ')}`);
     saveEdit(P, edit);
     const warn = check(edit).warnings.filter((w) => new RegExp(`\\b${id}\\b`).test(w));
-    out(`zoom ${id} at ${tc(srcToOut(layout(edit), at).t)} for ${z.dur}s to ${z.to}${warn.length ? `\n⚠ ${warn.join('\n⚠ ')}` : ''}`);
+    const snapNote = snappedZ.map((x) => `\n  ↦ end snapped ${x.gap >= 0 ? '+' : ''}${x.gap.toFixed(2)} s onto the cut at ${tc(x.to)} (no snap-back jump)`).join('');
+    out(`zoom ${id} at ${tc(srcToOut(layout(edit), at).t)} for ${edit.zooms.find((k) => k.id === id).dur}s to ${z.to}${snapNote}${warn.length ? `\n⚠ ${warn.join('\n⚠ ')}` : ''}`);
   },
 
   async remove() {
@@ -644,55 +778,99 @@ Look, check, export
     out(`removed ${sub}`);
   },
 
+  async gallery() {
+    const data = sub ? await preview(sub) : galleryList();
+    out(JSON.stringify(data),data);
+  },
   async graphic() {
     const P = requireProject(projectDir());
     const id = pos[2];
     const tdir = path.join(EDITOR_ROOT, 'scenes');
-    if (sub === 'templates') {
-      const rows = fs.readdirSync(tdir).filter((f) => f.endsWith('.mjs')).map((f) => {
-        const src = fs.readFileSync(path.join(tdir, f), 'utf8');
-        const head = src.split('\n').filter((l) => l.startsWith('//')).map((l) => l.replace(/^\/\/ ?/, '')).join('\n');
-        const meta = src.match(/export const meta = (\{[^}]*\})/)?.[1] || '';
-        return `## ${f.replace('.mjs', '')}  ${meta}\n${head}`;
+    if (['templates', 'search', 'plan'].includes(sub)) {
+      const index = loadMotionIndex();
+      const recent = fs.existsSync(P.timeline) ? motionPlacements(loadEdit(P), P.root, index) : [];
+      if (sub === 'plan') {
+        const beats = jsonFlag(flags.beats, 'beats');
+        if (!Array.isArray(beats) || !beats.length || beats.some(b => !b?.query || !Number.isFinite(b.at))) {
+          throw new UserError('Supply --beats as a JSON array with query and at (output seconds) per graphic.');
+        }
+        const plan = planMotionSequence(beats.sort((a, b) => a.at - b.at), { index, recent, seed: P.title });
+        return out([...plan.assignments.map(a => `${tc(a.at)}  ${a.templateId}  ${a.query}`), ...plan.warnings].join('\n'), plan);
+      }
+      const rows = searchMotionLibrary(pos.slice(2).join(' '), {
+        index, recent, history: loadMotionUsage(), category: flags.category, layer: flags.layer,
+        limit: sub === 'templates' ? index.count : 8,
       });
-      return out(rows.join('\n\n'));
+      return out(rows.map(({ template: t, blocked }) =>
+        `## ${t.id} (${t.category}, ${t.layer}, ${t.duration}s)${blocked ? ' — recent repeat, skip' : ''}\n${t.description}\n${JSON.stringify(t.propsSchema || t.defaults)}`
+      ).join('\n\n') || 'No matches. Try a broader description.', rows);
     }
     if (!id || !/^[A-Za-z][\w-]{0,31}$/.test(id)) throw new UserError(`usage: cdedit graphic ${sub || 'new|render|still'} <id>`);
     const dir = path.join(P.graphics, id);
     const kit = requireBrandKit(loadSettings());
     const edit = fs.existsSync(P.timeline) ? readJSON(P.timeline) : null;
     if (sub === 'new') {
-      const tpl = flags.template;
+      const props = jsonFlag(flags.props, 'props') || {};
+      let tpl = flags.template;
+      const products = !flags.html && productLabels(tpl, props);
+      if (products) {
+        tpl = 'products';
+        props.items = products;
+      }
       fs.mkdirSync(dir, { recursive: true });
+      if (['image','screen'].includes(tpl) && props.image && !path.isAbsolute(props.image)) props.image=path.resolve(P.root,props.image);
+      if (!flags.html && ['products', 'product-handoff'].includes(tpl)) {
+        if (tpl === 'product-handoff' && props.items?.length !== 2) throw new UserError('A handoff needs two products.');
+        props.items = await brandItems(props.items, dir, P.root);
+        if (props.items.length === 1) flags.layer ||= 'over';
+      }
       let meta = {};
-      if (tpl && tpl !== true) {
-        const f = path.join(tdir, `${tpl}.mjs`);
-        if (!fs.existsSync(f)) throw new UserError(`no template "${tpl}" (cdedit graphic templates)`);
-        fs.copyFileSync(f, path.join(dir, 'scene.mjs'));
-        const mod = await import(pathToFileURL(f).href);
-        meta = { ...(mod.meta || {}), defaults: mod.defaults };
+      if (flags.html) {
+        fs.copyFileSync(path.join(tdir, 'html-starter.html'), path.join(dir, 'scene.html'));
+        meta = { duration: 5, layer: flags.layer || 'full', label: id, html: true };
+      } else if (tpl && tpl !== true) {
+        const { cfg, entryFile } = materializeMotionGraphic(P, id, tpl, {
+          props, duration: flags.dur ? num(flags.dur, 'dur') : undefined, layer: flags.layer, label: flags.label,
+          recordUsage: true,
+        });
+        return out(`graphics/${id}: ${tpl}, ${cfg.layer}, ${cfg.duration}s\nedit ${entryFile}, inspect with cdedit graphic still ${id}`, cfg);
       } else if (!fs.existsSync(path.join(dir, 'scene.mjs'))) {
-        fs.writeFileSync(path.join(dir, 'scene.mjs'), `// ${id}: a custom scene. See editor/lib/scene/runtime.mjs for api, and the brand kit docs.\nexport const meta = { duration: 5, layer: 'full', label: '${id}' };\n\nexport default function render(ctx, t, api, p) {\n  api.background(ctx, t);\n  const out = api.out(t);\n  const r = api.rise(t, 0.3);\n  api.text(ctx, p.text || '${id}', api.W / 2, api.H / 2 + r.dy, { size: 72, align: 'center', alpha: r.alpha * out });\n}\n`);
+        fs.writeFileSync(path.join(dir, 'scene.mjs'), `// ${id}: a custom scene. See editor/lib/scene/runtime.mjs for api, and the brand kit docs.\nexport const meta = { duration: 5, layer: 'full', label: '${id}' };\n\nexport default function render(ctx, t, api, p) {\n  api.background(ctx, t);\n  const out = api.out(t);\n  const r = api.rise(t, 0.3);\n  api.text(ctx, p.text || '${id}', api.W / 2, api.H / 2 + r.dy, { size: 72, align: 'center', alpha: r.alpha * out, maxWidth: api.W - 280, safeMargin: 100 });\n}\n`);
         meta = { duration: 5, layer: 'full', label: id };
       }
-      const kindOf = { title: 'title', text: 'title', 'lower-third': 'lower-third' };
-      const cfg = { template: tpl === true ? null : tpl || null, kind: kindOf[tpl] || 'graphic', duration: flags.dur ? num(flags.dur, 'dur') : meta.duration || 5, layer: flags.layer || meta.layer || 'full', label: flags.label || meta.label || id, props: { ...(meta.defaults || {}), ...(jsonFlag(flags.props, 'props') || {}) } };
+      const cfg = { template: null, libraryId: flags.save || undefined, html: !!flags.html || undefined, kind: 'graphic', duration: flags.dur ? num(flags.dur, 'dur') : meta.duration || 5, layer: flags.layer || meta.layer || 'full', label: flags.label || meta.label || id, props };
       writeJSON(path.join(dir, 'scene.json'), cfg);
-      return out(`graphics/${id}: ${cfg.template || 'custom'} scene, ${cfg.layer}, ${cfg.duration}s\nedit ${path.join(dir, 'scene.mjs')} or its props in scene.json, look with: cdedit graphic still ${id}`, cfg);
+      const entryFile = cfg.html ? 'scene.html' : 'scene.mjs';
+      return out(`graphics/${id}: ${cfg.html ? `html${cfg.template ? ` (${cfg.template})` : ''}` : (cfg.template || 'custom')} scene, ${cfg.layer}, ${cfg.duration}s\nedit ${path.join(dir, entryFile)} or its props in scene.json, look with: cdedit graphic still ${id}`, cfg);
     }
     // Changes made in the editor live on the placed overlay: props over scene.json's, position, animation.
     const placed = (edit?.overlays || []).find((x) => x.id === id && x.scene);
     const changes = (cfg) => ({ props: placed?.props ? { ...(cfg.props || {}), ...placed.props } : cfg.props || {}, element: placed && (placed.transform || placed.anim) ? { transform: placed.transform, anim: placed.anim } : null });
+    const ctxSpatial = edit ? sceneContext(edit, placed || { layer: 'over', at: { src: Object.keys(edit.sources || {})[0], t: 0 } }) : { face: null, pipRect: null };
+    const backdropFor = async (cfg) => {
+      const layer = placed?.layer || cfg.layer || 'full';
+      if (layer !== 'over' || !edit?.clips?.length) return null;
+      const lay = layout(edit);
+      const outT = placed ? srcToOut(lay, placed.at).t + Math.min(1, (placed.dur || 2) * 0.4) : Math.min(lay.duration * 0.25, 5);
+      const f = path.join(P.work, `backdrop-${id}.png`);
+      try {
+        const bare = { ...edit, overlays: (edit.overlays || []).filter((o) => o.layer === 'full' && o.id !== id) };
+        await renderFrame(P, bare, outT, f, { width: 1280 });
+        return f;
+      } catch { return null; }
+    };
     if (sub === 'copy') {
       // cdedit graphic copy FROM TO: a new graphic with FROM's scene and settings (to place again).
       const to = pos[3];
       if (!to || !/^[A-Za-z][\w-]{0,31}$/.test(to)) throw new UserError('usage: cdedit graphic copy <from> <to>');
       const tdir = path.join(P.graphics, to);
-      if (!fs.existsSync(path.join(dir, 'scene.mjs'))) throw new UserError(`no graphic ${id}`);
+      const srcEntry = fs.existsSync(path.join(dir, 'scene.html')) ? 'scene.html' : 'scene.mjs';
+      if (!fs.existsSync(path.join(dir, srcEntry))) throw new UserError(`no graphic ${id}`);
       fs.mkdirSync(tdir, { recursive: true });
-      fs.copyFileSync(path.join(dir, 'scene.mjs'), path.join(tdir, 'scene.mjs'));
+      fs.copyFileSync(path.join(dir, srcEntry), path.join(tdir, srcEntry));
       const cfg = readJSON(path.join(dir, 'scene.json'), {});
-      delete cfg.rendered; delete cfg.renderedAt;
+      for (const f of fs.readdirSync(dir).filter(name=>/^logo-[0-9]+\.png$/.test(name))) fs.copyFileSync(path.join(dir,f),path.join(tdir,f));
+      delete cfg.rendered; delete cfg.renderedAt; delete cfg.libraryId;
       writeJSON(path.join(tdir, 'scene.json'), cfg);
       return out(`graphics/${to}: a copy of ${id}`, cfg);
     }
@@ -701,7 +879,8 @@ Look, check, export
       const duration = placed?.dur ?? cfg.duration ?? 5;
       const t = flags.t != null ? num(flags.t, 't') : Math.max(0, duration * 0.72);
       const file = flags.out ? path.resolve(flags.out) : path.join(dir, `still-${t.toFixed(2)}.png`);
-      await sceneStill(dir, t, file, { kit, width: Number(flags.width || 1280), fps: edit?.fps || 30, duration, ...changes(cfg) });
+      const backdropPng = await backdropFor(cfg);
+      await sceneStill(dir, t, file, { kit, width: Number(flags.width || 1280), fps: edit?.fps || 30, duration, ...changes(cfg), ...ctxSpatial, backdropPng });
       return out(file);
     }
     if (sub === 'render') {
@@ -718,23 +897,32 @@ Look, check, export
       writeJSON(path.join(dir, 'scene.json'), cfg);
       log(`rendering ${id} (${cfg.duration}s, ${cfg.layer})`);
       const madeFrom = placed ? renderKey({ ...placed, dur: cfg.duration }) : null;
-      const info = await renderScene(dir, { kit, width: edit?.width || 3840, height: edit?.height || 2160, fps: edit?.fps || 30, quick: !!flags.quick, ...ch });
+      const backdropPng = await backdropFor(cfg);
+      const info = await renderScene(dir, { kit, id, width: edit?.width || 3840, height: edit?.height || 2160, fps: edit?.fps || 30, quick: !!flags.quick, force: !!flags.force, ...ch, ...ctxSpatial, backdropPng });
+      if (!flags.quick && !flags.force && (cfg.libraryId || (!cfg.template && process.env.CDEDIT_AGENT))) {
+        try {
+          info.libraryId = publishDesign(dir, cfg, info);
+          if (info.libraryId) log('Saved to Motion Gallery as ' + info.libraryId);
+        } catch (e) { info.qa.warnings.push('Gallery save skipped: '+e.message); }
+      }
       // Keep the timeline in step if it's placed. Re-read it: the app may have changed it while this rendered.
       const fresh = fs.existsSync(P.timeline) ? readJSON(P.timeline) : null;
       if (fresh) {
-        const edit = fresh;
+        const edit = trackEdit(fresh);
         const o = (edit.overlays || []).find((x) => x.id === id);
         if (o) {
           o.file = P.rel(info.file || P.abs(o.file)); o.rendered = info.duration; o.layer = info.layer; o.preview = P.rel(info.preview);
           if (cfg.minDur) o.minDur = cfg.minDur; else delete o.minDur;
-          if (flags.dur) o.dur = info.duration;
+          // Background renders must not undo a newer drag/trim made while encoding.
+          if (flags.dur && placed && o.dur === placed.dur) o.dur = info.duration;
           if (madeFrom && !flags.quick) o.renderKey = madeFrom; // still stale if the app changed it meanwhile
           saveEdit(P, edit);
         }
       }
-      return out(`rendered ${id}: ${info.duration}s in ${info.seconds}s\n  ${info.file || '(quick: preview only)'}\n  look at: ${path.join(dir, 'sheet.jpg')}`, info);
+      const qaWarns = info.qa?.warnings?.length ? `\nQA warnings:\n- ${info.qa.warnings.join('\n- ')}` : '';
+      return out(`rendered ${id}: ${info.duration}s in ${info.seconds}s\n  ${info.file || '(quick: preview only)'}\n  look at: ${path.join(dir, 'sheet.jpg')}${qaWarns}`, info);
     }
-    throw new UserError('usage: cdedit graphic templates|new|still|render');
+    throw new UserError('usage: cdedit graphic templates|search|plan|new|still|render');
   },
 
   async broll() {
@@ -805,6 +993,16 @@ Look, check, export
     out('previews ready');
   },
 
+  // The app's player: the cut as one file (see lib/flat.mjs). --clips is [[proxy, in, out], ...].
+  async flat() {
+    const P = requireProject(projectDir());
+    const clips = jsonFlag(flags.clips, 'clips');
+    if (!Array.isArray(clips) || !clips.length) throw new UserError('--clips: [[proxy, in, out], ...]');
+    const t0 = Date.now();
+    const r = await makeFlat(P, clips, num(flags.fps || 30, 'fps'), { log });
+    out(`${r.file} (${((Date.now() - t0) / 1000).toFixed(1)} s)`, r);
+  },
+
   async strip() {
     const P = requireProject(projectDir()), edit = loadEdit(P);
     const r = await makeStrips(P, edit, { log, force: !!flags.force });
@@ -826,6 +1024,25 @@ Look, check, export
       },
     });
     out(`${r.file}\n${tc(r.duration)} at ${r.width}x${r.height} (${r.codec}) in ${Math.round(r.seconds)}s · voice ${r.loudness.after.toFixed(1)} LUFS, peak ${r.loudness.truePeak.toFixed(1)} dBTP`, r);
+  },
+
+  async review() {
+    const P = requireProject(projectDir()), edit = loadEdit(P);
+    const { files } = await overlayFiles(P, edit);
+    const rev = await buildReviewPacket(P, edit, { files, strips: !!flags.strips, log });
+    let verify = null;
+    if (flags.verify) {
+      log('running independent read-only QA review');
+      verify = await runIndependentReview(P, rev, { model: flags.model });
+    }
+    const summary = [
+      `review: ${rev.reportFile}`,
+      `  errors: ${rev.errors.length} · cut audit: ${rev.cutIssues.length} · continuity/timeline warnings: ${rev.warnings.length} · graphic warnings: ${rev.graphicWarnings.length}`,
+      ...(rev.transitionStrips.length ? [`  transition strips: ${rev.transitionStrips.map((s) => s.file).join(', ')}`] : []),
+      ...(rev.joinImages.length ? [`  flagged join waveforms: ${rev.joinImages.map((s) => s.file).join(', ')}`] : []),
+      ...(verify ? [`\nIndependent reviewer verdict:\n${verify.ok ? verify.verdict : `(skipped: ${verify.reason})`}`] : []),
+    ].join('\n');
+    out(summary, { ...rev, verify });
   },
 
   /** Benchmarks the A-roll cut against a finished manual edit of the same takes. */
@@ -858,15 +1075,23 @@ Look, check, export
     if (flags.edit) { clips = readJSON(path.resolve(flags.edit)).clips; what = flags.edit; }
     else if (flags.plan) {
       const envs = {}; for (const src of Object.keys(edit.sources)) envs[src] = loadEnvelope(P, src);
-      clips = planToClips(edit, analyses, envs, readPlan(path.resolve(flags.plan))); what = flags.plan;
+      clips = planToClips(edit, analyses, envs, readPlan(path.resolve(flags.plan)), editStyle(P)); what = flags.plan;
     }
     const words = [];
     for (const p of numbered(edit, analyses)) for (const w of p.words) words.push({ ...w, src: p.src, n: p.n });
+    const envs = {}; for (const src of Object.keys(edit.sources)) { try { envs[src] = loadEnvelope(P, src); } catch {} }
+    const auditIssues = auditCut(edit, clips, analyses, envs);
     const s = scoreCut(words, ref.kept, clips.map((c) => ({ src: c.src, in: c.in, out: c.out })));
+    s.audit = {
+      clippedEdges: auditIssues.filter((x) => x.type === 'clippedEdge').length,
+      stutterClips: auditIssues.filter((x) => x.type === 'stutterClip').length,
+      doubledPhrases: auditIssues.filter((x) => x.type === 'doubledPhrase').length,
+      issues: auditIssues,
+    };
     const md = scoreMarkdown(`${edit.title} (${what})`, s);
     writeText(path.join(dir, 'score.md'), md);
     const pct = (x) => `${Math.round(x * 1000) / 10}%`;
-    out(`${what}: precision ${pct(s.precision)} (${s.keptExtraWords} words kept that the reference cut, ${s.keptExtraRuns} runs of 3+), recall ${pct(s.recall)} (${s.cutMissingWords} words cut that it kept, ${s.cutMissingRuns} runs of 3+) -> ${path.join(dir, 'score.md')}`, s);
+    out(`${what}: score ${pct(s.compositeScore)} · precision ${pct(s.precision)} (${s.keptExtraWords} words kept that the reference cut, ${s.keptExtraRuns} runs of 3+), recall ${pct(s.recall)} (${s.cutMissingWords} words cut that it kept, ${s.cutMissingRuns} runs of 3+), audit ${s.audit.clippedEdges}/${s.audit.stutterClips}/${s.audit.doubledPhrases} -> ${path.join(dir, 'score.md')}`, s);
   },
 
   async finish() {
@@ -878,7 +1103,10 @@ Look, check, export
     for (const o of edit.overlays || []) if (o.file && files[o.file]?.duration && !files[o.file].image) maxDur[o.id] = files[o.file].duration;
     const snapped = fixSlivers(edit, { maxDur });
     for (const x of snapped) log(`${x.id}: ${x.edge} moved ${x.gap.toFixed(2)} s onto ${x.other ? x.other + "'s start" : 'the cut'} at ${tc(x.to)}`);
+    for (const x of fixPushZooms(edit)) log(`${x.id}: push zoom end snapped onto the cut at ${tc(x.to)}`);
     const r = check(edit, { files });
+    r.warnings.push(...continuityChecks(edit));
+    checkMotion(P, edit, r);
     r.warnings.push(...offlineWarning(offline));
     const stale = (edit.overlays || []).filter(needsRender);
     if (stale.length) throw new UserError(`not finished: render ${stale.map((o) => `cdedit graphic render ${o.id}`).join(', ')}`);

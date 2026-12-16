@@ -17,7 +17,20 @@ final class TranscriptCenter: ObservableObject {
     // Live state (main thread)
     @Published private(set) var takeID: String?
     @Published private(set) var isLive = false
-    @Published private(set) var data = TakeAnalysisData()
+    // A speech recognizer can finalize words after another take has started.
+    // Its callbacks keep their own analysis and cannot mutate the next take.
+    private final class Session {
+        var data = TakeAnalysisData()
+    }
+    private var current = Session()
+    private(set) var data: TakeAnalysisData {
+        get { current.data }
+        set { objectWillChange.send(); current.data = newValue }
+    }
+    private func edit(_ session: Session, _ body: (inout TakeAnalysisData) -> Void) {
+        if current === session { objectWillChange.send() }
+        body(&session.data)
+    }
     @Published private(set) var volatileText = ""
     @Published private(set) var openSpeechStart: Double?
     @Published private(set) var position: Double = 0
@@ -42,11 +55,19 @@ final class TranscriptCenter: ObservableObject {
     private var publishedSnaps = 0
     /// Cap pre-load backlog (~30 s at 48 kHz ≈ 5.7 MB) so a slow/stalled model load can't grow memory unboundedly.
     private static let maxBacklogSamples = 48_000 * 30
+    static let defaultMinPause = 3.0
+    static let minPauseRange = 0.4...8.0
 
     init() {
         enabled = d.object(forKey: "transcribe") as? Bool ?? true
         languageID = d.string(forKey: "transcriptLanguage") ?? "en-US"
-        minPause = d.object(forKey: "minPause") as? Double ?? 1.0
+        // Pauses for emphasis run 1–2 s: splitting there made one thought into several segments. 3 s by default
+        // (once moved up from the old 1 s default, for settings saved before).
+        if !d.bool(forKey: "minPause3"), let old = d.object(forKey: "minPause") as? Double, old < Self.defaultMinPause {
+            d.set(Self.defaultMinPause, forKey: "minPause")
+        }
+        d.set(true, forKey: "minPause3")
+        minPause = d.object(forKey: "minPause") as? Double ?? Self.defaultMinPause
         snapSensitivity = d.object(forKey: "snapSensitivity") as? Double ?? 0.5
         Task {
             let langs = await LiveTranscriber.allLanguages()
@@ -81,6 +102,8 @@ final class TranscriptCenter: ObservableObject {
     func begin(takeID: String) -> AudioRecorder.Tap {
         let transcribe = enabled
         let locale = Locale(identifier: languageID)
+        let session = Session()
+        current = session
         self.takeID = takeID
         isLive = true
         data = TakeAnalysisData()
@@ -105,9 +128,9 @@ final class TranscriptCenter: ObservableObject {
             Task {
                 do {
                     let t = try await LiveTranscriber.start(locale: locale)
-                    t.onFinal = { [weak self] c in DispatchQueue.main.async { self?.data.chunks.append(c) } }
-                    t.onVolatile = { [weak self] s in DispatchQueue.main.async { self?.volatileText = s } }
-                    t.onError = { [weak self] e in DispatchQueue.main.async { self?.data.transcriptionError = e } }
+                    t.onFinal = { [weak self] c in DispatchQueue.main.async { self?.edit(session) { $0.chunks.append(c) } } }
+                    t.onVolatile = { [weak self] s in DispatchQueue.main.async { if self?.current === session { self?.volatileText = s } } }
+                    t.onError = { [weak self] e in DispatchQueue.main.async { self?.edit(session) { $0.transcriptionError = e } } }
                     let attached: Bool = await withCheckedContinuation { cont in
                         self.queue.async {
                             guard self.sessionToken == token else { cont.resume(returning: false); return }
@@ -120,7 +143,7 @@ final class TranscriptCenter: ObservableObject {
                         }
                     }
                     if attached {
-                        await MainActor.run { self.data.engine = t.engine.rawValue; self.data.language = t.locale.identifier }
+                        await MainActor.run { self.edit(session) { $0.engine = t.engine.rawValue; $0.language = t.locale.identifier } }
                     } else {
                         await t.cancel()
                     }
@@ -135,17 +158,20 @@ final class TranscriptCenter: ObservableObject {
                         }
                     }
                     if stillCurrent {
-                        await MainActor.run { self.data.transcriptionError = error.localizedDescription }
+                        await MainActor.run { self.edit(session) { $0.transcriptionError = error.localizedDescription } }
                     }
                 }
             }
         }
         return { [weak self] mono, frame, rate in
-            self?.queue.async { self?.ingest(mono, frame, rate) }
+            self?.queue.async { [weak self] in
+                guard let self, self.sessionToken == token else { return }
+                self.ingest(mono, frame, rate, session)
+            }
         }
     }
 
-    private func ingest(_ mono: [Float], _ frame: Int64, _ rate: Double) {
+    private func ingest(_ mono: [Float], _ frame: Int64, _ rate: Double, _ session: Session) {
         guard rate.isFinite, rate > 0 else { return }
         if detector == nil { detector = SoundEventDetector(sampleRate: rate, snapSensitivity: snapSensitivitySnapshot()) }
         detector?.process(mono)
@@ -163,7 +189,7 @@ final class TranscriptCenter: ObservableObject {
             if dropped && !backlogDegraded {
                 backlogDegraded = true
                 DispatchQueue.main.async {
-                    if self.data.transcriptionError == nil {
+                    if self.current === session && self.data.transcriptionError == nil {
                         self.data.transcriptionError = "Live transcription delayed while loading; earliest audio was skipped (recording unaffected)."
                     }
                 }
@@ -177,11 +203,12 @@ final class TranscriptCenter: ObservableObject {
             let newSnap = snaps.count > publishedSnaps
             publishedSnaps = snaps.count
             DispatchQueue.main.async {
+                guard self.current === session else { return }
                 self.data.speech = speech
                 self.data.snaps = snaps
                 self.openSpeechStart = open
                 self.position = pos
-                self.silence = sil
+                self.silence = self.data.livePause(at: pos, detectedSilence: sil)
                 if newSnap { self.lastSnapAt = Date() }
             }
         }
@@ -192,34 +219,38 @@ final class TranscriptCenter: ObservableObject {
         Prefs.d.object(forKey: "snapSensitivity") as? Double ?? 0.5
     }
 
-    /// Stops analysis (after the recorder has stopped feeding the tap) and returns the take's data.
-    func end() async -> TakeAnalysisData {
-        let (det, trans): (SoundEventDetector?, LiveTranscriber?) = await withCheckedContinuation { c in
-            queue.async {
-                self.sessionToken += 1
-                self.detector?.finish()
-                let r = (self.detector, self.transcriber)
-                self.transcriber = nil
-                self.detector = nil
-                self.backlog = []
-                self.backlogSamples = 0
-                self.backlogDegraded = false
-                c.resume(returning: r)
-            }
+    /// Detach the tap synchronously before the next start can reuse the analysis queue.
+    /// Recognition finishes independently and returns the old session's data.
+    func finishTake() -> Task<TakeAnalysisData, Never> {
+        let session = current
+        let (det, trans) = queue.sync {
+            sessionToken += 1
+            detector?.finish()
+            let pair = (detector, transcriber)
+            transcriber = nil
+            detector = nil
+            backlog = []
+            backlogSamples = 0
+            backlogDegraded = false
+            return pair
         }
-        if let trans { await trans.finish() }
-        // Let the main-thread result callbacks land.
-        try? await Task.sleep(for: .milliseconds(150))
-        return await MainActor.run {
+        return Task { @MainActor in
+            if let trans { await trans.finish() }
+            // Let the final result callbacks land.
+            try? await Task.sleep(for: .milliseconds(150))
             if let det {
-                self.data.speech = det.speech
-                self.data.snaps = det.snaps
-                self.data.duration = det.processedSeconds
+                self.edit(session) {
+                    $0.speech = det.speech
+                    $0.snaps = det.snaps
+                    $0.duration = det.processedSeconds
+                }
             }
-            self.openSpeechStart = nil
-            self.volatileText = ""
-            self.isLive = false
-            return self.data
+            if self.current === session {
+                self.openSpeechStart = nil
+                self.volatileText = ""
+                self.isLive = false
+            }
+            return session.data
         }
     }
 
@@ -238,12 +269,13 @@ final class TranscriptCenter: ObservableObject {
     func clear() {
         guard !isLive else { return }
         takeID = nil
-        data = TakeAnalysisData()
+        current = Session()
         position = 0
     }
 
     /// Show a finished take's transcript (e.g. after Re-sync) in the live panel.
     func show(_ takeID: String, _ data: TakeAnalysisData) {
+        current = Session()
         self.takeID = takeID
         self.data = data
         isLive = false

@@ -7,12 +7,12 @@ function rng(seed) { return () => { seed = (seed * 16807) % 2147483647; return s
 
 export default function render(ctx, t, api, p) {
   api.background(ctx, t, { opacity: 0.6 });
-  const out = api.out(t, 0.6);
+  const out = api.out(t, 0.42);
   const wipeAt = p.wipeAt ?? 1.8;
-  const wx = api.lerp(-100, api.W + 100, api.anim(t, wipeAt, wipeAt + 0.9, api.Ease.inOutCubic));
+  const wx = api.lerp(-100, api.W + 100, api.anim(t, wipeAt, wipeAt + 1.14, api.Ease.travel));
   const r = rng(11);
   const mess = Array.from({ length: 22 }, () => ({ x: 420 + r() * 1080, y: 230 + r() * 620, bad: r() < 0.18 }));
-  const appear = api.anim(t, 0.1, 0.9);
+  const appear = api.anim(t, 0.04, 0.78);
   ctx.save(); ctx.globalAlpha = out;
   // before (left of the wipe line)
   ctx.save(); ctx.beginPath(); ctx.rect(wx, 0, api.W, api.H); ctx.clip();

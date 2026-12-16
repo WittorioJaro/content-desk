@@ -1,4 +1,4 @@
-// Step 3, Edit & export. The editing is done by an agent (editjob.rs runs `claude -p` with the content-desk-edit
+// Step 3, Edit & export. The editing is done by an agent (editjob.rs uses the content-desk-edit
 // skill and the cdedit toolkit); this step is where you brief it, watch it work, nudge what it made and export.
 //
 // Views:  empty (no takes yet) · brief (what you want) · job (the first edit in progress) · editor.
@@ -7,7 +7,11 @@
 // zooms and trim or drop A-roll clips. Everything goes through ../shared/timeline.mjs, the same code the toolkit
 // uses, and lands in Edit/edit.json.
 import * as TL from '../shared/timeline.mjs';
+import * as HS from '../shared/house-style.mjs';
+import * as CAP from '../shared/captions.mjs';
 import * as Host from './scenehost.js';
+import { interacting, onSettle } from './stable.js';
+import { createPlayer, webCodecsSupported } from './player.js';
 
 const desk = window.desk;
 const $ = (s, r = document) => r.querySelector(s);
@@ -25,6 +29,7 @@ const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
 const r3 = (x) => Math.round(x * 1000) / 1000;
 function tc(t, frac = true) {
   t = Math.max(0, t || 0);
+  t = frac ? Math.round(t * 10) / 10 : Math.floor(t + 1e-6);
   const m = Math.floor(t / 60), s = t - m * 60;
   return frac ? `${m}:${s.toFixed(1).padStart(4, '0')}` : `${m}:${String(Math.floor(s)).padStart(2, '0')}`;
 }
@@ -62,7 +67,7 @@ function button(cls, label, onClick, { ic, title, disabled } = {}) {
 const KIND_NAME = { graphic: 'Graphic', title: 'Title', 'lower-third': 'Lower third', broll: 'B-roll', screen: 'Screen recording', image: 'Image' };
 const STYLES = {
   raw: { name: 'Raw', blurb: 'Only clear mistakes cut, natural pauses. Little or nothing on top.', zooms: false, graphics: false, broll: false, screens: false },
-  standard: { name: 'Standard', blurb: 'Tight cuts, a zoom now and then, graphics and B-roll where they help.', zooms: true, graphics: true, broll: true, screens: true },
+  standard: { name: 'Standard', blurb: 'Keep natural pauses, trim long gaps, occasional zooms, graphics and B-roll where they help.', zooms: true, graphics: true, broll: true, screens: true },
   full: { name: 'Full', blurb: 'Fast and visual: frequent zooms, graphics, B-roll and screen recordings.', zooms: true, graphics: true, broll: true, screens: true },
 };
 const EXTRAS = [['zooms', 'Zooms'], ['graphics', 'Graphics & titles'], ['broll', 'B-roll'], ['screens', 'Screen recordings']];
@@ -110,18 +115,21 @@ function toast(text, kind = 'info') {
 const media = (p, v) => {
   if (!p || !S) return '';
   const abs = p.startsWith('/') ? p : `${S.folder}/${p}`;
-  return `cdmedia://localhost${abs.split('/').map(encodeURIComponent).join('/')}${v ? `?v=${encodeURIComponent(v)}` : ''}`;
+  // Prefer the loopback HTTP media server (no main-thread round trips); fall back to cdmedia://.
+  const base = S.mediaBase || 'cdmedia://localhost';
+  return `${base}${abs.split('/').map(encodeURIComponent).join('/')}${v ? `?v=${encodeURIComponent(v)}` : ''}`;
 };
 const hasClips = () => !!edit?.clips?.length;
 const hasPreviews = () => hasClips() && Object.values(edit.sources || {}).every((s) => s.proxy);
 const locked = () => !!S?.running;
 const fps = () => edit?.fps || 30;
 
-function derive() {
+function derive({ preview = false } = {}) {
   lay = TL.layout(edit);
   ovs = TL.resolveOverlays(edit, lay);
   zms = TL.resolveZooms(edit, lay);
   T = clamp(T, 0, Math.max(0, lay.duration - 0.001));
+  if (!preview) syncEngine();
 }
 
 // ---------- loading ----------
@@ -131,7 +139,7 @@ async function load(fresh) {
   if (fresh.running) { undoStack = []; redoStack = []; }
   const e = fresh.edit && fresh.edit.version ? fresh.edit : null;
   // Follow changes made elsewhere (the agent, a graphic re-render), never while our own save is in flight.
-  if (e && !pendingSaves && (!edit || e.rev !== edit.rev)) { savedRev = e.rev; adopt(e); }
+  if (e && !pendingSaves && (!edit || e.rev !== edit.rev)) { savedRev = e.rev; savedContent = contentKey(e); adopt(e); }
   else if (!e) { edit = null; }
   render();
 }
@@ -141,12 +149,20 @@ function adopt(e) {
   derive();
   if (sel && !findSel()) sel = null;
   loadWords();
-  if (built) { buildOverlayEls(); renderTimeline(); seek(T); renderSide(); renderExport(); queueRerenders(); }
+  if (built) { Host.prune(edit.overlays); buildOverlayEls(); renderTimeline(); seek(T); renderSide(); renderExport(); queueRerenders(); }
 }
 
+// A state read answers for the project and the moment it was asked: one for a project you've left, one overtaken
+// by a newer read, or one taken before a save of yours landed (it would put the timeline back) is dropped.
+let refreshSeq = 0;
+let saveEpoch = 0;
 async function refresh() {
   if (!projectId) return;
-  const r = await desk.edit.state(projectId);
+  const pid = projectId, seq = ++refreshSeq, epoch = saveEpoch;
+  let r;
+  try { r = await desk.edit.state(pid); } catch { return; }
+  if (projectId !== pid || seq !== refreshSeq) return;
+  if (epoch !== saveEpoch) return refresh();
   if (r.ok && visible) await load(r.state);
 }
 
@@ -155,13 +171,17 @@ async function loadWords() {
   const key = Object.keys(edit.sources).join(',') + ':' + S.folder;
   if (key !== wordsKey) {
     wordsKey = key;
-    loadWords.cache = {};
+    // Filled first, then swapped in whole: whatever caches what it's made from (captions) sees a new object.
+    const cache = {};
     for (const src of Object.keys(edit.sources)) {
       try {
         const r = await fetch(media(`Edit/transcripts/${src}.json`));
-        if (r.ok) loadWords.cache[src] = (await r.json()).words || [];
+        if (r.ok) cache[src] = (await r.json()).words || [];
       } catch {}
     }
+    loadWords.cache = cache;
+    gfxDirty = true;
+    if (built && visible && !playing) frame(false);
   }
   const cache = loadWords.cache || {};
   words = [];
@@ -197,8 +217,15 @@ function render() {
   if (v === 'editor') renderEditor();
 }
 
+// Panes rebuilt from job/file/export events are never rebuilt under your pointer or while you type in them
+// (stable.js); they catch up when you let go.
+let paneDirty = false;
+function held(container) { if (container && interacting(container)) { paneDirty = true; return true; } return false; }
+onSettle(() => { if (!paneDirty || !visible) return; paneDirty = false; render(); renderExport(); });
+
 function renderEmpty() {
   const p = panes.empty;
+  if (held(p)) return;
   p.innerHTML = '';
   const card = h('div', 'ev-card');
   card.append(h('span', 'ev-kicker', 'Step 3'), h('h2', '', 'Edit & export'),
@@ -221,6 +248,73 @@ function composeBrief(b) {
   return `# Edit brief\n\nStyle: **${b.style}** (${st.blurb})\n\n- Zooms: ${yes('zooms')}\n- Graphics, titles and lower thirds: ${yes('graphics')}\n- B-roll: ${yes('broll')}\n- Screen recordings: ${yes('screens')}\n\n## Instructions\n${b.text.trim() || '(none)'}\n`;
 }
 let briefDraft = null;
+let resumeDraft = '';
+const AGENT_NAMES = { claude: 'Claude', codex: 'Codex', antigravity: 'Antigravity' };
+function editingAgent() {
+  const providers = S.toolkit?.providers || [];
+  const sameProject = S.session?.folder === S.folder ? S.session?.provider : null;
+  const preferred = store.get('editProvider:'+projectId, sameProject || S.job?.provider || store.get('editProvider',null));
+  return providers.find(agent => agent.id === preferred && agent.installed) || providers.find(agent => agent.installed) || providers[0];
+}
+function resumableSession() {
+  if (!S || S.job?.quick) return null;
+  const s = S.session;
+  if (!s || typeof s.sessionId !== 'string' || !s.sessionId || s.sessionId.startsWith('-')) return null;
+  if (s.folder !== S.folder) return null;
+  const provider = s.provider || 'claude';
+  const agent = (S.toolkit?.providers || []).find((p) => p.id === provider);
+  return { provider, sessionId: s.sessionId, installed: !!agent?.installed, exe: agent?.exe || provider };
+}
+async function resumeJob(btn) {
+  if (btn) btn.disabled = true;
+  const pid = projectId;
+  const note = resumeDraft.trim() || null;
+  const r = await desk.edit.resume(pid, note);
+  if (btn) btn.disabled = false;
+  if (projectId !== pid) return;
+  if (!r.ok) toast(r.error, 'error');
+  else { resumeDraft = ''; await load(r.state); }
+}
+function resumeNoteInput(onSubmit, compact = false) {
+  const ta = h('textarea', 'ev-text sm ev-resume-note');
+  ta.rows = 2;
+  ta.value = resumeDraft;
+  ta.placeholder = compact
+    ? 'Optional note to correct or steer before resuming… (⌘Enter)'
+    : 'Optional note to correct or steer the agent before resuming… e.g. “Screen recording permissions are on now”, “skip the pricing page” (⌘Enter to resume)';
+  ta.addEventListener('input', () => { resumeDraft = ta.value; });
+  ta.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+      e.preventDefault();
+      onSubmit();
+    }
+  });
+  return ta;
+}
+
+function agentPicker(quick = false) {
+  const picker = h('select', 'ev-btn ev-agent');
+  picker.setAttribute('aria-label', 'Editing agent');
+  for (const agent of S.toolkit?.providers || []) {
+    const model = quick ? agent.quickModel : agent.model;
+    const option = new Option(`${AGENT_NAMES[agent.id] || agent.id} · ${model}${agent.installed ? '' : ` (install ${agent.exe})`}`, agent.id);
+    option.disabled = !agent.installed;
+    picker.add(option);
+  }
+  picker.value = editingAgent()?.id || '';
+  picker.onchange = () => {
+    store.set('editProvider', picker.value);
+    store.set('editProvider:'+projectId, picker.value);
+    for (const other of document.querySelectorAll('.ev-agent')) other.value = picker.value;
+    if (picker.closest('.ev-stash,.ev-chat')) renderStash();
+    else {
+      const startBtn = picker.parentElement.querySelector('[data-start-btn]');
+      if (startBtn) startBtn.disabled = !editingAgent()?.installed || !!S.busyElsewhere;
+    }
+  };
+  return picker;
+}
+
 function renderBrief() {
   const p = panes.brief;
   if (!briefDraft) {
@@ -228,6 +322,7 @@ function renderBrief() {
     briefDraft = { style: saved.style || 'standard', zooms: saved.zooms ?? true, graphics: saved.graphics ?? true, broll: saved.broll ?? true, screens: saved.screens ?? true, text: parseBrief(S.brief) };
   }
   const b = briefDraft;
+  if (held(p)) return;
   p.innerHTML = '';
   const card = h('div', 'ev-card wide');
   card.append(h('span', 'ev-kicker', `Step 3 · ${S.takes.length} take${S.takes.length === 1 ? '' : 's'}`), h('h2', '', hasClips() ? 'Edit again' : 'How should it be edited?'));
@@ -235,7 +330,7 @@ function renderBrief() {
   for (const [k, st] of Object.entries(STYLES)) {
     const c = h('button', `ev-style${b.style === k ? ' on' : ''}`);
     c.append(h('b', '', st.name), h('span', '', st.blurb));
-    c.addEventListener('click', () => { b.style = k; Object.assign(b, { zooms: st.zooms, graphics: st.graphics, broll: st.broll, screens: st.screens }); renderBrief(); });
+    c.addEventListener('click', () => { b.style = k; Object.assign(b, { zooms: st.zooms, graphics: st.graphics, broll: st.broll, screens: st.screens }); paint(); });
     styles.append(c);
   }
   card.append(styles);
@@ -243,10 +338,19 @@ function renderBrief() {
   for (const [k, label] of EXTRAS) {
     const t = h('button', `ev-chip${b[k] ? ' on' : ''}`);
     t.append(icon(b[k] ? 'check' : 'x'), h('span', '', label));
-    t.addEventListener('click', () => { b[k] = !b[k]; renderBrief(); });
+    t.addEventListener('click', () => { b[k] = !b[k]; paint(); });
     extras.append(t);
   }
   card.append(extras);
+  const mediaRow=h('div','ev-row');
+  mediaRow.append(button('ev-btn ghost sm','Open project folder',()=>desk.revealProject(projectId),{ic:'folder'}),
+    h('span','ev-hint','Add B-roll and screen recordings here before starting. The editor will check them against the transcript.'));
+  card.append(mediaRow);
+  // Your own picks update the buttons in place (a rebuild waits while the text box has focus).
+  function paint() {
+    [...styles.children].forEach((c, i) => c.classList.toggle('on', Object.keys(STYLES)[i] === b.style));
+    [...extras.children].forEach((t, i) => { const on = !!b[EXTRAS[i][0]]; if (t.classList.contains('on') !== on) { t.classList.toggle('on', on); t.firstChild.replaceWith(icon(on ? 'check' : 'x')); } });
+  }
   const ta = h('textarea', 'ev-text');
   ta.placeholder = 'Anything else? e.g. “keep the intro long”, “show the Notion pricing page when I mention it”, “a graphic for the 3 steps”, “cut the part about school”';
   ta.value = b.text;
@@ -256,8 +360,10 @@ function renderBrief() {
   const row = h('div', 'ev-row end');
   if (S.toolkit && !S.toolkit.ok) row.append(h('span', 'ev-warn', S.toolkit.error));
   else if (S.busyElsewhere) row.append(h('span', 'ev-warn', 'Another project is being edited right now.'));
+  if (S.toolkit?.ok) row.append(agentPicker());
   if (hasClips()) row.append(button('ev-btn ghost', 'Back to the edit', () => { forceBrief = false; render(); }));
-  const go = button('ev-btn primary', hasClips() ? 'Start a new edit' : 'Start editing', start, { ic: 'spark', disabled: !S.toolkit?.ok || S.busyElsewhere });
+  const go = button('ev-btn primary', hasClips() ? 'Start a new edit' : 'Start editing', start, { ic: 'spark', disabled: !editingAgent()?.installed || S.busyElsewhere });
+  go.dataset.startBtn = '1';
   row.append(go);
   card.append(row);
   card.append(h('p', 'ev-fine', hasClips() ? 'A new edit replaces the current timeline. To change a few things, use “Ask for changes” in the editor instead.' : 'Takes about 10–25 minutes for a 10-minute take. You can leave this step meanwhile.'));
@@ -265,8 +371,10 @@ function renderBrief() {
   async function start() {
     store.set('editBrief', { style: b.style, zooms: b.zooms, graphics: b.graphics, broll: b.broll, screens: b.screens });
     go.disabled = true;
-    const r = await desk.edit.start(projectId, composeBrief(b), false);
+    const pid = projectId;
+    const r = await desk.edit.start(pid, composeBrief(b), false, null, false, editingAgent().id);
     go.disabled = false;
+    if (projectId !== pid) return;
     if (!r.ok) { toast(r.error, 'error'); return; }
     forceBrief = false;
     await load(r.state);
@@ -292,10 +400,24 @@ function logEntry(e) {
   else n.append(h('span', 'lg-text', e.text));
   return n;
 }
-let logBox = null;
+let logBox = null, logShown = 0, jobKey = '';
 function renderJob() {
   const p = panes.job;
   const job = S.job || {};
+  // The log grows while the editor works: new lines are appended (and followed only if you're at the bottom),
+  // the rest is rebuilt only when it changes. It used to be rebuilt per file event, losing your scroll.
+  const key = JSON.stringify([S.running, S.busyElsewhere, job.state, job.message, job.phases, job.startedAt, job.revision, job.quick, S.session?.sessionId, S.session?.provider, S.session?.folder, projectId, S.toolkit?.ok]);
+  if (key === jobKey && logBox?.isConnected) {
+    const log = S.log || [];
+    if (log.length < logShown) { jobKey = ''; return renderJob(); }
+    const atEnd = logBox.scrollHeight - logBox.scrollTop - logBox.clientHeight < 24;
+    for (const e of log.slice(logShown)) logBox.append(logEntry(e));
+    logShown = log.length;
+    if (atEnd) logBox.scrollTop = logBox.scrollHeight;
+    return;
+  }
+  if (held(p)) return;
+  jobKey = key;
   p.innerHTML = '';
   const left = h('div', 'ev-job-main');
   const running = S.running;
@@ -310,20 +432,49 @@ function renderJob() {
   }
   left.append(phaseList(job));
   const row = h('div', 'ev-row');
+  const res = running ? null : resumableSession();
+  let resumeBtn = null;
   if (running) row.append(button('ev-btn ghost', 'Stop', async () => { await desk.edit.cancel(); }, { ic: 'x' }));
   else {
-    row.append(button('ev-btn primary', 'Try again', async () => {
-      const r = await desk.edit.start(projectId, S.brief || composeBrief({ style: 'standard', ...STYLES.standard, text: '' }), false);
+    const restart = async () => {
+      const pid = projectId;
+      const r = await desk.edit.start(pid, S.brief || composeBrief({ style: 'standard', ...STYLES.standard, text: '' }), !!job.revision, null, !!job.quick, editingAgent()?.id);
+      if (projectId !== pid) return;
       if (!r.ok) toast(r.error, 'error'); else load(r.state);
-    }, { ic: 'spark' }));
+    };
+    if (res) {
+      const name = AGENT_NAMES[res.provider] || res.provider;
+      resumeBtn = button('ev-btn primary', 'Resume', () => resumeJob(resumeBtn), {
+        ic: 'play',
+        disabled: !res.installed || S.busyElsewhere,
+        title: res.installed ? `Continue the stopped ${name} session from where it left off` : `Install ${res.exe} to resume this session`,
+      });
+      left.append(resumeNoteInput(() => { if (!resumeBtn.disabled) resumeJob(resumeBtn); }));
+      row.append(resumeBtn);
+    }
+    if (S.toolkit?.ok) row.append(agentPicker(!!job.quick));
+    const again = button(res ? 'ev-btn ghost' : 'ev-btn primary', res && !job.revision ? 'Start over' : 'Try again', restart, {
+      ic: 'spark',
+      disabled: !editingAgent()?.installed || S.busyElsewhere,
+      title: res && !job.revision ? 'Discard this run and start a fresh edit (archives the current timeline to Edit/history/)' : '',
+    });
+    again.dataset.startBtn = '1';
+    row.append(again);
     row.append(button('ev-btn ghost', 'Change the brief', () => { forceBrief = true; render(); }));
   }
   row.append(button('ev-btn ghost', 'Project folder', () => desk.revealProject(projectId), { ic: 'folder' }));
   left.append(row);
+  if (res) {
+    const name = AGENT_NAMES[res.provider] || res.provider;
+    left.append(h('p', 'ev-fine', job.revision
+      ? `Resume continues the ${name} session where it stopped.`
+      : `Resume continues the ${name} session and keeps your timeline. Start over archives it to Edit/history/ and starts fresh.`));
+  }
   const right = h('div', 'ev-job-log');
   right.append(h('h4', '', 'What the editor is doing'));
   logBox = h('div', 'ev-log');
   for (const e of S.log || []) logBox.append(logEntry(e));
+  logShown = (S.log || []).length;
   right.append(logBox);
   p.append(left, right);
   requestAnimationFrame(() => { logBox.scrollTop = logBox.scrollHeight; });
@@ -340,6 +491,270 @@ let marks = { in: null, out: null };          // I / O on the output clock
 let rate = 1;                                 // J / K / L shuttle speed (negative: backwards)
 const keysDown = new Set();
 
+// Review and Timeline share the same player, notes and edit. Only Timeline needs
+// the filmstrips, tracks, selection handles and inspector.
+let review = true, sending = false;
+function setReview(value) {
+  review = value;
+  panes.editor.classList.toggle('review', value);
+  for (const [btn, active] of [[E.reviewBtn,value],[E.timelineBtn,!value]]) {
+    btn.classList.toggle('on',active);
+    btn.setAttribute('aria-pressed',String(active));
+  }
+  if (!built || !lay) return;
+  E.notesPop.classList.remove('on');
+  if (value) {
+    toggleKeys(false);
+    E.side.replaceChildren();
+    renderConversation();
+  } else {
+    loadStrips();
+    renderTimeline();
+    renderSide();
+    E.scroll.scrollLeft = Math.max(0, xOf(T) - E.scroll.clientWidth / 2);
+  }
+  placeSelBox();
+  renderStash();
+  playhead();
+}
+
+function reviewControls() {
+  const modes = h('div','ev-modes');
+  modes.setAttribute('role','group');
+  modes.setAttribute('aria-label','Editing workspace');
+  E.reviewBtn = button('', 'Review', () => setReview(true));
+  E.timelineBtn = button('', 'Timeline', () => setReview(false), {title:'Show tracks, titles and details'});
+  modes.append(E.reviewBtn,E.timelineBtn);
+  $('#motion-gallery').before(modes);
+}
+
+function stepVisual(dir) {
+  const starts = [...ovs, ...zms].filter(o => o.end > o.start).sort((a,b) => a.start-b.start);
+  const target = dir > 0 ? starts.find(o => o.start > T + .01) : starts.reverse().find(o => o.start < T - .01);
+  if (!target) { toast(dir > 0 ? 'No later visuals' : 'No earlier visuals'); return; }
+  pause(); seek(target.start);
+}
+
+// Only the clock moves during playback. Rebuild the overview on a new edit layout.
+function renderOverview() {
+  if (E.mapLayout === lay || !lay.duration) return;
+  E.mapLayout = lay;
+  const rows = [], ends = [];
+  const row = () => h('div','ev-map-row');
+  const clips = row();
+  const segment = (track, kind, start, end, label) => {
+    const title = tc(start) + ' – ' + tc(end) + '  ·  ' + label;
+    const b = button('ev-segment '+kind,'',()=>{ pause(); seek(start); });
+    b.setAttribute('aria-label',title);
+    b.style.left = 100*start/lay.duration+'%';
+    b.style.width = 100*(end-start)/lay.duration+'%';
+    b.onpointerenter = b.onfocus = () => { E.mapHint.textContent = title; };
+    b.onpointerleave = b.onblur = () => { E.mapHint.textContent = ''; };
+    track.append(b);
+  };
+  lay.clips.forEach((c,i) => segment(clips,'clip',c.start,c.end,'Clip '+(i+1)));
+  for (const o of ovs) {
+    if (o.end <= o.start) continue;
+    let lane = ends.findIndex(end => end <= o.start);
+    if (lane < 0) { lane = rows.length; rows.push(row()); }
+    ends[lane] = o.end;
+    const footage = ['broll','screen','image'].includes(o.kind);
+    segment(rows[lane],footage ? 'footage' : 'motion',o.start,o.end,o.label || KIND_NAME[o.kind] || 'Graphic');
+  }
+  const zooms = row();
+  for (const z of zms) {
+    if (z.end <= z.start) continue;
+    const style = z.style === 'punch' ? 'Punch-in' : 'Push-in';
+    const scale = Math.round((z.to || 1.12) * 1000) / 10;
+    segment(zooms,'zoom',z.start,z.end,style+' to '+scale+'%');
+  }
+  if (zooms.childElementCount) rows.push(zooms);
+  E.mapHint.textContent = '';
+  E.map.replaceChildren(...rows,clips);
+  E.visualSteps.hidden = !rows.length;
+}
+
+function reviewRail() {
+  const rail = h('div','ev-rail');
+  E.scrub = h('input');
+  E.scrub.type = 'range';
+  E.scrub.min = '0'; E.scrub.step = 'any';
+  E.scrub.setAttribute('aria-label','Video position');
+  E.scrub.onpointerdown = () => pause();
+  E.scrub.oninput = () => { pause(); seek(Number(E.scrub.value)); };
+  E.scrub.onkeydown = e => {
+    if (e.key === ' ') { e.preventDefault(); toggle(); }
+    if (['ArrowLeft','ArrowRight'].includes(e.key)) {
+      e.preventDefault(); pause(); seek(T + (e.key === 'ArrowLeft' ? -1 : 1) * (e.shiftKey ? 1 : 1/fps()));
+    }
+  };
+  E.pins = h('div','ev-pins');
+  E.rail = rail;
+  E.map = h('div','ev-map');
+  const legend = h('div','ev-map-legend');
+  E.mapHint = h('span','ev-map-hint');
+  legend.append(E.mapHint, h('span','clip','Clips'), h('span','motion','Graphics'), h('span','footage','B-roll & screens'), h('span','zoom','Zooms'));
+  E.visualSteps = h('div','ev-visual-steps');
+  for (const dir of [-1,1]) {
+    const title = (dir < 0 ? 'Previous' : 'Next')+' graphic, B-roll or zoom';
+    const b = button('ev-icon sm','',()=>stepVisual(dir),{ic:'start',title});
+    b.setAttribute('aria-label',title);
+    E.visualSteps.append(b);
+  }
+  const header = h('div','ev-map-header');
+  header.append(legend,E.visualSteps);
+  const track = h('div','ev-map-track');
+  track.append(E.scrub,E.pins,E.map);
+  rail.append(header,track);
+  return rail;
+}
+
+function threadPanel() {
+  const panel = h('aside','ev-chat');
+  const head = h('div','ev-chat-head');
+  head.append(icon('spark'), h('strong','','Edit conversation'));
+  E.stop = button('ev-btn ghost sm','Stop',()=>desk.edit.cancel());
+  E.resume = button('ev-btn ghost sm','Resume',()=>resumeJob(E.resume));
+  head.append(E.stop,E.resume);
+  E.history = h('div','ev-history');
+  E.history.setAttribute('role','log');
+  E.activity = h('div','ev-activity');
+  E.activity.setAttribute('role','status');
+  E.pendingNotes = h('div','ev-pending');
+  const form = h('div','ev-compose');
+  E.message = h('textarea');
+  E.message.placeholder = 'Ask a question or describe a change…';
+  E.message.setAttribute('aria-label','Message your editor');
+  E.message.rows = 2;
+  E.message.oninput = () => {
+    store.set('editDraft:'+projectId,E.message.value);
+    updateSend();
+  };
+  E.message.onkeydown = e => {
+    if (e.key === 'Escape') E.message.blur();
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (!E.chatSend.disabled) sendRevision(); }
+  };
+  const actions = h('div','ev-compose-actions');
+  E.agentSlot = h('div','ev-provider');
+  E.chatSend = button('ev-btn sm primary','Send',()=>sendRevision(),{title:'Send message and pinned notes (Enter). Shift+Enter for a new line.'});
+  actions.append(E.agentSlot,E.chatSend);
+  form.append(E.message,actions);
+  const mediaBtn = button('ev-btn ghost sm','Include project media',()=>queueMedia(),{ic:'folder',title:'Ask the editor to match B-roll and screen recordings to the cut'});
+  const foot = h('div','ev-chat-foot');
+  foot.append(mediaBtn);
+  panel.append(head,E.history,E.activity,E.pendingNotes,form,foot);
+  return panel;
+}
+function queueMedia() {
+  const request = 'Inspect the project B-roll and screen recordings with cdedit assets and sync. Place relevant files on matching spoken passages, preserving the cuts. Report unused files and why.';
+  if (!E.message.value.includes(request)) E.message.value = [E.message.value.trim(),request].filter(Boolean).join('\n');
+  E.message.oninput();
+  E.message.focus();
+}
+function updateSend() {
+  E.chatSend.disabled = sending || locked() || S?.busyElsewhere || !editingAgent()?.installed || (!notes.length && !E.message.value.trim());
+}
+function jumpNote(n) { pause(); seek(noteT(n)); }
+function renderPending() {
+  if (!E.pendingNotes || !lay) return;
+  updateSend();
+  if (!review) return;
+  renderOverview();
+  const key = JSON.stringify([projectId,notes,notes.map(noteT),lay.duration]);
+  if (key === E.pendingKey) return;
+  E.pendingKey = key;
+  E.scrub.max = String(lay.duration);
+  playhead();
+  E.pendingNotes.replaceChildren();
+  E.pins.replaceChildren();
+  for (const n of notes) {
+    const t = noteT(n);
+    const pin = button('ev-pin','',()=>jumpNote(n),{title:tc(t)+' · '+n.text});
+    pin.setAttribute('aria-label',pin.title);
+    pin.style.left = (100*t/lay.duration)+'%';
+    E.pins.append(pin);
+    const row = h('div','ev-note-row');
+    row.append(button('ev-note-t',tc(t),()=>jumpNote(n)),button('ev-note-text',n.text,()=>jumpNote(n)),
+      button('ev-icon sm','',()=>removeNote(n.id),{ic:'x',title:'Remove note'}));
+    E.pendingNotes.append(row);
+  }
+  E.pendingNotes.lastElementChild?.scrollIntoView({block:'nearest'});
+}
+
+function appendTurn(job) {
+  const brief = (job.brief || '').split('\n---\nThe original brief:\n\n')[0];
+  const request = h('div','ev-request');
+  if (brief.startsWith('**Revision**')) {
+    const general = brief.match(/\nMessage:\n([\s\S]*?)(?=\n\n(?:Notes on moments in the video|Current playhead:)|$)/)?.[1];
+    if (general) request.append(h('div','',general));
+    for (const match of brief.matchAll(/^\d+\. At (\d+:\d+(?:\.\d+)?) \(([^@]+)@([\d.]+)(?:, around .*?)?\): (.*)$/gm)) {
+      const [,stamp,src,t,text] = match;
+      const row = h('div','ev-sent-pin');
+      row.append(button('ev-note-t',stamp,()=>jumpNote({at:{src,t:Number(t)}}),{title:'Jump to the original source moment'}),h('span','',text));
+      request.append(row);
+    }
+  } else {
+    const instructions = parseBrief(brief);
+    const style = brief.match(/Style: \*\*(.*?)\*\*/)?.[1];
+    if (style) request.append(h('div','',style[0].toUpperCase()+style.slice(1)+' edit'));
+    if (instructions && instructions !== '(none)') request.append(h('div','',instructions));
+  }
+  for (const msg of job.steering || []) request.append(h('div','',msg));
+  if (request.childElementCount) E.history.append(request);
+  const reply = job.state === 'done' ? job.result || job.summary || job.message :
+    job.state === 'failed' || job.state === 'cancelled' ? job.message : '';
+  if (reply) {
+    const answer = h('div','ev-reply');
+    answer.append(h('strong','',AGENT_NAMES[job.provider] || 'Editor'));
+    const compact = job.quick && job.summary && reply.length > 750 && job.summary.length < reply.length;
+    const body = compact ? h('details','ev-long') : answer;
+    if (compact) {
+      answer.append(document.createTextNode(job.summary));
+      body.append(h('summary','','Full response'));
+      answer.append(body);
+    }
+    for (const chunk of reply.split(/(\*\*[^*]+\*\*)/g)) {
+      body.append(chunk.startsWith('**') ? h('b','',chunk.slice(2,-2)) : document.createTextNode(chunk));
+    }
+    E.history.append(answer);
+  }
+}
+function renderConversation() {
+  if (!built || !review || !S || !lay) return;
+  const changed = E.chatProject !== projectId;
+  E.chatProject = projectId;
+  if (changed) {
+    E.message.value = store.get('editDraft:'+projectId,'');
+    E.noteIn.value = '';
+  }
+  const providerKey = JSON.stringify([projectId,S.toolkit?.providers,editingAgent()?.id]);
+  if (E.providerKey !== providerKey) {
+    E.providerKey = providerKey;
+    E.agentSlot.replaceChildren(agentPicker());
+    E.stashBtn.nextElementSibling.replaceWith(agentPicker());
+  }
+  const job = S.job || {};
+  const historyKey = JSON.stringify([projectId,S.conversation?.length,job.id,job.state,job.result,job.summary,job.message && !locked() ? job.message : '']);
+  if (historyKey !== E.historyKey) {
+    const box = E.history;
+    const stick = changed || E.lastJob !== job.id || box.scrollTop + box.clientHeight >= box.scrollHeight - 36;
+    const top = box.scrollTop;
+    E.historyKey = historyKey; E.lastJob = job.id;
+    box.replaceChildren();
+    for (const turn of S.conversation || []) if (turn.id !== job.id) appendTurn(turn);
+    appendTurn(job);
+    if (!box.childElementCount && !locked()) box.append(h('div','ev-reply','Watch the cut and press M to pin a note. Send several moments together or ask about the whole video.'));
+    box.scrollTop = stick ? box.scrollHeight : top;
+    if (stick) requestAnimationFrame(() => { if (E.historyKey === historyKey) box.scrollTop = box.scrollHeight; });
+  }
+  E.stop.hidden = !locked();
+  E.resume.disabled = false;
+  E.resume.hidden = locked() || !['failed','cancelled','running'].includes(job.state) || !resumableSession()?.installed;
+  E.activity.textContent = locked() ? lastActivity() || job.message || 'Editing…' :
+    S.busyElsewhere ? 'Another project is being edited.' : !editingAgent()?.installed ? 'Choose an installed editing agent.' : '';
+  renderPending();
+}
+
 function buildEditor() {
   const p = panes.editor;
   p.innerHTML = '';
@@ -347,9 +762,13 @@ function buildEditor() {
   const wrap = h('div', 'ev-stage-wrap');
   E.stage = h('div', 'ev-stage');
   E.aroll = h('div', 'ev-aroll');
+  E.stageCanvas = h('canvas', 'ev-aroll-cv');
   E.va = h('video', 'on'); E.vb = h('video');
   for (const v of [E.va, E.vb]) { v.playsInline = true; v.preload = 'auto'; v.disablePictureInPicture = true; }
-  E.aroll.append(E.va, E.vb);
+  E.aroll.append(E.stageCanvas, E.va, E.vb);
+  wc = webCodecsSupported() ? createPlayer(E.stageCanvas, { onFrame: () => { if (!playing) drawPip(true); }, onDiag: diag }) : null;
+  // Rebind only an active player when macOS reports a change of audio route.
+  navigator.mediaDevices?.addEventListener('devicechange', () => wc?.outputChanged());
   E.ovs = h('div', 'ev-ovs');
   E.gfxFull = h('canvas', 'ev-gfx full');
   E.gfxOver = h('canvas', 'ev-gfx over');
@@ -376,7 +795,8 @@ function buildEditor() {
   const ex = h('div', 'ev-export-wrap'); ex.append(E.exportBtn, E.exportPop);
   const r = h('div', 'ev-tr-r'); r.append(E.undoBtn, E.redoBtn, ex);
   tr.append(l, noteBar(), r);
-  main.append(wrap, tr);
+  reviewControls();
+  main.append(wrap, reviewRail(), tr);
   E.side = h('aside', 'ev-side');
   E.side.addEventListener('focusout', () => setTimeout(() => { if (sideDirty && !sideFocused()) renderSide(); }, 0));
   // While you hold a slider (or anything) in the panel, nothing rebuilds it under your pointer.
@@ -386,14 +806,19 @@ function buildEditor() {
   E.tl = h('div', 'ev-tl');
   E.keys = h('div', 'ev-keys');
   E.keys.addEventListener('pointerdown', (e) => { if (e.target === E.keys) toggleKeys(false); });
-  p.append(main, E.side, E.tl, E.keys);
+  p.append(main, E.side, E.tl, E.keys, threadPanel());
+  setReview(review);
   buildTimelineShell();
   for (const v of [E.va, E.vb]) {
     v.addEventListener('loadedmetadata', () => { if (v._want != null) { v.currentTime = v._want; v._want = null; } });
     v.addEventListener('seeked', () => { if (!playing) drawPip(); });
+    // Playback diagnostics, in the app log: when the picture and sound stop, why.
+    v.addEventListener('waiting', () => { if (playing && v === A.el) { v._waitAt = performance.now(); diag(`stall: waiting for data at ${v.currentTime.toFixed(2)} s (readyState ${v.readyState}, buffered ${bufferedAround(v)})`); } });
+    v.addEventListener('playing', () => { if (v._waitAt) { diag(`stall over after ${Math.round(performance.now() - v._waitAt)} ms`); v._waitAt = 0; } });
+    v.addEventListener('error', () => diag(`media error ${v.error?.code} ${v.error?.message || ''} (${v.dataset.src?.split('/').pop()})`));
   }
-  new ResizeObserver(() => { if (pps == null) renderTimeline(); else drawAroll(); if (!playing) frame(); }).observe(E.tl);
-  new ResizeObserver(() => { if (!playing) frame(); }).observe(E.stage);
+  new ResizeObserver(() => { tlLayoutDirty = true; if (pps == null) renderTimeline(); else drawAroll(); if (!playing) frame(true); }).observe(E.tl);
+  new ResizeObserver(() => { stageLayoutDirty = true; if (!playing) frame(true); }).observe(E.stage);
   document.addEventListener('pointerdown', (e) => {
     if (E.exportPop.classList.contains('on') && !e.target.closest('.ev-export-wrap')) toggleExport(false);
     if (E.notesPop?.classList.contains('on') && !e.target.closest('.ev-stash')) E.notesPop.classList.remove('on');
@@ -404,6 +829,8 @@ function buildEditor() {
 let mediaReleased = false;
 function releaseMedia() {
   if (!built) return;
+  wc?.release();
+  E.stageCanvas?.classList.remove('on');
   for (const v of [E.va, E.vb]) {
     if (!v) continue;
     v.pause();
@@ -424,6 +851,7 @@ function releaseMedia() {
     r.el.remove();
   }
   ovEls.clear();
+  Host.prune([]);
   for (const v of panes.editor.querySelectorAll('video')) {
     if (v === E.va || v === E.vb) continue;
     v.pause();
@@ -437,23 +865,26 @@ function renderEditor() {
   if (!built) buildEditor();
   if (!E.loaded || E.loaded !== S.folder) {
     E.loaded = S.folder;
+    setReview(review);
     mediaReleased = false;
     E.va.removeAttribute('src'); E.vb.removeAttribute('src');
     E.va.dataset.src = E.vb.dataset.src = '';
     A = { el: E.va, clip: -1 }; B = { el: E.vb, clip: -1 };
     strips = {}; loadStrips.asked = false; library = null;
     buildOverlayEls();
+    syncEngine();
     seek(T);
   } else if (mediaReleased) {
     mediaReleased = false;
     buildOverlayEls();
+    syncEngine();
     seek(T);
   }
   if (S.toolkit?.ok && !Host.ready() && !Host.error()) {
     Host.init(media, S.toolkit).then(() => { buildOverlayEls(); syncOverlays(true); frame(); renderSide(); }).catch((e) => console.warn('live graphics unavailable', e));
   }
   E.stage.style.setProperty('--ar', `${edit.width} / ${edit.height}`);
-  loadStrips();
+  if (!review) loadStrips();
   renderTimeline();
   renderSide();
   renderTransport();
@@ -462,34 +893,179 @@ function renderEditor() {
 
 // ---------- player ----------
 let A = { el: null, clip: -1 }, B = { el: null, clip: -1 };
+let wc = null;
+const wcEnabled = () => !!(wc && !wc.broken);
+const wcOn = () => !!(wc && wc.ready && !wc.broken);
+function showCanvas() {
+  E.stageCanvas?.classList.add('on');
+  E.va?.classList.remove('on'); E.vb?.classList.remove('on');
+  E.va?.pause(); E.vb?.pause();
+}
+function syncEngine() {
+  if (!built || !edit || !lay?.clips?.length || !S?.folder) return;
+  if (wcEnabled()) {
+    const gen = ++syncEngine.gen;
+    wc.setTimeline(lay, srcUrl, fps()).then((ok) => {
+      if (syncEngine.gen !== gen || !visible) return;
+      if (ok) {
+        showCanvas();
+        if (!playing) wc.seek(T);
+        frame(true);
+      } else {
+        // WebCodecs couldn't open a source: fall back seamlessly to the <video> player.
+        E.stageCanvas?.classList.remove('on');
+        wantFlat();
+        seek(T);
+      }
+    });
+    return;
+  }
+  wantFlat();
+}
+syncEngine.gen = 0;
+let diagCount = 0, diagWindow = 0;
+/** A playback event for the app log, at most 30 a minute (a stuck player must not flood it). */
+function diag(msg) {
+  const now = Date.now();
+  if (now - diagWindow > 60000) { diagWindow = now; diagCount = 0; }
+  if (++diagCount > 30) return;
+  desk.edit.log?.(`edit playback @${tc(T)}: ${msg}`);
+}
+function bufferedAround(v) {
+  const out = [];
+  for (let i = 0; i < v.buffered.length; i++) out.push(`${v.buffered.start(i).toFixed(1)}-${v.buffered.end(i).toFixed(1)}`);
+  return out.join(',') || 'nothing';
+}
 function srcUrl(src) { return media(edit.sources[src]?.proxy); }
 function setTime(v, t) {
   if (v.readyState >= 1) { try { v.currentTime = t; } catch {} } else v._want = t;
 }
+/** What a player is cued to: the clip's place and its source, so an edit that changes clip i is noticed
+ *  (an index alone survives splits, trims and undo, and the cut then played the old material). */
+const cueOf = (i) => { const c = lay.clips[i]; return c ? `${i}|${c.src}|${c.in}` : ''; };
+const cued = (p, i) => p.clip === i && p.cue === cueOf(i);
 function point(p, i, t) {
   const c = lay.clips[i];
-  if (!c) { p.clip = -1; return; }
+  if (!c) { p.clip = -1; p.cue = ''; return; }
   const url = srcUrl(c.src);
-  if (p.el.dataset.src !== url) { p.el.src = url; p.el.dataset.src = url; }
-  p.clip = i;
+  p.clip = i; p.cue = cueOf(i);
+  if (p.el.dataset.src !== url) {
+    // A new file: seek once its metadata is in (the old file's readyState must not take the seek).
+    p.el.src = url; p.el.dataset.src = url; p.el._want = t ?? c.in;
+    return;
+  }
   setTime(p.el, t ?? c.in);
 }
+/** Cue the standby player on the clip after `i`, a moment after the cut, so its read doesn't compete with the
+ *  one that just started playing. */
+let cueTimer = 0;
+function cueNext(i, delay = 0) {
+  clearTimeout(cueTimer);
+  const go = () => { if (!cued(B, i + 1) && A.clip === i) point(B, i + 1); };
+  if (delay) cueTimer = setTimeout(go, delay); else go();
+}
+// ---------- the cut as one file ----------
+// Playing from the sources switches between two <video>s at every cut, and WebKit doesn't buffer a paused,
+// seeked video: each cut waited for data (sound and picture stopped, then jumped). So the cut is also rendered
+// as one preview file in the background (cdedit flat, ~1 s after an edit: only changed clips re-render), and
+// plays from that when it matches the timeline. Right after an edit, until it's ready, the two players play.
+let flat = null;                 // { key, url, segs: [{ start, dur }] } (segs[i]: clip i's place in the file)
+let flatBusy = false, flatAgain = false, flatTimer = 0, flatTried = '';
+let flatMemo = { lay: null, key: '', clips: null };
+function flatSpec() {
+  if (flatMemo.lay !== lay) {
+    const clips = (lay?.clips || []).map((c) => [edit.sources[c.src]?.proxy || '', c.in, c.out]);
+    flatMemo = { lay, clips, key: JSON.stringify([clips, fps()]) };
+  }
+  return flatMemo;
+}
+const flatOn = () => !!(flat && lay?.clips.length && flat.segs.length === lay.clips.length && flat.key === flatSpec().key);
+const onFlat = (p) => !!p.cue?.startsWith('flat|');
+function wantFlat() {
+  if (!edit || !lay?.clips.length || !projectId || !S?.folder) return;
+  const { key, clips } = flatSpec();
+  if (flat?.key === key || flatTried === key || clips.some((c) => !c[0])) return;
+  clearTimeout(flatTimer);
+  flatTimer = setTimeout(buildFlat, 700);
+}
+async function buildFlat() {
+  if (flatBusy) { flatAgain = true; return; }
+  if (!edit || !lay?.clips.length) return;
+  const { key, clips } = flatSpec(), pid = projectId;
+  flatBusy = true; flatTried = key;
+  const t0 = performance.now();
+  try {
+    const r = await desk.edit.run(pid, ['flat', '--clips', JSON.stringify(clips), '--fps', String(fps()), '--json', 'compact'], 'flat');
+    if (projectId !== pid) return;
+    if (!r.ok) { diag(`preview file failed: ${(r.error || '').trim().split('\n').pop()}`); return; }
+    const o = JSON.parse(r.out.trim().split('\n').pop());
+    flat = { key, url: media(o.file), segs: o.segs };
+    diag(`preview file ready in ${Math.round(performance.now() - t0)} ms (${clips.length} clips)`);
+    // Paused: move onto it now (nothing to see). Playing: at the next cut (a switch there costs nothing extra).
+    if (flatOn() && !playing) seek(T);
+  } catch (e) {
+    diag(`preview file failed: ${e?.message || e}`);
+  } finally {
+    flatBusy = false;
+    if (flatAgain) { flatAgain = false; wantFlat(); }
+  }
+}
+/** Timeline time -> time in the flat file, and back. */
+function toFlat(t) {
+  const i = clipAt(t), c = lay.clips[i], g = flat.segs[i];
+  return g.start + clamp(t - c.start, 0, Math.max(0, g.dur - 0.001));
+}
+function fromFlat(ft) {
+  const segs = flat.segs;
+  let lo = 0, hi = segs.length - 1;
+  while (lo < hi) { const m = (lo + hi + 1) >> 1; if (segs[m].start <= ft) lo = m; else hi = m - 1; }
+  const c = lay.clips[lo];
+  return { i: lo, t: clamp(c.start + (ft - segs[lo].start), c.start, c.end) };
+}
+function pointFlat(p, t) {
+  const ft = toFlat(t);
+  p.clip = clipAt(t); p.cue = `flat|${flat.key}`;
+  if (p.el.dataset.src !== flat.url) { p.el.src = flat.url; p.el.dataset.src = flat.url; p.el._want = ft; return; }
+  setTime(p.el, ft);
+}
+
 function clipAt(t) {
   const cs = lay.clips;
   let lo = 0, hi = cs.length - 1;
   while (lo < hi) { const m = (lo + hi + 1) >> 1; if (cs[m].start <= t) lo = m; else hi = m - 1; }
   return lo;
 }
-function show(p) { p.el.classList.add('on'); (p === A ? B : A).el.classList.remove('on'); }
+function show(p) { E.stageCanvas?.classList.remove('on'); p.el.classList.add('on'); (p === A ? B : A).el.classList.remove('on'); }
 function seek(t) {
   if (!built || !lay?.clips.length) return;
+  if (playing && rate > 0 && Math.abs(t - T) > 0.05) diag(`seek while playing ${tc(T)} → ${tc(t)}: ${(new Error().stack || '').split('\n').slice(2, 4).map((l) => l.trim()).join(' < ')}`);
   T = clamp(t, 0, Math.max(0, lay.duration - 0.001));
+  if (wcEnabled()) {
+    showCanvas();
+    A.clip = clipAt(T);
+    wc.seek(T);
+    syncOverlays(true);
+    frame(true);
+    return;
+  }
+  if (flatOn()) {
+    clearTimeout(cueTimer);
+    pointFlat(A, T);
+    show(A);
+    B.el.pause();
+    clockAt = 0;
+    if (playing && rate > 0) A.el.play().catch(() => {});
+    syncOverlays(true);
+    frame();
+    return;
+  }
   const i = clipAt(T), c = lay.clips[i];
-  if (B.clip === i && A.clip !== i) { const o = A; A = B; B = o; }
+  if (cued(B, i) && !cued(A, i)) { const o = A; A = B; B = o; }
   point(A, i, c.in + (T - c.start));
   show(A);
-  if (B.clip !== i + 1) point(B, i + 1);
+  cueNext(i);
   B.el.pause();
+  clockAt = 0;
   if (playing && rate > 0) A.el.play().catch(() => {});
   syncOverlays(true);
   frame();
@@ -505,7 +1081,13 @@ function play(r = 1) {
   if (r > 0 && T >= lay.duration - 0.05) seek(0);
   setRate(r);
   playing = true;
-  if (r > 0) A.el.play().catch(() => {}); else A.el.pause();
+  clockAt = 0;
+  if (wcOn()) {
+    showCanvas();
+    wc.play(r);
+  } else if (!wcEnabled()) {
+    if (r > 0) A.el.play().catch(() => {}); else A.el.pause();
+  }
   syncOverlays(true);
   cancelAnimationFrame(raf);
   last = performance.now();
@@ -517,15 +1099,68 @@ function pause() {
   playing = false;
   setRate(1);
   cancelAnimationFrame(raf);
+  if (wc) {
+    wc.pause();
+    if (wcOn()) T = wc.T;
+  }
   A.el?.pause(); B.el?.pause();
   for (const r of ovEls.values()) if (r.el.tagName === 'VIDEO') r.el.pause();
   renderTransport();
-  frame();
+  frame(true);
 }
 function toggle() { playing ? pause() : play(); }
-let last = 0;
+let last = 0, clockAt = 0;
+/** The video's clock arrives in steps; the playhead runs on its own clock and eases toward the video's, so it
+ *  glides. While the video waits for data (or seeks) it simply follows the video. */
+function glide(mediaT, dt, now, lo, hi) {
+  const before = T;
+  const flowing = !A.el.paused && !A.el.seeking && A.el.readyState >= 3;
+  if (flowing && clockAt) {
+    const guess = T + dt * Math.abs(rate || 1);
+    const err = mediaT - guess;
+    T = Math.abs(err) > 0.15 ? mediaT : clamp(guess + err * 0.15, lo, hi);
+  } else T = mediaT;
+  clockAt = flowing ? now : 0;
+  // The playhead should only move forward, by about a frame per frame.
+  if (T < before - 0.05 || T > before + 0.5) diag(`playhead jumped ${tc(before)} → ${tc(T)} (clip ${A.clip}, element at ${A.el.currentTime.toFixed(2)} s)`);
+}
 function tick(now) {
+  try { advanceFrame(now); }
+  catch(e) {
+    diag('Playback paused: '+String(e));
+    playing=false;
+    wc?.pause(); A.el?.pause(); B.el?.pause();
+    for (const {el} of ovEls.values()) el.pause?.();
+    renderTransport();
+    toast('Playback paused. Press play to resume. '+String(e), 'error');
+  }
+}
+function advanceFrame(now) {
   if (!playing) return;
+  if (wcOn()) {
+    if (!wc.playing) wc.play(rate);
+    const st = wc.step(now);
+    T = st.T;
+    A.clip = st.clipIdx;
+    if (st.ended) {
+      if (st.audioError) toast('Audio output unavailable. Check your speakers and press Play to retry.', 'error');
+      playing = false;
+      rate = 1;
+      for (const r of ovEls.values()) if (r.el.tagName === 'VIDEO') r.el.pause();
+      renderTransport();
+      frame(true);
+      return;
+    }
+    syncOverlays(false);
+    frame(st.frameChanged);
+    raf = requestAnimationFrame(tick);
+    return;
+  }
+  if (wcEnabled()) {
+    // WebCodecs sources are still opening (first few ms); wait briefly without touching <video>.
+    raf = requestAnimationFrame(tick);
+    return;
+  }
   if (rate < 0) {
     // Backwards (J): browsers can't play video in reverse, so step the playhead and let the frames follow.
     const dt = Math.min(0.1, (now - last) / 1000) * -rate;
@@ -535,27 +1170,51 @@ function tick(now) {
     raf = requestAnimationFrame(tick);
     return;
   }
+  const dt = Math.min(0.1, (now - last) / 1000);
   last = now;
+  if (onFlat(A)) {
+    // The timeline changed under it (an edit while playing): back to the two players until the new file is in.
+    if (!flatOn()) { seek(T); raf = requestAnimationFrame(tick); return; }
+    const end = flat.segs.at(-1);
+    if (A.el.ended || A.el.currentTime >= end.start + end.dur - 0.5 / fps()) { pause(); T = lay.duration - 0.001; frame(); return; }
+    if (A.el._want == null) {   // still loading the file: hold the playhead
+      const m = fromFlat(A.el.currentTime);
+      A.clip = m.i;
+      glide(m.t, dt, now, 0, lay.duration);
+    }
+    syncOverlays(false);
+    frame();
+    raf = requestAnimationFrame(tick);
+    return;
+  }
   let c = lay.clips[A.clip];
   if (!c) { pause(); return; }
   const half = 0.5 / fps();
-  if (A.el.currentTime >= c.out - half) {
+  // A proxy can end a frame or two before the clip's out point; without `ended` playback stopped there.
+  if (A.el.currentTime >= c.out - half || A.el.ended) {
     const n = A.clip + 1;
     if (n >= lay.clips.length) { pause(); T = lay.duration - 0.001; frame(); return; }
+    // The preview file is ready: carry on from it (this cut would switch players anyway).
+    if (flatOn()) { seek(lay.clips[n].start); raf = requestAnimationFrame(tick); return; }
     const nc = lay.clips[n];
-    if (nc.src === c.src && Math.abs(nc.in - c.out) < 0.02) A.clip = n;
-    else {
+    if (nc.src === c.src && Math.abs(nc.in - c.out) < 0.02 && !A.el.ended) {
+      // The same take carries on: keep playing, and cue the standby on the clip after (it was parked on this one,
+      // so the next real cut would have started with a cold seek, sound and picture stopping for it).
+      A.clip = n; A.cue = cueOf(n);
+      cueNext(n, 250);
+    } else {
       const old = A; A = B; B = old;
-      if (A.clip !== n) point(A, n);
+      if (!cued(A, n)) { diag(`cut to clip ${n} without a cued player (cold seek)`); point(A, n); }
       A.el.playbackRate = Math.abs(rate) || 1;
-      A.el.play().catch(() => {});
+      A.el.play().catch((e) => diag(`play() refused at the cut: ${e?.name || e}`));
       show(A);
       B.el.pause();
-      point(B, n + 1);
+      cueNext(n, 250);
     }
     c = lay.clips[A.clip];
   }
-  T = clamp(c.start + Math.max(0, A.el.currentTime - c.in), c.start, c.end);
+  // A player still loading its file (src just set) has no time yet: hold the playhead rather than snap it back.
+  if (A.el._want == null) glide(clamp(c.start + Math.max(0, A.el.currentTime - c.in), c.start, c.end), dt, now, c.start, c.end);
   syncOverlays(false);
   frame();
   raf = requestAnimationFrame(tick);
@@ -563,13 +1222,20 @@ function tick(now) {
 
 /** A scene overlay drawn live in the viewer (not from its preview file): yours, the "over" ones, or stale ones. */
 function isLive(o) {
-  if (!o.scene || !Host.ready() || Host.sceneError(o)) return false;
+  if (!o.scene || o.scene.endsWith('.html') || !Host.ready() || Host.sceneError(o)) return false;
   return o.layer === 'over' || !!o.user || TL.needsRender(o) || !o.preview;
 }
 const liveScene = (o) => (isLive(o) ? Host.scene(o, S.folder, media, onSceneLoaded) : null);
 function onSceneLoaded() { syncOverlays(true); if (!playing) frame(); if (sel?.type === 'overlay') renderSide(); }
 
 const ovEls = new Map();
+function dropPlayer(entry) {
+  const v=entry.el;
+  if (v.tagName === 'VIDEO') {
+    v.pause(); v.removeAttribute('src'); v.load();
+  }
+  v.remove();
+}
 function buildOverlayEls() {
   if (!built) return;
   const keep = new Set();
@@ -580,22 +1246,31 @@ function buildOverlayEls() {
     keep.add(o.id);
     const cur = ovEls.get(o.id);
     if (cur && cur.src === src) continue;
-    if (cur) cur.el.remove();
+    if (cur) dropPlayer(cur);
     const isImg = /\.(jpe?g|png|webp|heic)(\?|$)/i.test(f);
     const n = isImg ? h('img', 'ov') : h('video', 'ov');
-    if (!isImg) { n.muted = !(o.volume > 0); n.playsInline = true; n.preload = 'auto'; n.addEventListener('loadedmetadata', () => { if (n._want != null) { n.currentTime = n._want; n._want = null; } }); }
-    n.src = src;
+    if (!isImg) { n.muted = !(o.volume > 0); n.playsInline = true; n.preload = 'none'; n.addEventListener('loadedmetadata', () => { if (n._want != null) { n.currentTime = n._want; n._want = null; } }); }
+    if (isImg) n.src = src;
     E.ovs.append(n);
     ovEls.set(o.id, { el: n, src, on: false });
   }
-  for (const [id, r] of ovEls) if (!keep.has(id)) { r.el.remove(); ovEls.delete(id); }
+  for (const [id, r] of ovEls) if (!keep.has(id)) { dropPlayer(r); ovEls.delete(id); }
 }
 function syncOverlays(hard) {
   for (const o of ovs) {
     const r = ovEls.get(o.id);
     if (!r) continue;
+    // Decode only the active clip and its immediate pre-roll. Detached WebKit video
+    // elements otherwise keep their decoders and pending requests until GC.
+    if (r.el.tagName === 'VIDEO') {
+      if (!isLive(o) && T >= o.start - 0.6 && T < o.end + 0.2) {
+        if (!r.el.hasAttribute('src')) { r.el.preload='auto'; r.el.src=r.src; }
+      } else if (r.el.hasAttribute('src')) {
+        r.el.pause(); r.el.removeAttribute('src'); r.el._want=null; r.el.load();
+      }
+    }
     const syncT = o.sync ? TL.syncTime(o, lay, T) : null;
-    const on = T >= o.start && T < o.end && (!o.sync || syncT != null) && !liveScene(o);
+    const on = T >= o.start && T < o.end && (!o.sync || syncT != null) && !isLive(o);
     if (!on) {
       if (r.on) { r.on = false; r.el.classList.remove('on'); if (r.el.tagName === 'VIDEO') r.el.pause(); }
       continue;
@@ -604,7 +1279,10 @@ function syncOverlays(hard) {
     const v = r.el;
     if (v.tagName === 'VIDEO') {
       const want = o.sync ? syncT : (o.trim || 0) + local;
-      if (!r.on || hard || Math.abs(v.currentTime - want) > (o.sync ? 0.12 : 0.2) * Math.max(1, Math.abs(rate))) setTime(v, want);
+      // Not again while a seek is underway (its currentTime is still the old one): that restarted the seek, and a
+      // new read of the file, every frame.
+      const off = Math.abs(v.currentTime - want) > (o.sync ? 0.08 : 0.12) * Math.max(1, Math.abs(rate));
+      if (!r.on || hard || (off && !v.seeking)) setTime(v, want);
       if (playing && rate > 0 && v.paused) v.play().catch(() => {});
       if ((!playing || rate < 0) && !v.paused) v.pause();
       v.volume = o.sync ? 0 : clamp(o.volume || 0, 0, 1);
@@ -626,57 +1304,120 @@ function crop(z, [fx, fy]) {
   const l = clamp(fx - 1 / (2 * z), 0, 1 - 1 / z), t = clamp(fy - 1 / (2 * z), 0, 1 - 1 / z);
   return `scale(${z}) translate(${(-l * 100).toFixed(3)}%, ${(-t * 100).toFixed(3)}%)`;
 }
-function frame() {
+let lastCropStr = '', lastTcNow = '', lastNoteAt = '';
+let gfxDirty = true;
+let stageLayoutDirty = true, stageW = 0, stageH = 0;
+let tlLayoutDirty = true, tlVw = 0, tlSw = 0, lastPhX = -1;
+
+function frame(videoChanged = true) {
   if (!built || !lay) return;
   const f = TL.framingAt(edit, lay, zms, T);
-  E.aroll.style.transform = crop(f.scale, f.focus);
-  const g = lay.clips[A.clip]?.gain || 0;
-  if (A.el) A.el.volume = clamp(10 ** (g / 20), 0, 1);
-  E.tcNow.textContent = tc(T);
-  if (E.noteAt && document.activeElement !== E.noteIn) E.noteAt.textContent = tc(T, false);
+  const cStr = crop(f.scale, f.focus);
+  if (cStr !== lastCropStr) { lastCropStr = cStr; E.aroll.style.transform = cStr; }
+  if (!wcOn()) {
+    const g = lay.clips[A.clip]?.gain || 0;
+    const vol = clamp(10 ** (g / 20), 0, 1);
+    if (A.el && Math.abs(A.el.volume - vol) > 1e-4) A.el.volume = vol;
+  }
+  const nowStr = tc(T);
+  if (nowStr !== lastTcNow) { lastTcNow = nowStr; E.tcNow.textContent = nowStr; }
+  if (E.noteAt && document.activeElement !== E.noteIn) {
+    const nStr = tc(T, false);
+    if (nStr !== lastNoteAt) { lastNoteAt = nStr; E.noteAt.textContent = nStr; }
+  }
   drawGfx();
-  drawPip();
+  drawPip(videoChanged);
   playhead();
 }
-/** Scene graphics drawn live: "full" ones under the speaker's circle, "over" ones on top of everything. */
+/** The burned-in captions (when the project has them on), from the transcripts through the cut: cached per layout. */
+let capMemo = { lay: null, words: null, set: '', cues: null };
+function captionCues() {
+  const set = edit && CAP.captionSettings(edit);
+  if (!set || !loadWords.cache) return null;
+  const k = JSON.stringify(set);
+  if (capMemo.lay !== lay || capMemo.words !== loadWords.cache || capMemo.set !== k) {
+    capMemo = { lay, words: loadWords.cache, set: k, cues: CAP.captionCues(edit, loadWords.cache, { lay }) };
+  }
+  return capMemo.cues;
+}
+/** Scene graphics drawn live: "full" ones under the speaker's circle, "over" ones on top of everything; captions last. */
 function drawGfx() {
+  // Fast path: skip layout reads and clearing two full-Retina canvases when no live graphics are active.
+  let active = null;
+  if (Host.ready() && ovs.length) {
+    for (const o of ovs) {
+      if (T < o.start || T >= o.end) continue;
+      const sc = liveScene(o);
+      if (sc) (active ||= []).push([o, sc]);
+    }
+  }
+  const cues = captionCues();
+  const capOn = !!cues && CAP.cueAt(cues, T) >= 0;
+  if (!active && !capOn && !gfxDirty) {
+    if (!playing) placeSelBox();
+    return;
+  }
   const dpr = window.devicePixelRatio || 1;
-  const w = Math.round(E.stage.clientWidth * dpr), hh = Math.round(E.stage.clientHeight * dpr);
+  if (stageLayoutDirty || !stageW) {
+    stageW = E.stage.clientWidth;
+    stageH = E.stage.clientHeight;
+    stageLayoutDirty = false;
+  }
+  const w = Math.round(stageW * dpr), hh = Math.round(stageH * dpr);
   const ctxs = {};
   for (const [layer, cv] of [['full', E.gfxFull], ['over', E.gfxOver]]) {
     if (cv.width !== w || cv.height !== hh) { cv.width = w; cv.height = hh; }
     const c = cv.getContext('2d');
     c.setTransform(1, 0, 0, 1, 0, 0);
     c.clearRect(0, 0, w, hh);
+    if (active || capOn) {
+      c.globalAlpha = 1; c.filter = 'none'; c.letterSpacing = '0px'; c.shadowColor = 'transparent';
+    }
     ctxs[layer] = c;
   }
-  if (Host.ready() && w > 0) {
+  if (active && w > 0) {
     const scale = w / 1920;
-    for (const o of ovs) {
-      if (T < o.start || T >= o.end) continue;
-      const sc = liveScene(o);
-      if (sc) Host.draw(ctxs[o.layer === 'over' ? 'over' : 'full'], o, sc, T - o.start, scale, media, fps(), () => { if (!playing) frame(); });
+    for (const [o, sc] of active) {
+      Host.draw(ctxs[o.layer === 'over' ? 'over' : 'full'], o, sc, T - o.start, scale, media, fps(), () => { if (!playing) frame(true); }, TL.sceneContext(edit, o, lay));
     }
+    gfxDirty = true;
+  } else {
+    gfxDirty = false;
+  }
+  if (capOn && w > 0) {
+    CAP.drawCaptions(ctxs.over, T, cues, { style: CAP.captionSettings(edit).style, scale: w / 1920 });
+    gfxDirty = true;
   }
   placeSelBox();
 }
 /** The speaker in a circle over a "pip" overlay: the A-roll that's playing, cropped around the face (as the export). */
-function drawPip() {
+function drawPip(videoChanged = true) {
   if (!E.pip) return;
-  const o = ovs.find((x) => x.style === 'pip' && T >= x.start && T < x.end && (!x.sync || TL.syncTime(x, lay, T) != null));
-  E.pip.classList.toggle('on', !!o);
-  if (!o) return;
-  const v = A.el, c = lay.clips[A.clip];
-  if (!v || v.readyState < 2 || !v.videoWidth) return;
+  const o = ovs.length ? ovs.find((x) => x.style === 'pip' && T >= x.start && T < x.end && (!x.sync || TL.syncTime(x, lay, T) != null)) : null;
+  const on = !!o;
+  if (E.pip.classList.contains('on') !== on) E.pip.classList.toggle('on', on);
+  if (!on || (playing && !videoChanged)) return;
+  const c = lay.clips[A.clip];
+  let src, vw, vh;
+  if (wcOn()) {
+    src = wc.frameSource();
+    vw = src.width; vh = src.height;
+  } else {
+    const v = A.el;
+    if (!v || v.readyState < 2 || !v.videoWidth) return;
+    src = v; vw = v.videoWidth; vh = v.videoHeight;
+  }
+  if (!vw || !vh) return;
   const cv = E.pipCanvas, px = Math.round(E.pip.clientWidth * (window.devicePixelRatio || 1));
   if (cv.width !== px) { cv.width = px; cv.height = px; }
-  const k = TL.pipCrop(edit, o, c?.src), vw = v.videoWidth, vh = v.videoHeight, q = k.q * vh;
+  const k = TL.pipCrop(edit, o, c?.src), q = k.q * vh;
   const sx = clamp(k.x * vw - q / 2, 0, vw - q), sy = clamp(k.y * vh - q / 2, 0, vh - q);
-  cv.getContext('2d').drawImage(v, sx, sy, q, q, 0, 0, px, px);
+  cv.getContext('2d').drawImage(src, sx, sy, q, q, 0, 0, px, px);
 }
 function renderTransport() {
   if (!built) return;
-  E.playBtn.replaceChildren(icon(playing ? 'pause' : 'play'));
+  // Only on a change: replacing the icon under the pointer could swallow the click on Play.
+  if (E.playBtn.dataset.playing !== String(playing)) { E.playBtn.dataset.playing = String(playing); E.playBtn.replaceChildren(icon(playing ? 'pause' : 'play')); }
   E.tcDur.textContent = `/ ${tc(lay?.duration || 0, false)}`;
   E.undoBtn.disabled = !undoStack.length || locked();
   E.redoBtn.disabled = !redoStack.length || locked();
@@ -686,6 +1427,7 @@ function renderTransport() {
 // ---------- your elements on the picture: select, move, resize from a corner ----------
 /** The selected overlay when it's an element you can move on the picture (a live "over" graphic). */
 function stageElement() {
+  if (review) return null;
   if (sel?.type !== 'overlay') return null;
   const o = ovs.find((x) => x.id === sel.id);
   return o && o.layer === 'over' && liveScene(o) ? o : null;
@@ -694,7 +1436,7 @@ function stageElement() {
 function elemRect(o) {
   const sc = liveScene(o);
   if (!sc) return null;
-  const b = Host.box(o, sc, media, fps());
+  const b = Host.box(o, sc, media, fps(), TL.sceneContext(edit, o, lay));
   if (!b) return null;
   const tr = { x: 0, y: 0, scale: 1, ...(o.transform || {}) };
   return { x: b.x * tr.scale + tr.x, y: b.y * tr.scale + tr.y, w: b.w * tr.scale, h: b.h * tr.scale, box: b, tr };
@@ -717,6 +1459,7 @@ function elementAt(x, y) {
   return null;
 }
 function onStageDown(e) {
+  if (review) { if (e.button === 0) toggle(); return; }
   if (e.button !== 0) return;
   const rect = E.stage.getBoundingClientRect(), k = 1920 / rect.width;
   const x = (e.clientX - rect.left) * k, y = (e.clientY - rect.top) * k;
@@ -771,18 +1514,18 @@ function dragElement(e, o, handle) {
     stagePreview(draft);
   };
   const onUp = () => {
-    removeEventListener('pointermove', onMove); removeEventListener('pointerup', onUp);
+    removeEventListener('pointermove', onMove); removeEventListener('pointerup', onUp); removeEventListener('pointercancel', onUp); removeEventListener('blur', onUp);
     E.guideX.classList.remove('on'); E.guideY.classList.remove('on');
     if (moved && draft) commit(draft, { base });
   };
-  addEventListener('pointermove', onMove); addEventListener('pointerup', onUp);
+  addEventListener('pointermove', onMove); addEventListener('pointerup', onUp); addEventListener('pointercancel', onUp); addEventListener('blur', onUp);
 }
 /** Shows a draft on the picture only (while dragging on it or typing in the inspector). */
 function stagePreview(draft) {
   const keep = edit;
-  edit = draft; derive();
+  edit = draft; derive({ preview: true });
   drawGfx();
-  edit = keep; derive();
+  edit = keep; derive({ preview: true });
 }
 function focusField(key) {
   const n = E.side.querySelector(`[data-field="${key}"]`);
@@ -813,14 +1556,14 @@ function noteBar() {
   const wrap = h('label', 'ev-note');
   E.noteAt = h('span', 'ev-note-at', '0:00');
   E.noteIn = h('input');
-  E.noteIn.placeholder = 'Ask for a change here, e.g. “more B-roll”… (Enter to add)';
+  E.noteIn.placeholder = 'Pin a note here  ·  M to focus, Enter to add';
   E.noteIn.title = 'Pinned to this moment of the video. Enter adds it to your notes; move elsewhere and add more, then Send them all.';
   let at = 0;
   E.noteIn.addEventListener('focus', () => { pause(); at = T; E.noteAt.textContent = tc(at, false); wrap.classList.add('on'); });
   E.noteIn.addEventListener('blur', () => { wrap.classList.remove('on'); E.noteAt.textContent = tc(T, false); });
   E.noteIn.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') { E.noteIn.blur(); return; }
-    if (e.key !== 'Enter') return;
+    if (e.key !== 'Enter' || e.isComposing) return;
     e.preventDefault();
     const text = E.noteIn.value.trim();
     if (!text) return;
@@ -828,29 +1571,32 @@ function noteBar() {
     E.noteIn.value = '';
     if (e.metaKey || e.ctrlKey) { E.noteIn.blur(); sendRevision(); return; }
     E.noteIn.blur();
-    flash(E.stashBtn);
+    if (!review) flash(E.stashBtn);
   });
   wrap.append(icon('note'), E.noteAt, E.noteIn);
   const stash = h('div', 'ev-stash');
   E.stashBtn = button('ev-stash-n', '', (e) => { e.stopPropagation(); E.notesPop.classList.toggle('on'); renderNotesPop(); }, { title: 'Your notes' });
   E.sendBtn = button('ev-btn sm primary', 'Send', async () => { E.sendBtn.disabled = true; await sendRevision(); E.sendBtn.disabled = false; }, { ic: 'spark', title: 'Send all your notes to the editor (⌘Enter in the box)' });
   E.notesPop = h('div', 'ev-pop notes');
-  stash.append(E.stashBtn, E.sendBtn, E.notesPop);
+  stash.append(E.stashBtn, agentPicker(), E.sendBtn, E.notesPop);
   bar.append(wrap, stash);
   return bar;
 }
 function flash(n) { n.classList.remove('flash'); void n.offsetWidth; n.classList.add('flash'); }
 function renderStash() {
   if (!E.stashBtn) return;
+  renderPending();
   const n = notes.length;
   E.stashBtn.parentElement.classList.toggle('on', n > 0);
   E.stashBtn.textContent = `${n} note${n === 1 ? '' : 's'}`;
-  E.sendBtn.disabled = !n || locked() || !S?.toolkit?.ok || !!S?.busyElsewhere;
+  E.sendBtn.disabled = !n || locked() || !editingAgent()?.installed || !!S?.busyElsewhere;
   E.sendBtn.title = locked() ? 'The editor is working on the video: send when it’s done' : 'Send all your notes to the editor (⌘Enter in the box)';
   if (E.notesPop.classList.contains('on')) renderNotesPop();
 }
 function renderNotesPop() {
   const p = E.notesPop;
+  if (held(p) || notesPopKey === JSON.stringify(notes)) return;
+  notesPopKey = JSON.stringify(notes);
   p.innerHTML = '';
   p.append(h('h4', '', 'Your notes'));
   if (!notes.length) { p.append(h('p', 'ev-hint', 'Nothing yet. Pause where you want a change, type it in the box and press Enter.')); return; }
@@ -863,29 +1609,49 @@ function renderNotesPop() {
   }
   p.append(list, h('p', 'ev-hint', 'The editor gets each note with its moment and the words said there. ⌘Enter in the box sends at once.'));
 }
+let notesPopKey = '';
 /** Sends every note as a revision to the same editing session. */
 async function sendRevision() {
-  if (!notes.length) return false;
+  if (sending || S?.busyElsewhere) return false;
+  const message = review ? E.message.value.trim() : '';
+  if (!notes.length && !message) return false;
+  if (!editingAgent()?.installed) { toast('Select an installed editing agent first.', 'error'); return false; }
   if (locked()) { toast('The editor is working on the video. Send your notes when it’s done.', 'error'); return false; }
   pause();
+  const pid = projectId;
   await saving;
-  const lines = notes.map((n, i) => {
+  // The notes are this project's: a switch meanwhile sends nothing (they stay for when you come back).
+  if (projectId !== pid || sending || locked()) return false;
+  if (saveError) { toast(`Not sent: your last change isn’t saved (${saveError})`, 'error'); return false; }
+  const batch = notes.slice();
+  const lines = batch.map((n, i) => {
     const t = noteT(n), said = wordsAround(t);
     return `${i + 1}. At ${tc(t)} (${n.at.src}@${n.at.t}${said ? `, around “${said}”` : ''}): ${n.text}`;
   });
   const parts = ['**Revision** of the existing edit (keep everything else as it is, and keep my own cuts and the elements I made or changed by hand).'];
-  parts.push(`Notes on moments in the video (time on the current cut, then the source moment, which stays right if cuts change):\n${lines.join('\n')}`);
-  parts.push(`Current playhead: ${tc(T)}${sel ? `, selected: ${sel.type} ${sel.id}` : ''}.`);
+  if (message) parts.push(`Message:\n${message}`);
+  if (lines.length) parts.push(`Notes on moments in the video (time on the current cut, then the source moment, which stays right if cuts change):\n${lines.join('\n')}`);
+  parts.push(`Current playhead: ${tc(T)}${!review && sel ? `, selected: ${sel.type} ${sel.id}` : ''}.`);
   const original = (S.job?.brief || S.brief || '').replace(/^\*\*Revision\*\*[\s\S]*?---\nThe original brief:\n\n/, '');
   const brief = `${parts.join('\n\n')}\n\n---\nThe original brief:\n\n${original}`;
-  // A quick change: a fresh, small agent session that does only these notes (QUICK.md), not the whole workflow.
-  const r = await desk.edit.start(projectId, brief, true, null, true);
-  if (!r.ok) { toast(r.error, 'error'); return false; }
-  notes = []; saveNotes();
-  E.notesPop.classList.remove('on');
-  load(r.state);
-  toast('Sent. The editor is on it.');
-  return true;
+  // Continue the full editing session, keeping new drafts and pins added during launch.
+  sending = true;
+  updateSend();
+  try {
+    const r = await desk.edit.start(pid, brief, true, null, false, editingAgent()?.id);
+    if (!r.ok) { if (projectId === pid) toast(r.error, 'error'); return false; }
+    const remaining = store.get('editNotes:'+pid, []).filter(n => !batch.some(sent => sent.id === n.id));
+    store.set('editNotes:'+pid,remaining);
+    if (message && store.get('editDraft:'+pid,'').trim() === message) store.set('editDraft:'+pid,'');
+    if (projectId !== pid) return true;
+    if (message && E.message.value.trim() === message) E.message.value = '';
+    notes = remaining;
+    E.notesPop.classList.remove('on');
+    await load(r.state);
+    toast('Sent. The editor is on it.');
+    return true;
+  } catch (e) { toast(String(e),'error'); return false; }
+  finally { sending = false; if (S) updateSend(); }
 }
 
 // ---------- timeline ----------
@@ -926,8 +1692,8 @@ function timelineGrip() {
     g.classList.add('on');
     document.body.classList.add('ev-resizing');
     const move = (ev) => setTlExtra(x0 + (y0 - ev.clientY), false);
-    const up = () => { removeEventListener('pointermove', move); removeEventListener('pointerup', up); g.classList.remove('on'); document.body.classList.remove('ev-resizing'); store.set(TL_KEY, tlExtra); };
-    addEventListener('pointermove', move); addEventListener('pointerup', up);
+    const up = () => { removeEventListener('pointermove', move); removeEventListener('pointerup', up); removeEventListener('pointercancel', up); removeEventListener('blur', up); g.classList.remove('on'); document.body.classList.remove('ev-resizing'); store.set(TL_KEY, tlExtra); };
+    addEventListener('pointermove', move); addEventListener('pointerup', up); addEventListener('pointercancel', up); addEventListener('blur', up);
   });
   g.addEventListener('dblclick', () => setTlExtra(tlExtra > 40 ? 0 : 260, true));
   return g;
@@ -998,6 +1764,7 @@ function setPps(v, { anchor, x } = {}) {
 const xOf = (t) => t * curPps();
 
 function renderTimeline() {
+  if (review) return;
   if (!built || !lay) return;
   if (panes.editor.clientHeight > 0) tlExtra = Math.min(tlExtra, tlMaxExtra()); // a smaller window: keep the picture
   const k = curPps(), W = Math.max(E.scroll.clientWidth, lay.duration * k + 24);
@@ -1071,6 +1838,7 @@ function renderTimeline() {
     if (k * (c.end - c.start) > 14) bl.append(h('i', 'grip l'), h('i', 'grip r'));
     E.rows.aroll.append(bl);
   });
+  tlLayoutDirty = true;
   playhead();
   drawAroll();
   E.zoomFit.classList.toggle('on', pps == null);
@@ -1088,12 +1856,29 @@ function block(it, type) {
   return b;
 }
 function playhead() {
+  if (review) {
+    if (E.scrub && lay) {
+      E.scrub.value = String(T);
+      E.rail.style.setProperty('--pos', (100*T/lay.duration)+'%');
+    }
+    return;
+  }
   if (!E.playhead) return;
   const x = xOf(T);
-  E.playhead.style.transform = `translateX(${x}px)`;
+  if (Math.abs(x - lastPhX) >= 0.2 || !playing) {
+    lastPhX = x;
+    E.playhead.style.transform = `translateX(${x}px)`;
+  }
   if (playing) {
-    const s = E.scroll, vw = s.clientWidth;
-    if (x > s.scrollLeft + vw - 40 || x < s.scrollLeft) s.scrollLeft = x - 60;
+    // Follow smoothly: the view glides with the playhead (held at 60% of the width) instead of flipping a page
+    // whenever it reaches the edge, which made the playhead jump back and forth when zoomed in.
+    const s = E.scroll;
+    if (tlLayoutDirty || !tlVw) { tlVw = s.clientWidth; tlSw = s.scrollWidth; tlLayoutDirty = false; }
+    const vw = tlVw, max = tlSw - vw;
+    if (max > 0) {
+      if (x < s.scrollLeft || x > s.scrollLeft + vw) s.scrollLeft = clamp(x - vw * 0.2, 0, max);
+      else if (x > s.scrollLeft + vw * 0.6 && s.scrollLeft < max) s.scrollLeft = clamp(x - vw * 0.6, 0, max);
+    }
   }
 }
 
@@ -1125,6 +1910,7 @@ async function loadStrips() {
   }
 }
 function drawAroll() {
+  if (review) return;
   if (!built || !lay || !E.arollCv) return;
   const cv = E.arollCv, sc = E.scroll, row = E.rows.aroll;
   const dpr = window.devicePixelRatio || 1, vw = sc.clientWidth, hh = row.clientHeight;
@@ -1230,8 +2016,8 @@ function onTimelineDown(e) {
     const wasPlaying = playing; pause();
     seek(t0);
     const move = (ev) => seek(timeAt(ev));
-    const up = () => { removeEventListener('pointermove', move); removeEventListener('pointerup', up); if (wasPlaying) play(); };
-    addEventListener('pointermove', move); addEventListener('pointerup', up);
+    const up = () => { removeEventListener('pointermove', move); removeEventListener('pointerup', up); removeEventListener('pointercancel', up); removeEventListener('blur', up); if (wasPlaying) play(); };
+    addEventListener('pointermove', move); addEventListener('pointerup', up); addEventListener('pointercancel', up); addEventListener('blur', up);
     return;
   }
   const type = target.dataset.type, id = target.dataset.id;
@@ -1276,11 +2062,11 @@ function onTimelineDown(e) {
     preview(draft);
   };
   const onUp = () => {
-    removeEventListener('pointermove', onMove); removeEventListener('pointerup', onUp);
+    removeEventListener('pointermove', onMove); removeEventListener('pointerup', onUp); removeEventListener('pointercancel', onUp); removeEventListener('blur', onUp);
     showSnap(null);
     if (moved && draft) commit(draft, { base });
   };
-  addEventListener('pointermove', onMove); addEventListener('pointerup', onUp);
+  addEventListener('pointermove', onMove); addEventListener('pointerup', onUp); addEventListener('pointercancel', onUp); addEventListener('blur', onUp);
 }
 /** Moves an overlay's start to output time s keeping its end (a left-edge trim). */
 function setStart(draft, item, s0) {
@@ -1303,11 +2089,11 @@ function mediaDuration(o) {
 /** Shows a draft on the timeline and in the player without committing it. */
 function preview(draft) {
   const keep = edit;
-  edit = draft; derive();
+  edit = draft; derive({ preview: true });
   renderTimeline();
   if (!playing) { syncOverlays(true); frame(); }
   renderSide();
-  edit = keep;
+  edit = keep; derive({ preview: true });
 }
 
 // ---------- committing changes ----------
@@ -1347,6 +2133,7 @@ function apply(next, { side = true } = {}) {
   edit = next;
   derive();
   loadWords();
+  Host.prune(edit.overlays);
   buildOverlayEls();
   renderTimeline();
   seek(T);
@@ -1377,52 +2164,96 @@ function redo() {
   lastMerge = { key: null, at: 0 };
   apply(restore(redoStack.pop()));
 }
+// Saves run one after another (each builds on the rev the one before wrote). The chain never rejects: one failed
+// call must not silently skip every later save. Each save writes to the project it was made in.
 let saving = Promise.resolve();
 let savedRev = 0;
+let savedContent = null;
+let conflictGeneration = 0;
 let pendingSaves = 0;
+let saveError = null;     // why the last save didn't land (null: everything you did is on disk)
 const RENDER_FIELDS = ['file', 'preview', 'rendered', 'renderKey', 'minDur'];
+// Only merge background scene renders. A finished agent may have also changed cuts or timing.
+function contentKey(e) {
+  const { rev, updatedAt, ...content } = e;
+  if (e.overlays) content.overlays = e.overlays.map(o => {
+    if (!o.scene) return o;
+    const copy = { ...o };
+    for (const k of RENDER_FIELDS) delete copy[k];
+    return copy;
+  });
+  return JSON.stringify(content);
+}
 function save() {
+  if (!edit || !projectId) return saving;
   const snapshot = JSON.parse(JSON.stringify(edit));
+  const pid = projectId;
+  const generation = conflictGeneration;
   pendingSaves++;
-  saving = saving.then(async () => {
-    let base = savedRev || S.edit?.rev || 0;
-    let r = await desk.edit.save(projectId, snapshot, base);
-    if (!r.ok && r.conflict && !S.running) {
-      // A graphic finished rendering meanwhile (it writes edit.json): keep what you did, take what it rendered.
-      for (const o of snapshot.overlays || []) {
-        const disk = (r.edit.overlays || []).find((d) => d.id === o.id);
-        if (disk && o.scene) for (const k of RENDER_FIELDS) { if (disk[k] === undefined) delete o[k]; else o[k] = disk[k]; }
-      }
-      snapshot.rev = r.edit.rev + 1;
-      base = r.edit.rev;
-      r = await desk.edit.save(projectId, snapshot, base);
-      if (r.ok) for (const o of edit.overlays || []) {
-        const m = snapshot.overlays.find((d) => d.id === o.id);
-        if (m && o.scene) for (const k of RENDER_FIELDS) { if (m[k] === undefined) delete o[k]; else o[k] = m[k]; }
-      }
-    }
-    if (r.ok) {
-      savedRev = r.edit.rev;
-      if (edit.rev <= r.edit.rev) edit.rev = r.edit.rev;
-      S.edit = r.edit;
-    } else if (r.conflict) {
-      toast('The edit changed on disk (the editor was working on it), so it was reloaded.', 'error');
-      savedRev = r.edit.rev;
-      S.edit = r.edit;
-      edit = null;
-      adopt(r.edit);
-    } else toast(`Not saved: ${r.error}`, 'error');
+  saving = saving.then(() => generation === conflictGeneration && saveNow(pid, snapshot)).catch((e) => {
+    saveError = e?.message || String(e);
+    if (projectId === pid) toast(`Not saved: ${saveError}`, 'error');
   }).finally(() => { pendingSaves--; });
   return saving;
+}
+async function saveNow(pid, snapshot) {
+  const here = () => projectId === pid;
+  let base = savedRev || S?.edit?.rev || 0;
+  let r = await desk.edit.save(pid, snapshot, base);
+  if (!here()) return;
+  if (!r.ok && r.conflict && !r.edit) {
+    // The timeline is gone from disk (a new edit started and archived it): nothing to save onto.
+    conflictGeneration++;
+    saveError = null;
+    toast('The edit was replaced on disk (a new edit started), so your change wasn’t saved.', 'error');
+    edit = null; saveEpoch++;
+    if (S) S.edit = null;
+    render();
+    return;
+  }
+  if (!r.ok && r.conflict && !S?.running && contentKey(r.edit) === savedContent) {
+    // A graphic finished rendering meanwhile (it writes edit.json): keep what you did, take what it rendered.
+    for (const o of snapshot.overlays || []) {
+      const disk = (r.edit.overlays || []).find((d) => d.id === o.id);
+      if (disk && o.scene) for (const k of RENDER_FIELDS) { if (disk[k] === undefined) delete o[k]; else o[k] = disk[k]; }
+    }
+    snapshot.rev = r.edit.rev + 1;
+    base = r.edit.rev;
+    r = await desk.edit.save(pid, snapshot, base);
+    if (!here()) return;
+    if (r.ok && edit) for (const o of edit.overlays || []) {
+      const m = snapshot.overlays.find((d) => d.id === o.id);
+      if (m && o.scene) for (const k of RENDER_FIELDS) { if (m[k] === undefined) delete o[k]; else o[k] = m[k]; }
+    }
+  }
+  if (r.ok) {
+    saveError = null; saveEpoch++;
+    savedRev = r.edit.rev; savedContent = contentKey(r.edit);
+    if (edit && edit.rev <= r.edit.rev) edit.rev = r.edit.rev;
+    if (S) S.edit = r.edit;
+  } else if (r.conflict && r.edit) {
+    conflictGeneration++;
+    undoStack = []; redoStack = [];
+    saveError = 'Another edit changed the timeline. Reapply your change.';
+    saveEpoch++;
+    toast('The edit changed on disk (the editor was working on it), so it was reloaded.', 'error');
+    savedRev = r.edit.rev; savedContent = contentKey(r.edit);
+    if (S) S.edit = r.edit;
+    edit = null;
+    adopt(r.edit);
+  } else { saveError = r.error || 'unknown error'; toast(`Not saved: ${saveError}`, 'error'); }
 }
 
 // ---------- graphics re-render in the background ----------
 // What you see is drawn live; the files the export uses catch up a moment after you stop changing an element.
 const renderTimers = new Map();
+const failedRenders = new Map();
+const renderFailed = o => failedRenders.get(o.id)?.key === TL.renderKey(o);
+const failedScene = () => edit?.overlays?.find(o => TL.needsRender(o) && renderFailed(o));
 function queueRerenders() {
   if (!edit || locked()) return;
   for (const o of edit.overlays || []) {
-    if (!TL.needsRender(o) || rendering.has(o.id) || renderQueue.includes(o.id)) continue;
+    if (!TL.needsRender(o) || renderFailed(o) || rendering.has(o.id) || renderQueue.includes(o.id)) continue;
     clearTimeout(renderTimers.get(o.id));
     renderTimers.set(o.id, setTimeout(() => { renderTimers.delete(o.id); if (!renderQueue.includes(o.id)) renderQueue.push(o.id); pumpRenders(); }, 1200));
   }
@@ -1431,18 +2262,33 @@ const rendersPending = () => !!(rendering.size || renderQueue.length || renderTi
 async function pumpRenders() {
   if (pumpRenders.busy || !renderQueue.length) return;
   pumpRenders.busy = true;
-  while (renderQueue.length) {
-    const id = renderQueue.shift();
-    const o = (edit.overlays || []).find((x) => x.id === id);
-    if (!o || !TL.needsRender(o)) continue;
-    rendering.add(id); renderTimeline();
-    await saving;
-    const r = await desk.edit.run(projectId, ['graphic', 'render', id, '--dur', String(o.dur)], `g:${id}`);
-    rendering.delete(id);
-    if (!r.ok) toast(`Couldn’t render ${o.label || id}: ${(r.error || '').split('\n').pop()}`, 'error');
-    await refresh();
+  const pid = projectId;
+  try {
+    while (renderQueue.length && projectId === pid && edit) {
+      const id = renderQueue.shift();
+      const o = (edit.overlays || []).find((x) => x.id === id);
+      if (!o || !TL.needsRender(o)) continue;
+      rendering.add(id); renderTimeline();
+      try {
+        await saving;
+        if (projectId !== pid) break;
+        const r = await desk.edit.run(pid, ['graphic', 'render', id, '--dur', String(o.dur)], `g:${id}`);
+        if (!r.ok) throw Error((r.error || 'Render failed').trim().split('\n').pop());
+        failedRenders.delete(id);
+      } catch (e) {
+        if (projectId === pid) {
+          failedRenders.set(id, {key:TL.renderKey(o), message:String(e?.message || e)});
+          toast(`Couldn’t render ${o.label || id}: ${e?.message || e}`, 'error');
+        }
+      } finally {
+        rendering.delete(id);
+      }
+      await refresh();
+    }
+  } finally {
+    // Always let go: a stuck flag stopped every later render (and an export waited on them for 10 minutes).
+    pumpRenders.busy = false;
   }
-  pumpRenders.busy = false;
   renderTimeline(); renderExport();
   queueRerenders();
 }
@@ -1519,7 +2365,7 @@ function lastActivity() {
   if (e.kind === 'tool') { for (const [re, words] of STEP_WORDS) if (re.test(raw)) return words; return 'Working…'; }
   return String(e.text).split('\n')[0].slice(0, 140);
 }
-const sideFocused = () => sideHeld || (!!E.side?.contains(document.activeElement) && /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName));
+const sideFocused = () => sideHeld || interacting(E.side) || (!!E.side?.contains(document.activeElement) && /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName));
 function field(label, ...ctl) { const r = h('div', 'ev-field'); r.append(h('span', 'ev-label', label)); const c = h('div', 'ev-ctl'); c.append(...ctl); r.append(c); return r; }
 function stepper(value, fmt, onStep, steps = [[-1, '−'], [1, '+']]) {
   const wrap = h('div', 'ev-stepper');
@@ -1527,8 +2373,47 @@ function stepper(value, fmt, onStep, steps = [[-1, '−'], [1, '+']]) {
   wrap.append(button('ev-icon sm', minus[1], (e) => onStep(minus[0] * (e.shiftKey ? 10 : 1))), h('b', '', fmt(value)), button('ev-icon sm', plus[1], (e) => onStep(plus[0] * (e.shiftKey ? 10 : 1))));
   return wrap;
 }
+let resettingStyle = false;
+async function resetProjectStyle() {
+  if (resettingStyle || locked() || !edit) return;
+  resettingStyle = true;
+  const next = JSON.parse(JSON.stringify(edit));
+  HS.resetToHouseStyle(next);
+  if (!commit(next)) { resettingStyle = false; return; }
+  renderExport();
+  toast('Reset to house style. Updating previews…');
+  try {
+    await saving;
+    const r = await desk.edit.run(projectId, ['proxy'], 'proxy');
+    if (r.ok) { await refresh(); toast('Previews updated to house style.'); }
+    else toast('House style saved; preview update failed.', 'error');
+  } finally {
+    resettingStyle = false;
+    renderSide();
+    renderExport();
+  }
+}
+function styleDeviationCard(st, compact = false) {
+  if (!st || (!st.deviations.length && !st.invalid.length)) return null;
+  const drift = !st.conforms;
+  const box = h(compact ? 'div' : 'section', `${compact ? '' : 'ev-sec '}ev-style-dev ${drift ? 'drift' : 'override'}${compact ? ' compact' : ''}`);
+  box.append(h(compact ? 'h5' : 'h4', '', drift ? 'House style drift (blocks export)' : 'House style override'));
+  const list = h('ul', 'ev-style-list');
+  for (const d of st.deviations) {
+    const li = h('li', '');
+    li.append(h('code', '', d.path), document.createTextNode(` ${JSON.stringify(d.actual)} `), h('span', 'ev-style-house', `(house ${JSON.stringify(d.house)})`));
+    if (d.reason) li.append(h('span', 'ev-style-reason', ` — ${d.reason}`));
+    else li.append(h('span', 'ev-style-reason drift', ' — unrecorded'));
+    list.append(li);
+  }
+  for (const err of st.invalid) list.append(h('li', 'ev-style-reason drift', err));
+  box.append(list);
+  box.append(button('ev-btn ghost sm', 'Reset to house style', resetProjectStyle, { disabled: locked() || resettingStyle }));
+  return box;
+}
 function renderSide() {
   if (!built || current !== 'editor') return;
+  if (review) { renderConversation(); return; }
   // Don't rebuild under the cursor while you're typing in it; catch up when you leave the field.
   if (sideFocused()) { sideDirty = true; return; }
   sideDirty = false;
@@ -1555,9 +2440,26 @@ function renderSide() {
     head.append(h('h4', '', 'Done'), button('ev-icon sm', '', () => { quickSeen.add(S.job.id); renderSide(); }, { ic: 'x', title: 'Dismiss' }));
     j.append(head, h('p', 'ev-job-line', S.job.summary));
     s.append(j);
+  } else if (!S.running && S.job && !S.job.ready && (S.job.state === 'cancelled' || S.job.state === 'failed' || S.job.state === 'running') && resumableSession()) {
+    const res = resumableSession();
+    const name = AGENT_NAMES[res.provider] || res.provider;
+    const j = h('section', 'ev-sec job');
+    j.append(
+      h('h4', '', S.job.state === 'cancelled' ? 'Stopped' : 'Didn’t finish'),
+      h('p', 'ev-job-line', S.job.state === 'running' ? 'The last edit was interrupted.' : (S.job.message || 'The edit stopped.')),
+    );
+    const resumeBtn = button('ev-btn sm primary', 'Resume', () => resumeJob(resumeBtn), {
+      ic: 'play',
+      disabled: !res.installed || S.busyElsewhere,
+      title: res.installed ? `Continue the stopped ${name} session from where it left off` : `Install ${res.exe} to resume this session`,
+    });
+    j.append(resumeNoteInput(() => { if (!resumeBtn.disabled) resumeJob(resumeBtn); }, true), resumeBtn);
+    s.append(j);
   } else if (S.job?.state === 'failed' && S.job?.message) {
     const j = h('section', 'ev-sec'); j.append(h('p', 'ev-warn', S.job.message)); s.append(j);
   }
+  const styleCard = edit ? styleDeviationCard(HS.inspectHouseStyle(edit), false) : null;
+  if (styleCard) s.append(styleCard);
   const it = findSel();
   s.append(it ? inspector(it) : libraryPanel());
   s.scrollTop = keepScroll;
@@ -1575,13 +2477,24 @@ const LIB = [
 let library = null; // { busy, items: [...assets], error }
 function loadLibrary() {
   if (library || !S?.toolkit?.ok) return;
-  library = { busy: true, items: [] };
-  desk.edit.run(projectId, ['assets', '--json', 'compact', '--no-sheets'], 'assets').then((r) => {
+  const request = library = { busy: true, items: [] };
+  desk.edit.run(projectId, ['assets', '--json', 'compact', '--no-sheets'], 'assets:'+projectId).then((r) => {
+    if (library !== request) return;
     try { library = { items: r.ok ? JSON.parse(r.out.trim().split('\n').pop()) : [], error: r.ok ? null : r.error }; }
     catch (e) { library = { items: [], error: String(e) }; }
-    if (!sel) renderSide();
+    if (!sel && visible) renderSide();
+  }).catch(e => {
+    if (library !== request) return;
+    library={items:[],error:String(e)};
+    if (!sel && visible) renderSide();
   });
 }
+window.addEventListener?.('focus', () => {
+  if (visible && !library?.busy && current==='editor') {
+    library=null;
+    if (current==='editor' && !sel) renderSide();
+  }
+});
 function libraryPanel() {
   const wrap = h('div', 'ev-lib');
   const sec = h('section', 'ev-sec');
@@ -1605,12 +2518,16 @@ function libraryPanel() {
   else {
     const items = (library.items || []).filter((a) => ['image', 'screen', 'footage'].includes(a.type));
     if (!items.length) files.append(h('p', 'ev-hint', 'Put logos, screenshots, photos and screen recordings in the project folder and they show up here.'));
+    if (items.length) files.append(button('ev-btn sm', 'Include project media', () => {
+      addNote('Across the whole edit, run cdedit assets with sync and inspect the project B-roll and screen recordings. Place each relevant file on the matching spoken passage, preserving all cuts. Report unused files and why.', T);
+      toast('Added a revision note. Send it when ready.');
+    }));
     const list = h('div', 'ev-files');
     for (const a of items) {
       const row = h('button', 'ev-file');
       const th = h('div', 'ev-file-th');
       if (a.type === 'image') { const im = h('img'); im.src = media(a.file); im.loading = 'lazy'; th.append(im); }
-      else { const v = h('video'); v.muted = true; v.preload = 'metadata'; v.src = `${media(a.file)}#t=${Math.min(2, (a.duration || 4) / 2)}`; th.append(v); }
+      else { const v = h('video'); v.muted = true; v.preload = 'none'; row.addEventListener('pointerenter', () => { v.src = `${media(a.file)}#t=${Math.min(2, (a.duration || 4) / 2)}`; v.preload='metadata'; },{once:true}); th.append(v); }
       const meta = h('div', 'ev-file-meta');
       meta.append(h('b', '', a.rel.split('/').pop()));
       meta.append(h('span', '', a.type === 'image' ? `Image${a.width ? ` · ${a.width}×${a.height}` : ''}` : `${a.type === 'screen' ? 'Screen recording' : 'Video'} · ${tc(a.duration || 0, false)}${a.sync ? ' · in sync with you' : ''}`));
@@ -1639,18 +2556,25 @@ async function addElement(tpl, { props, at = T, label, transform, from } = {}) {
   const fromId = from?.scene?.match(/graphics\/([^/]+)\//)?.[1];
   // A new scene folder: from the template, or a copy of the element's (its own renders).
   const args = from ? ['graphic', 'copy', fromId, id, '--json', 'compact'] : ['graphic', 'new', id, '--template', tpl, '--json', 'compact'];
-  const r = await desk.edit.run(projectId, args, `n:${id}`);
+  if (props && !from) args.push('--props',JSON.stringify(props));
+  const pid = projectId;
+  const r = await desk.edit.run(pid, args, `n:${id}`);
+  if (projectId !== pid || !edit || !visible || locked()) return; // made in the project you left; it isn't placed in this one
   if (!r.ok) { toast((r.error || '').split('\n').pop() || 'Couldn’t make it', 'error'); return; }
   let cfg = {};
   try { cfg = JSON.parse(r.out.trim().split('\n').pop()); } catch {}
   if (from) cfg = { ...cfg, kind: from.kind, layer: from.layer, duration: from.dur };
+  if (lay.duration - at < cfg.duration - .02) {
+    toast('Move the playhead earlier to leave enough room for the graphic.', 'error');
+    return;
+  }
   const s = TL.outToSrc(lay, clamp(at, 0, lay.duration - 0.5));
   const o = {
-    id, kind: cfg.kind || 'graphic', layer: cfg.layer || 'over', scene: `Edit/graphics/${id}/scene.mjs`, at: { src: s.src, t: s.t },
-    dur: cfg.duration || 3, label: label || from?.label || LIB.find((x) => x.tpl === tpl)?.name || cfg.label || tpl, user: true,
+    id, kind: cfg.kind || 'graphic', layer: cfg.layer || 'over', scene: `Edit/graphics/${id}/scene.${cfg.html ? 'html':'mjs'}`, at: { src: s.src, t: s.t },
+    dur: Math.min(cfg.duration || 3, lay.duration - clamp(at, 0, lay.duration - 0.5)), label: label || from?.label || LIB.find((x) => x.tpl === tpl)?.name || cfg.label || tpl, user: true,
   };
   if (from) for (const k of ['props', 'transform', 'anim']) if (from[k]) o[k] = JSON.parse(JSON.stringify(from[k]));
-  if (props) o.props = { ...(o.props || {}), ...props };
+  if (props && from) o.props = { ...(o.props || {}), ...props };
   if (transform) o.transform = transform;
   if (change((d) => { (d.overlays ||= []).push(o); d.rev = (d.rev || 0) + 1; })) {
     pause();
@@ -1659,8 +2583,8 @@ async function addElement(tpl, { props, at = T, label, transform, from } = {}) {
     seek(start + Math.min(0.9, o.dur * 0.4));
     select({ type: 'overlay', id });
     if (!from && (tpl === 'text' || tpl === 'title' || tpl === 'lower-third')) setTimeout(() => focusField('text'), 60);
+    return id;
   }
-  return id;
 }
 // ---------- dragging from the library onto the picture or the timeline ----------
 // Pointer events, not HTML drag and drop (the web view's drag and drop is the app window's, for files from
@@ -1687,7 +2611,7 @@ function libPress(el, item, onClick) {
     const x0 = e.clientX, y0 = e.clientY;
     let ghost = null;
     const end = () => {
-      removeEventListener('pointermove', move); removeEventListener('pointerup', up); removeEventListener('pointercancel', cancel);
+      removeEventListener('pointermove', move); removeEventListener('pointerup', up); removeEventListener('pointercancel', cancel); removeEventListener('blur', cancel);
       document.body.classList.remove('ev-dragging');
       E.stage.classList.remove('drop'); E.tl.classList.remove('drop');
       showSnap(null);
@@ -1721,7 +2645,7 @@ function libPress(el, item, onClick) {
       if (tg) libDrop(item, tg);
     };
     const cancel = () => { end(); el._dragged = false; };
-    addEventListener('pointermove', move); addEventListener('pointerup', up); addEventListener('pointercancel', cancel);
+    addEventListener('pointermove', move); addEventListener('pointerup', up); addEventListener('pointercancel', cancel); addEventListener('blur', cancel);
   });
 }
 /**
@@ -1874,6 +2798,7 @@ function slider(min, max, step, value, fmt, onInput) {
 /** The controls of a scene element: its text and style (the scene's fields), size and place, animation. */
 function elementControls(it) {
   const out = [];
+  if (it.scene?.endsWith('.html')) return [h('p','ev-hint', TL.needsRender(it) ? 'Preparing animation…' : 'Rendered motion graphic')];
   const sc = Host.ready() ? Host.scene(it, S.folder, media, () => renderSide()) : null;
   if (!sc) {
     out.push(h('p', 'ev-hint', Host.error() ? 'Live editing isn’t available (the brand kit or toolkit wasn’t found).' : Host.sceneError(it) ? 'This graphic can’t be edited here.' : 'Loading…'));
@@ -1982,10 +2907,27 @@ function toggleExport(on) {
 function renderExport() {
   if (!built) return;
   const busy = exportState && !exportState.done;
+  const styleInfo = edit ? HS.inspectHouseStyle(edit) : null;
+  const effStyle = edit ? HS.resolveStyle(edit) : HS.HOUSE_STYLE;
+  const hasStyleDrift = !!(styleInfo && (!styleInfo.conforms));
+  const hasStyleDev = !!(styleInfo && styleInfo.deviations.length > 0);
   E.exportBtn.classList.toggle('busy', !!busy);
+  E.exportBtn.classList.toggle('style-warn', !busy && hasStyleDev);
+  E.exportBtn.classList.toggle('style-drift', !busy && hasStyleDrift);
   E.exportBtn.querySelector('span:last-child').textContent = busy ? `Exporting ${Math.round((exportState.progress || 0) * 100)}%` : 'Export';
   const p = E.exportPop;
-  if (!p.classList.contains('on')) return;
+  if (!p.classList.contains('on')) { exportKey = ''; return; }
+  // Progress lines arrive several times a second: the bar and message are updated in place, the popover is only
+  // rebuilt when what it offers changes (it used to be rebuilt per line, under the pointer).
+  if (busy && exportLive) {
+    exportLive.fill.style.width = `${Math.round((exportState.progress || 0) * 100)}%`;
+    const msg = exportState.message || 'Exporting…';
+    if (exportLive.line.textContent !== msg) exportLive.line.textContent = msg;
+  }
+  const key = JSON.stringify([!!busy, codec, edit.captions || null, edit.width, edit.height, lay.duration, fps(), effStyle, styleInfo, locked(), rendersPending(), exportState?.error, (S.exports || []).slice(0, 4)]);
+  if (key === exportKey || held(p)) return;
+  exportKey = key;
+  exportLive = null;
   p.innerHTML = '';
   p.append(h('h4', '', 'Export'));
   const seg = h('div', 'ev-seg');
@@ -1993,10 +2935,25 @@ function renderExport() {
     seg.append(button(codec === k ? 'on' : '', name, () => { codec = k; store.set('editCodec', k); renderExport(); }, { title: tip }));
   }
   p.append(field('Format', seg));
-  p.append(h('p', 'ev-hint', `${edit.width}×${edit.height} · ${Math.round(fps() * 100) / 100} fps · ${tc(lay.duration, false)} · voice at ${edit.audio?.lufs ?? -14} LUFS`));
+  // Burned-in captions: off unless asked for (the house style keeps them off; they're for short-form cuts).
+  const capSeg = h('div', 'ev-seg');
+  const capNow = edit.captions?.style || 'off';
+  for (const [k, name, tip] of [['off', 'Off', 'No captions (house style)'], ['pop', 'Pop', '2-3 words at a time, the word being said in orange'], ['karaoke', 'Karaoke', 'A line on a dark pill, words light up as they are said']]) {
+    capSeg.append(button(capNow === k ? 'on' : '', name, () => {
+      change((d) => { if (k === 'off') delete d.captions; else d.captions = { style: k }; d.rev = (d.rev || 0) + 1; });
+      gfxDirty = true; frame(true); renderExport();
+    }, { title: tip, disabled: locked() }));
+  }
+  p.append(field('Captions', capSeg));
+  p.append(h('p', 'ev-hint', `${edit.width}×${edit.height} · ${Math.round(fps() * 100) / 100} fps · ${tc(lay.duration, false)} · voice at ${effStyle.audio.lufs} LUFS`));
+  p.append(h('p', 'ev-hint ev-style-summary', `House style v${HS.HOUSE_STYLE.version} · ${effStyle.grade.look} ${effStyle.grade.strength} · ${effStyle.audio.preset} · ${effStyle.audio.truePeak} dBTP`));
+  const devBox = styleDeviationCard(styleInfo, true);
+  if (devBox) p.append(devBox);
   if (busy) {
     const bar = h('div', 'ev-progress'); const fill = h('i'); fill.style.width = `${Math.round((exportState.progress || 0) * 100)}%`; bar.append(fill);
-    p.append(bar, h('p', 'ev-job-line', exportState.message || 'Exporting…'));
+    const line = h('p', 'ev-job-line', exportState.message || 'Exporting…');
+    exportLive = { fill, line };
+    p.append(bar, line);
     p.append(button('ev-btn ghost sm', 'Stop', () => { exportState.cancelled = true; desk.edit.cancelRun('export'); }, { ic: 'x' }));
   } else {
     const row = h('div', 'ev-row');
@@ -2019,14 +2976,20 @@ function renderExport() {
     p.append(list);
   }
 }
+let exportKey = '', exportLive = null;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function doExport() {
   pause();
-  exportState = { message: 'Saving', progress: 0 };
+  // Everything below exports the project you pressed Export in; a switch meanwhile stops before the render starts.
+  const pid = projectId;
+  const mine = () => projectId === pid && exportState === st;
+  const st = exportState = { message: 'Saving', progress: 0 };
   renderExport();
   await saving;
+  if (!mine()) return;
   // Graphics you changed render first (they're drawn live here, the export needs the files).
   if (rendersPending()) {
+    failedRenders.clear(); // an explicit export retries each failed scene once
     exportState.message = 'Finishing graphics';
     renderExport();
     for (const t of [...renderTimers.keys()]) { clearTimeout(renderTimers.get(t)); renderTimers.delete(t); if (!renderQueue.includes(t)) renderQueue.push(t); }
@@ -2034,16 +2997,33 @@ async function doExport() {
     for (const t of [...renderTimers.keys()]) { clearTimeout(renderTimers.get(t)); renderTimers.delete(t); if (!renderQueue.includes(t)) renderQueue.push(t); }
     pumpRenders();
     const t0 = Date.now();
-    while (rendersPending() && Date.now() - t0 < 10 * 60 * 1000 && !exportState.cancelled) { await sleep(400); if (!pumpRenders.busy && renderQueue.length) pumpRenders(); if (!pumpRenders.busy && !renderQueue.length && !renderTimers.size && rendersPending()) { queueRerenders(); for (const t of [...renderTimers.keys()]) { clearTimeout(renderTimers.get(t)); renderTimers.delete(t); renderQueue.push(t); } pumpRenders(); } }
-    if (exportState.cancelled) { exportState = null; renderExport(); return; }
+    while (mine() && rendersPending() && !failedScene() && Date.now() - t0 < 10 * 60 * 1000 && !st.cancelled) { await sleep(400); if (!pumpRenders.busy && renderQueue.length) pumpRenders(); if (!pumpRenders.busy && !renderQueue.length && !renderTimers.size && rendersPending()) { queueRerenders(); for (const t of [...renderTimers.keys()]) { clearTimeout(renderTimers.get(t)); renderTimers.delete(t); renderQueue.push(t); } pumpRenders(); } }
+    if (!mine()) return;
+    if (st.cancelled) { exportState = null; renderExport(); return; }
+    const bad=failedScene();
+    if (bad) {
+      exportState={done:true,error:`${bad.label || bad.id}: ${failedRenders.get(bad.id).message}`};
+      renderExport(); return;
+    }
     await saving;
+    if (!mine()) return;
   }
+  // The export renders what's on disk: a change that didn't save would be missing from it.
+  if (saveError) { exportState = { done: true, error: `Your last change isn’t saved (${saveError}). Make it again, then export.` }; renderExport(); return; }
+  if (!edit) { exportState = null; renderExport(); return; }
   const errs = TL.check(edit).errors;
   if (errs.length) { exportState = { done: true, error: humanize(errs[0]) }; renderExport(); return; }
   exportState.message = 'Starting';
   renderExport();
-  const r = await desk.edit.run(projectId, ['render', '--progress', 'json', '--codec', codec], 'export');
-  const file = exportState?.file;
+  let r;
+  try { r = await desk.edit.run(pid, ['render', '--progress', 'json', '--codec', codec], 'export'); }
+  catch (e) { r = { ok: false, error: e?.message || String(e) }; }
+  const file = st.file;
+  if (projectId !== pid) {
+    // Finished after you left: say so, but leave the project you're in alone.
+    if (r.ok) toast('The export of the project you left is done. It’s in that project’s Exports folder.');
+    return;
+  }
   exportState = r.ok ? { done: true, file } : { done: true, error: (r.error || 'Export failed').split('\n').filter(Boolean).pop() };
   await refresh();
   if (r.ok) {
@@ -2080,7 +3060,7 @@ function toggleKeys(on) {
 function editPoints() {
   const pts = new Set([0, r3(lay.duration)]);
   for (const c of lay.clips) pts.add(r3(c.start));
-  for (const o of ovs) { pts.add(r3(o.start)); pts.add(r3(o.end)); }
+  for (const o of review ? [...ovs, ...zms] : ovs) { pts.add(r3(o.start)); pts.add(r3(o.end)); }
   return [...pts].sort((a, b) => a - b);
 }
 function shuttle(dir) {
@@ -2097,7 +3077,7 @@ function setMark(k, t) {
 }
 function deleteMarked() {
   const a = marks.in ?? 0, b = marks.out ?? lay.duration;
-  if (!(b - a > 0.02)) return false;
+  if (!(b - a >= 0.001)) return false;
   if (change((d) => (TL.removeRange(d, a, b) ? undefined : false))) { marks = { in: null, out: null }; seek(a); renderTimeline(); toast(`Removed ${(b - a).toFixed(1)} s`); }
   return true;
 }
@@ -2126,6 +3106,8 @@ document.addEventListener('keydown', (e) => {
   const mod = e.metaKey || e.ctrlKey;
   const done = () => { e.preventDefault(); e.stopPropagation(); };
   if (!e.repeat) keysDown.add(key);
+  if (!mod && key === 'm') { done(); E.noteIn.focus(); return; }
+  if (review && (mod || ![' ','ArrowLeft','ArrowRight','ArrowUp','ArrowDown','Home','End','j','k','l'].includes(key))) return;
   if (E.keys.classList.contains('on') && (key === 'Escape' || key === '?')) { done(); toggleKeys(false); return; }
   if (key === '?' || (key === '/' && e.shiftKey)) { done(); toggleKeys(); return; }
   if (key === ' ' && !mod) { done(); toggle(); return; }
@@ -2143,7 +3125,7 @@ document.addEventListener('keydown', (e) => {
   if (key === 'ArrowLeft' || key === 'ArrowRight') {
     done();
     const dir = key === 'ArrowLeft' ? -1 : 1;
-    if (e.altKey && sel && sel.type !== 'clip') nudge(dir * (e.shiftKey ? 5 : 1) * f);
+    if (!review && e.altKey && sel && sel.type !== 'clip') nudge(dir * (e.shiftKey ? 5 : 1) * f);
     else if (e.shiftKey) { pause(); seek(T + dir); }
     else stepFrames(dir);
     return;
@@ -2191,6 +3173,7 @@ desk.edit.onJob(({ folder }) => { if (visible && S && folder === S.folder) refre
 desk.edit.onLog(({ folder, entry }) => {
   if (!S || folder !== S.folder) return;
   (S.log ||= []).push(entry);
+  if (review && visible && current === 'editor' && locked() && E.activity) E.activity.textContent = lastActivity();
   if (E.jobLine && (entry.kind === 'tool' || entry.kind === 'text')) E.jobLine.textContent = lastActivity();
   if (current === 'job' && logBox) {
     const stick = logBox.scrollTop + logBox.clientHeight >= logBox.scrollHeight - 30;
@@ -2211,9 +3194,33 @@ desk.edit.onRun(({ folder, tag, line }) => {
   } catch {}
 });
 
+desk.edit.onMotion?.(async ({id,tpl,props}) => {
+  let message='Open this project in Edit and load its timeline first.';
+  try {
+    if (visible && projectId===id && current==='editor' && hasClips() && !locked()) {
+      pause();
+      const placed = await addElement(tpl,{props});
+      message = placed ? 'Added at the playhead. Rendering in the editor.' : 'Could not add this design. Check the editor.';
+    }
+  } catch(e) {message=String(e)}
+  await desk.edit.motionResult(id,message);
+});
 export const editStep = {
+  async openGallery() {
+    if (!projectId) return;
+    pause();
+    try { await desk.edit.gallery(projectId); } catch(e){toast(String(e),'error')}
+  },
   async enter(id) {
-    if (projectId !== id) { edit = null; S = null; undoStack = []; redoStack = []; sel = null; T = 0; briefDraft = null; forceBrief = false; savedRev = 0; wordsKey = ''; exportState = null; marks = { in: null, out: null }; library = null; if (built) E.loaded = null; }
+    if (projectId !== id && projectId) {
+      // Saves still queued belong to the project being left and build on its savedRev: let them all land
+      // (including one made while we waited) before anything is reset for the next project.
+      while (pendingSaves) await saving.catch(() => {});
+      for (const t of renderTimers.values()) clearTimeout(t);
+      renderTimers.clear(); failedRenders.clear(); renderQueue.length = 0;
+    }
+    if (projectId !== id) { flat = null; flatTried = ''; clearTimeout(flatTimer); edit = null; S = null; undoStack = []; redoStack = []; sel = null; T = 0; briefDraft = null; resumeDraft = ''; forceBrief = false; savedRev = 0; savedContent = null; saveError = null; wordsKey = ''; exportState = null; marks = { in: null, out: null }; library = null; if (built) E.loaded = null; }
+    if (projectId !== id) { review = true; if (built) { panes.editor.classList.add("review"); E.loaded = null; } }
     projectId = id;
     loadNotes();
     visible = true;
@@ -2233,13 +3240,23 @@ export const editStep = {
   },
   get visible() { return visible; },
   // For tests and screenshots.
-  get state() { return { S, edit, view: current, T, sel, playing, rate, lay, ovs, zms, pps: curPps(), words: words.length, notes, marks, mode, snapping, rendering: [...rendering], pending: rendersPending(), live: Host.ready(), strips: Object.keys(strips) }; },
+  get state() {
+    return {
+      S, edit, review, view: current, T, sel, playing, rate, lay, ovs, zms, pps: curPps(), words: words.length, notes, marks, mode, snapping,
+      rendering: [...rendering], pending: rendersPending(), live: Host.ready(), strips: Object.keys(strips),
+      engine: wcOn() ? 'webcodecs' : (flatOn() ? 'video-flat' : 'video-ab'),
+      engineReady: wcOn(),
+    };
+  },
+  onFrame: (fn) => (wc ? wc.onFrame(fn) : () => {}),
+  audioStats: () => (wc ? wc.audioStats() : null),
   addNote: (text, t) => addNote(text, t ?? T),
   sendRevision: () => sendRevision(),
   addElement: (tpl, o) => addElement(tpl, o),
   editOverlay: (id, fn) => editOverlay(id, fn),
   elemRect: (id) => { const o = ovs.find((x) => x.id === id); return o ? elemRect(o) : null; },
   toggleExport: (on) => toggleExport(on),
+  exportNow: () => doExport(),
   toggleKeys: (on) => toggleKeys(on),
   key: (key, o = {}) => document.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, ...o })),
   newEdit() { pause(); forceBrief = true; briefDraft = null; render(); },

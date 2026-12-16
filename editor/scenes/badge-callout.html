@@ -1,0 +1,120 @@
+<!doctype html>
+<!-- Badge callout: compact transparent corner badge over A-roll with an orange accent bar and 1-3 words (plus
+     optional mono value). Automatically chooses the side clear of the speaker's face and PiP circle.
+     GSAP block (pure timeline, exit anchored to duration).
+     props: { label: "zero cloud", detail?: "100% local", side?: "auto" | "left" | "right" } -->
+<html>
+<head>
+<meta charset="utf-8">
+<script type="application/json" id="cd-meta">{
+  "duration": 3.8,
+  "layer": "over",
+  "kind": "lower-third",
+  "label": "badge callout",
+  "category": "overlay",
+  "family": "corner-badge",
+  "motion": "pill-slide",
+  "tags": ["badge", "tag", "corner", "callout", "overlay", "status", "chip", "spec", "fact", "over"],
+  "intents": ["compact corner badge over talking head", "quick spec or constraint callout", "non-intrusive overlay fact"],
+  "faceSafe": true,
+  "defaults": {
+    "label": "zero cloud",
+    "detail": "100% local",
+    "side": "auto"
+  },
+  "propsSchema": {
+    "label": { "type": "string", "description": "1-3 word main badge text" },
+    "detail": { "type": "string", "description": "optional short mono stat/tag beside label" },
+    "side": { "type": "string", "description": "'auto' | 'left' | 'right' (auto avoids face and PiP)" }
+  }
+}</script>
+<style>
+  .badge {
+    position: absolute;
+    top: 128px;
+    border-radius: 18px;
+    border: 1px solid rgba(239, 233, 225, 0.16);
+    background: linear-gradient(135deg, rgba(255, 255, 255, 0.05), rgba(255, 255, 255, 0.01)), rgba(15, 15, 15, 0.88);
+    box-shadow: 0 18px 48px rgba(0, 0, 0, 0.52);
+    padding: 20px 30px 20px 24px;
+    display: flex;
+    align-items: center;
+    gap: 18px;
+    max-width: 760px;
+  }
+  .bar {
+    width: 6px;
+    height: 44px;
+    border-radius: 999px;
+    background: var(--orange);
+    box-shadow: 0 0 16px rgba(255, 122, 60, 0.55);
+    flex-shrink: 0;
+  }
+  .lbl {
+    font-size: 38px;
+    font-weight: 700;
+    letter-spacing: -0.025em;
+    color: var(--cream);
+    white-space: nowrap;
+  }
+  .sep {
+    width: 1px;
+    height: 30px;
+    background: rgba(239, 233, 225, 0.18);
+    flex-shrink: 0;
+  }
+  .det {
+    font-family: "Fira Mono", monospace;
+    font-size: 30px;
+    font-weight: 500;
+    color: var(--orange);
+    white-space: nowrap;
+  }
+
+  .badge{border-radius:12px;background:#171b20;box-shadow:0 12px 35px #0004;border:1px solid #fff3}.bar{width:7px;border-radius:1px}.det{font-variant-numeric:tabular-nums}
+</style>
+</head>
+<body>
+  <div class="badge" id="badge">
+    <span class="bar" id="bar"></span>
+    <span class="lbl" id="lbl"></span>
+    <span class="sep" id="sep"></span>
+    <span class="det" id="det"></span>
+  </div>
+  <script>
+    const p = window.__cdProps || {};
+    const meta = window.__cdMeta || { duration: 3.8 };
+    const D = meta.duration;
+    const badge = document.getElementById('badge');
+
+    // Choose clear side respecting face & PiP.
+    let side = p.side || 'auto';
+    if (side === 'auto') {
+      if (meta.face && Number.isFinite(meta.face.x)) {
+        side = meta.face.x > 0.54 ? 'left' : 'right';
+      } else {
+        side = 'left';
+      }
+    }
+    if (side === 'right') badge.style.right = '132px';
+    else badge.style.left = '132px';
+
+    document.getElementById('lbl').textContent = String(p.label || 'zero cloud');
+    const det = document.getElementById('det');
+    const sep = document.getElementById('sep');
+    if (p.detail) {
+      det.textContent = String(p.detail);
+    } else {
+      det.style.display = 'none';
+      sep.style.display = 'none';
+    }
+
+    const slideFrom = side === 'right' ? 46 : -46;
+    const tl = gsap.timeline({ paused: true });
+    tl.fromTo(badge, { opacity: 0, x: slideFrom }, { opacity: 1, x: 0, duration: 0.55, ease: 'power4.out' }, 0.14);
+    tl.fromTo('#bar', { scaleY: 0, transformOrigin: 'center' }, { scaleY: 1, duration: 0.4, ease: 'power4.out' }, 0.22);
+    tl.to(badge, { opacity: 0, x: slideFrom * 0.65, duration: 0.26, ease: 'power2.out' }, Math.max(1.4, D - 0.32));
+    window.__timelines = { main: tl };
+  </script>
+</body>
+</html>

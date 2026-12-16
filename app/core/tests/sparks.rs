@@ -11,8 +11,11 @@ fn home() -> PathBuf {
     std::fs::create_dir_all(&p).unwrap();
     p
 }
+// Tests run in parallel in one process, and two can read the same clock tick: the counter keeps their homes apart.
 fn uuid_like() -> String {
-    format!("{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos())
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{}-{}-{n}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos())
 }
 fn call(root: &PathBuf, name: &str, args: Value) -> Value {
     dispatch_tool(root, name, &args).unwrap_or_else(|e| panic!("{name} failed: {e}"))
@@ -107,8 +110,8 @@ fn a_spark_follows_its_piece_to_published() {
     let s = &call(&root, "list_sparks", json!({ "status": "published" }))["sparks"][0];
     assert_eq!(s["id"], id.as_str());
 
-    let s = call(&root, "update_spark", json!({ "id": id, "published_link": "https://x.com/victorjaro/status/1", "result": "12k views, 40 replies. Felt good to write." }));
-    assert_eq!(s["spark"]["published_link"], "https://x.com/victorjaro/status/1");
+    let s = call(&root, "update_spark", json!({ "id": id, "published_link": "https://x.com/example/status/1", "result": "12k views, 40 replies. Felt good to write." }));
+    assert_eq!(s["spark"]["published_link"], "https://x.com/example/status/1");
     assert_eq!(s["spark"]["status"], "published");
     let s = call(&root, "update_spark", json!({ "id": id, "result": null }));
     assert_eq!(s["spark"]["result"], Value::Null, "null clears");

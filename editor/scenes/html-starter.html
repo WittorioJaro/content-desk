@@ -1,0 +1,68 @@
+<!doctype html>
+<!-- Clock-frozen HTML/CSS/SVG graphic scene (1920x1080 logical).
+     Implement window.cdSeek(t, duration, props) as a pure function of t (seconds), or use GSAP (preloaded): one
+     paused timeline with every tween on it, registered as window.__timelines = { main: tl } (see kinetic-title.html).
+     Brand tokens available: --ink, --ink-900, --ink-850, --cream, --orange, --orange-hi, --ok, --err.
+     Brand fonts loaded automatically: "Rubik" (400..800, italic 500..700) and "Fira Mono" (400, 500). -->
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  body {
+    background: radial-gradient(circle at 82% 16%, rgba(255, 122, 60, 0.18), transparent 52%), var(--ink);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .stage {
+    width: 1400px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 28px;
+    text-align: center;
+  }
+  .headline {
+    font-size: 92px;
+    font-weight: 700;
+    letter-spacing: -0.035em;
+    line-height: 1.08;
+    color: var(--cream);
+  }
+  .headline em {
+    font-style: italic;
+    font-weight: 600;
+    color: var(--orange);
+  }
+</style>
+</head>
+<body>
+  <div class="stage" id="root">
+    <div class="headline" id="title"></div>
+  </div>
+  <script>
+    const clamp = (v, a = 0, b = 1) => Math.min(b, Math.max(a, v));
+    const outExpo = (x) => (x === 1 ? 1 : 1 - Math.pow(2, -10 * x));
+    const inExpo = (x) => (x === 0 ? 0 : Math.pow(2, 10 * x - 10));
+    const anim = (t, s, e, fn = outExpo) => fn(clamp((t - s) / Math.max(1e-6, e - s)));
+
+    function renderAccent(str) {
+      return String(str || '').replace(/\*([^*]+)\*/g, '<em>$1</em>');
+    }
+
+    window.cdSeek = function (t, duration, props) {
+      const p = props || window.__cdProps || {};
+      const title = document.getElementById('title');
+      if (!title.dataset.init) {
+        title.innerHTML = renderAccent(p.text || 'custom *graphic*');
+        title.dataset.init = '1';
+      }
+      const kIn = anim(t, 0.15, 1.0);
+      const kOut = 1 - anim(t, duration - 0.55, duration, inExpo);
+      const root = document.getElementById('root');
+      root.style.opacity = String(clamp(kIn * 1.4) * kOut);
+      root.style.transform = `translateY(${((1 - kIn) * 44).toFixed(2)}px)`;
+    };
+  </script>
+</body>
+</html>

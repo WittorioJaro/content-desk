@@ -1,0 +1,115 @@
+<!doctype html>
+<!-- Contrast shift: a punchy "not X -> Y" emphasis statement. The first line blurs in, then dims with a clean strike
+     on `shiftAt` as the new line sharpens below with one *orange* italic accent word.
+     GSAP block (pure timeline, exit anchored to duration).
+     props: { from: "more manual work", to: "better *systems*", shiftAt?: 1.1, size?: 86 } -->
+<html>
+<head>
+<meta charset="utf-8">
+<script type="application/json" id="cd-meta">{
+  "duration": 4.2,
+  "layer": "full",
+  "kind": "title",
+  "label": "contrast shift",
+  "category": "emphasis",
+  "family": "contrast-statement",
+  "motion": "strike-reveal",
+  "tags": ["contrast", "reframe", "myth", "emphasis", "statement", "not-this-but-that", "strike", "punchline"],
+  "intents": ["stop X start Y reframe", "myth versus reality statement", "contrasting old habit against new principle"],
+  "defaults": {
+    "from": "more manual work",
+    "to": "better *systems*",
+    "shiftAt": 1.1,
+    "size": 86
+  },
+  "propsSchema": {
+    "from": { "type": "string", "description": "short line to cross out (2-5 words)" },
+    "to": { "type": "string", "description": "short replacement line with one *accent* word (2-5 words)" },
+    "shiftAt": { "type": "number", "description": "seconds when strike & new line land" },
+    "size": { "type": "number", "description": "font size px (default 86)" }
+  }
+}</script>
+<style>
+  body {
+    background:
+      radial-gradient(ellipse 60% 70% at 85% 0%, rgba(255, 122, 60, 0.19), transparent 70%),
+      radial-gradient(ellipse 120% 100% at 50% 50%, transparent 40%, rgba(11, 10, 9, 0.85) 100%),
+      var(--ink);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .stack {
+    max-width: 1520px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 34px;
+    text-align: center;
+  }
+  .old-wrap {
+    position: relative;
+    display: inline-block;
+    font-weight: 700;
+    letter-spacing: -0.035em;
+    line-height: 1.08;
+    color: var(--cream);
+  }
+  .strike {
+    position: absolute;
+    left: -18px;
+    right: -18px;
+    top: 54%;
+    height: 6px;
+    border-radius: 3px;
+    background: rgba(239, 233, 225, 0.55);
+    transform-origin: left center;
+  }
+  .next {
+    font-weight: 800;
+    letter-spacing: -0.035em;
+    line-height: 1.08;
+    color: var(--cream);
+  }
+  .next em {
+    font-style: italic;
+    font-weight: 600;
+    color: var(--orange);
+  }
+
+  body{background:radial-gradient(ellipse at 75% -30%,#3b342e,transparent 65%),linear-gradient(150deg,#111417,#151618 55%,#0b0d0f)}
+.stack{align-items:flex-start;gap:12px}.old-wrap{color:#999a95}.next{letter-spacing:-.065em;font-weight:600}.next em{font-family:Georgia,serif;font-weight:400}.strike{height:7px;rotate:-3deg}
+</style>
+</head>
+<body>
+  <div class="stack" id="stack">
+    <div class="old-wrap" id="oldWrap">
+      <span id="oldText"></span>
+      <span class="strike" id="strike"></span>
+    </div>
+    <div class="next" id="nextLine"></div>
+  </div>
+  <script>
+    const p = window.__cdProps || {};
+    const D = window.__cdMeta.duration;
+    const sz = Number(p.size) || 86;
+    const oldWrap = document.getElementById('oldWrap');
+    const nextLine = document.getElementById('nextLine');
+    oldWrap.style.fontSize = `${Math.round(sz * 0.84)}px`;
+    nextLine.style.fontSize = `${sz}px`;
+
+    const esc = (x) => String(x || '').replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+    document.getElementById('oldText').textContent = String(p.from || 'more manual work').replace(/\*/g, '');
+    nextLine.innerHTML = esc(p.to || 'better *systems*').replace(/\*([^*]+)\*/g, '<em>$1</em>');
+
+    const shiftAt = Math.min(Math.max(0.7, Number(p.shiftAt ?? 1.1)), Math.max(1.0, D - 1.7));
+    const tl = gsap.timeline({ paused: true });
+    tl.fromTo(oldWrap, { opacity: 0, filter: 'blur(8px)', y: 20 }, { opacity: 1, filter: 'blur(0px)', y: 0, duration: 0.42, ease: 'power3.out' }, 0.16);
+    tl.fromTo('#strike', { scaleX: 0 }, { scaleX: 1, duration: 0.36, ease: 'power3.inOut' }, shiftAt);
+    tl.to(oldWrap, { opacity: 0.34, duration: 0.4, ease: 'power3.inOut' }, shiftAt + 0.06);
+    tl.fromTo(nextLine, { opacity: 0, filter: 'blur(10px)', y: 34 }, { opacity: 1, filter: 'blur(0px)', y: 0, duration: 0.56, ease: 'power4.out' }, shiftAt + 0.18);
+    tl.to('#stack', { opacity: 0, filter: 'blur(8px)', duration: 0.24, ease: 'power2.out' }, Math.min(Math.max(shiftAt + 1.4, D - 0.28), D - 0.26));
+    window.__timelines = { main: tl };
+  </script>
+</body>
+</html>

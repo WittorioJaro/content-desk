@@ -59,11 +59,11 @@ const RECORD_STEPS: &[(&str, u64, Option<&str>)] = &[
     ("(() => { const d = document.createElement('pre'); d.style.cssText = 'position:fixed;left:0;top:300px;z-index:99999;margin:0;padding:6px;background:#06c;color:#fff;font:11px ui-monospace;white-space:pre-wrap;max-width:100%'; d.textContent = [[300,25],[150,30],[60,60]].map(([x,y]) => { const e = document.elementFromPoint(x,y); return x+','+y+': '+(e ? e.outerHTML.slice(0,160) : 'none'); }).join('\\n') + '\\nbody: ' + document.body.className; document.body.append(d); })()", 600, Some("r12-probe")),
 ];
 
-fn window_number(app: &AppHandle) -> Option<isize> {
+fn window_number(app: &AppHandle, label: String) -> Option<isize> {
     let (tx, rx) = std::sync::mpsc::channel();
     let a = app.clone();
     app.run_on_main_thread(move || {
-        let n = a.get_webview_window("main").and_then(|w| w.ns_window().ok()).map(|p| unsafe { (*(p as *const objc2_app_kit::NSWindow)).windowNumber() });
+        let n = a.get_webview_window(&label).and_then(|w| w.ns_window().ok()).map(|p| unsafe { (*(p as *const objc2_app_kit::NSWindow)).windowNumber() });
         let _ = tx.send(n);
     })
     .ok()?;
@@ -71,7 +71,10 @@ fn window_number(app: &AppHandle) -> Option<isize> {
 }
 
 fn shot(app: &AppHandle, dir: &PathBuf, name: &str) {
-    let Some(n) = window_number(app) else { return };
+    window_shot(app,dir,name,"main");
+}
+fn window_shot(app: &AppHandle, dir: &PathBuf, name: &str, label: &str) {
+    let Some(n) = window_number(app, label.to_string()) else { return };
     // WD_SHOTS_EXTERNAL=1: something outside the app takes the picture (when the app itself may not record
     // the screen). It finds `<name>.request` holding the window number, and writes `<name>.png`.
     if std::env::var_os("WD_SHOTS_EXTERNAL").is_some() {
@@ -88,7 +91,7 @@ fn shot(app: &AppHandle, dir: &PathBuf, name: &str) {
     let png = dir.join(format!("{name}.png"));
     let _ = std::process::Command::new("/usr/sbin/screencapture").args(["-x", "-o", &format!("-l{n}")]).arg(&png).status();
     // The screen can't be recorded (locked, asleep, no permission): the web view draws its own picture.
-    if !png.exists() && !webview_snapshot(app, &png) {
+    if !png.exists() && !webview_snapshot(app, label, &png) {
         eprintln!("no screenshot for {name}");
     }
 }
@@ -96,11 +99,11 @@ fn shot(app: &AppHandle, dir: &PathBuf, name: &str) {
 /// A picture of the page from WKWebView itself (works with the screen locked). Video layers may come out
 /// black in it; canvases (the live graphics, the speaker's circle) and the interface are all there.
 #[cfg(target_os = "macos")]
-fn webview_snapshot(app: &AppHandle, path: &std::path::Path) -> bool {
+fn webview_snapshot(app: &AppHandle, label: &str, path: &std::path::Path) -> bool {
     use block2::RcBlock;
     use objc2::msg_send;
     use objc2::runtime::AnyObject;
-    let Some(w) = app.get_webview_window("main") else { return false };
+    let Some(w) = app.get_webview_window(label) else { return false };
     let (tx, rx) = std::sync::mpsc::channel::<Option<Vec<u8>>>();
     let r = w.with_webview(move |pv| unsafe {
         let wk = pv.inner() as *mut AnyObject;
@@ -145,7 +148,7 @@ unsafe fn png_of(img: *mut objc2::runtime::AnyObject) -> Option<Vec<u8>> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn webview_snapshot(_app: &AppHandle, _path: &std::path::Path) -> bool {
+fn webview_snapshot(_app: &AppHandle, _label: &str, _path: &std::path::Path) -> bool {
     false
 }
 
@@ -201,8 +204,13 @@ pub fn maybe_start(app: &AppHandle) {
         let app = app.clone();
         std::thread::spawn(move || {
             if let Some(w) = app.get_webview_window("main") {
-                let _ = w.set_size(tauri::LogicalSize::new(1280.0, 820.0));
-                let _ = w.set_position(tauri::LogicalPosition::new(120.0, 120.0));
+                let size = std::env::var("WD_BENCH_SIZE").ok().and_then(|s| {
+                    let (width, height) = s.split_once('x')?;
+                    Some((width.parse::<u32>().ok()?, height.parse::<u32>().ok()?))
+                }).unwrap_or((1280, 820));
+                let _ = w.set_size(tauri::LogicalSize::new(size.0, size.1));
+                let x = std::env::var("WD_BENCH_X").ok().and_then(|s| s.parse().ok()).unwrap_or(120.0);
+                let _ = w.set_position(tauri::LogicalPosition::new(x, 120.0));
             }
             std::thread::sleep(Duration::from_millis(2500));
             if let Some(w) = app.get_webview_window("main") {
@@ -213,12 +221,48 @@ pub fn maybe_start(app: &AppHandle) {
             }
         });
     }
+    if std::env::var("WD_PLAYBACK").is_ok() {
+        let app = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(600));
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.set_size(tauri::LogicalSize::new(1280.0, 820.0));
+                let _ = w.set_position(tauri::LogicalPosition::new(120.0, 120.0));
+                let _ = w.set_focus();
+                // Keep the page active even if macOS denies foreground focus to a CLI-launched process.
+                let _ = w.eval("addEventListener('blur', (e) => e.stopImmediatePropagation(), true); document.body.classList.remove('blurred')");
+            }
+            std::thread::sleep(Duration::from_millis(1200));
+            if let Some(w) = app.get_webview_window("main") {
+                let js = std::env::var("WD_PLAYBACK_JS")
+                    .ok()
+                    .and_then(|f| std::fs::read_to_string(f).ok())
+                    .unwrap_or_else(|| include_str!("../../bench/playback.js").to_string());
+                let _ = w.eval(&js);
+            }
+        });
+    }
 }
 
-/// The bench page reports here (see bench/bench.js); written to $WD_BENCH, then the app quits.
+/// The bench/playback page reports here; written to $WD_PLAYBACK or $WD_BENCH, then the app quits.
 #[tauri::command]
-pub fn harness_report(app: AppHandle, json: String) {
-    if let Ok(file) = std::env::var("WD_BENCH") {
+pub fn harness_report(app: AppHandle, window: tauri::WebviewWindow, json: String, progress: Option<bool>, snapshot: Option<u32>) {
+    if progress == Some(true) {
+        if let Ok(file) = std::env::var("WD_BENCH") {
+            use std::io::Write;
+            let path = PathBuf::from(file);
+            if let Ok(mut log) = std::fs::OpenOptions::new().create(true).append(true).open(path.with_extension("jsonl")) {
+                let _ = writeln!(log, "{json}");
+            }
+            if let Some(n) = snapshot {
+                std::thread::spawn(move || {
+                    if let Some(dir) = path.parent() { window_shot(&app, &dir.to_path_buf(), &format!("stage-{n}"),window.label()); }
+                });
+            }
+        }
+        return;
+    }
+    if let Ok(file) = std::env::var("WD_PLAYBACK").or_else(|_| std::env::var("WD_BENCH")) {
         let _ = std::fs::write(file, json);
         app.exit(0);
     }

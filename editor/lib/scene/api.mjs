@@ -1,4 +1,4 @@
-// The scene api: the brand kit (victorjaro motion kit) as drawing primitives, with nothing that needs Node, so
+// The scene api: the brand kit as drawing primitives, with nothing that needs Node, so
 // the same scenes draw in the export (runtime.mjs, Skia) and live in the app's editor (a canvas in the window).
 // A scene is a module:
 //
@@ -30,7 +30,22 @@ export const textStyle = (p, d = {}) => ({ mono: (p.font ?? d.font) === 'mono', 
 
 export const clamp = (v, a = 0, b = 1) => Math.min(b, Math.max(a, v));
 export const lerp = (a, b, k) => a + (b - a) * k;
+// Solve x(u) first so the same control points have CSS timing in the canvas renderer.
+function bezier(x1, y1, x2, y2) {
+  function sample(u, a, b) { return 3 * u * (1-u) * ((1-u)*a + u*b) + u*u*u; }
+  return x => {
+    if (x <= 0 || x >= 1) return clamp(x);
+    let lo = 0, hi = 1;
+    for (let i=0; i<16; i++) {
+      const u = (lo+hi)/2;
+      if (sample(u,x1,x2) < x) lo=u; else hi=u;
+    }
+    return sample((lo+hi)/2, y1, y2);
+  };
+}
 export const Ease = {
+  settle: bezier(0.23,1,0.32,1),
+  travel: bezier(0.77,0,0.175,1),
   outExpo: (t) => (t === 1 ? 1 : 1 - Math.pow(2, -10 * t)),
   inOutCubic: (t) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2),
   outBack: (t, s = 1.70158) => 1 + (s + 1) * Math.pow(t - 1, 3) + s * Math.pow(t - 1, 2),
@@ -39,7 +54,7 @@ export const Ease = {
   linear: (t) => t,
 };
 /** Eased progress 0..1 between start and end (seconds). */
-export const anim = (t, start, end, ease = Ease.outExpo) => ease(clamp((t - start) / Math.max(1e-6, end - start)));
+export const anim = (t, start, end, ease = Ease.settle) => ease(clamp((t - start) / Math.max(1e-6, end - start)));
 
 // ---- fonts ------------------------------------------------------------------------------------------------
 // Static instances of Rubik registered as "Rubik <weight>" / "Rubik Italic <weight>", Fira Mono as
@@ -56,66 +71,163 @@ export function font(size, { weight = 700, italic = false, mono = false } = {}) 
 // ---- api handed to scenes ---------------------------------------------------------------------------------
 
 /**
- * The api handed to scenes. `NF` is the brand's network field (background/network-field.js), `loadImage` loads
+ * The api handed to scenes. `loadImage` loads
  * an image for drawing (Skia in Node, an ImageBitmap in the app).
  */
-export function makeApiCore({ NF, loadImage, duration, fps, scale }) {
-  const fields = new Map();
-  const fieldFor = (seed) => { if (!fields.has(seed)) fields.set(seed, NF.create({ seed, loop: 20 })); return fields.get(seed); };
+export function makeApiCore({ loadImage, duration, fps, scale, face = null, pipRect = null }) {
 
   const rr = (ctx, x, y, w, h, r) => { ctx.beginPath(); ctx.roundRect(x, y, w, h, r); };
   const line = (ctx, x1, y1, x2, y2) => { ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke(); };
 
+  const parseEm = (str) => String(str).split(/(\*[^*]+\*)/).filter(Boolean).map((p) => (p.startsWith('*') && p.endsWith('*') ? { s: p.slice(1, -1), em: true } : { s: p, em: false }));
+
+  const measureAt = (ctx, str, opts = {}) => {
+    const size = opts.size || 64;
+    ctx.save();
+    ctx.letterSpacing = `${(opts.mono ? 0.02 : opts.tracking ?? -0.035) * size}px`;
+    let total = 0;
+    for (const p of parseEm(str)) {
+      ctx.font = p.em ? font(size, { weight: 600, italic: true }) : font(size, { weight: opts.weight || 700, mono: opts.mono, italic: opts.italic });
+      total += ctx.measureText(p.s).width;
+    }
+    ctx.restore();
+    return total;
+  };
+
+  const fitSize = (ctx, str, opts = {}, maxWidth, minSize) => {
+    let sz = opts.size || 64;
+    if (!maxWidth || maxWidth <= 0) return sz;
+    const floor = minSize ?? Math.max(18, Math.round(sz * 0.5));
+    const w = measureAt(ctx, str, { ...opts, size: sz });
+    if (w <= maxWidth) return sz;
+    sz = Math.max(floor, Math.floor(sz * (maxWidth / w)));
+    while (sz > floor && measureAt(ctx, str, { ...opts, size: sz }) > maxWidth) sz -= 2;
+    return Math.max(floor, sz);
+  };
+
+  /** Word-wraps `str` (preserving `*accent*` spans) to fit within `maxWidth`. */
+  const wrapText = (ctx, str, opts = {}, maxWidth, maxLines = 4) => {
+    if (!maxWidth || maxWidth <= 0) return [String(str)];
+    // Split into whitespace-delimited tokens while keeping *accent words* grouped cleanly.
+    const rawWords = [];
+    for (const part of parseEm(str)) {
+      const ws = part.s.split(/(\s+)/).filter(Boolean);
+      for (const w of ws) {
+        if (/^\s+$/.test(w)) rawWords.push(' ');
+        else rawWords.push(part.em ? `*${w}*` : w);
+      }
+    }
+    const lines = [];
+    let cur = '';
+    for (const tok of rawWords) {
+      if (tok === ' ') { if (cur && !cur.endsWith(' ')) cur += ' '; continue; }
+      const cand = cur ? `${cur}${tok}` : tok;
+      if (cur && measureAt(ctx, cand.trimEnd(), opts) > maxWidth) {
+        lines.push(cur.trimEnd());
+        cur = tok;
+        if (lines.length >= maxLines) break;
+      } else {
+        cur = cand;
+      }
+    }
+    if (cur.trimEnd() && lines.length < maxLines) lines.push(cur.trimEnd());
+    return lines.length ? lines : [String(str)];
+  };
+
   const api = {
     W, H, C, COLORS, textStyle, cream, orange, ink, clamp, lerp, Ease, anim, font, duration, fps, scale, rr, line,
+    face, pipRect,
+    /** Speaker's face bounding box in logical 1920x1080 px (expanded slightly for head & hair), or null. */
+    faceBox() {
+      if (!face || !Number.isFinite(face.x) || !Number.isFinite(face.y)) return null;
+      const fh = (face.h || 0.28) * H;
+      const fw = fh * 0.85;
+      return { x: Math.round(face.x * W - fw / 2), y: Math.round(face.y * H - fh * 0.55), w: Math.round(fw), h: Math.round(fh * 1.15) };
+    },
+    /** Picks 'left' or 'right' opposite the speaker's face (and away from bottom-right PiP when `avoidPip`). */
+    clearSide(preferred = 'right', { avoidPip = false } = {}) {
+      if (avoidPip && pipRect && (!preferred || preferred === 'auto')) return 'left';
+      if (preferred && preferred !== 'auto') {
+        if (avoidPip && pipRect && preferred === 'right') return 'left';
+        return preferred;
+      }
+      if (face && Number.isFinite(face.x)) {
+        if (face.x > 0.54) return 'left';
+        if (face.x < 0.46) return avoidPip && pipRect ? 'left' : 'right';
+      }
+      return avoidPip && pipRect ? 'left' : 'right';
+    },
+    fitSize, wrapText,
 
     /** 1 while the scene is on, easing to 0 over the last `d` seconds (the exit). Multiply alphas by it. */
-    out: (t, d = 0.6) => 1 - anim(t, duration - d, duration, Ease.inExpo),
+    out: (t, d = 0.6) => 1 - anim(t, duration - d, duration, Ease.inOutCubic),
     /** Entrance: rise in over 1 s from `start` (returns { k, dy }) */
     rise: (t, start, { dist = 60, dur = 1 } = {}) => { const k = anim(t, start, start + dur); return { k, dy: (1 - k) * dist, alpha: clamp(k * 1.4) }; },
 
     /** The brand background: ink, warm top-right glow, vignette, the drifting node network. `full` scenes only. */
     background(ctx, t, { opacity = 1, seed = 7, glow = 0.22 } = {}) {
-      NF.drawBackdrop(ctx, { glow });
-      NF.draw(ctx, fieldFor(seed), t, { scale, opacity });
+      ctx.setTransform(scale, 0, 0, scale, 0, 0);
+      const wash = ctx.createRadialGradient(1350 + Math.sin(t*0.4+seed)*100, -190, 0, 1320, -180, 1450);
+      wash.addColorStop(0, '#39332d'); wash.addColorStop(0.7, '#171a1c'); wash.addColorStop(1, '#101214');
+      ctx.fillStyle = wash; ctx.fillRect(0,0,W,H);
+      ctx.fillStyle = cream(0.15 * opacity);
+      for (let x=32;x<W;x+=64) for (let y=28;y<H;y+=64) ctx.fillRect(x,y,2,2);
       ctx.setTransform(scale, 0, 0, scale, 0, 0);
     },
 
     /**
      * Text in the house type. `*word*` marks the one accent word (Rubik 600 italic, orange).
-     * Returns the width. align: left | center | right.
+     * Supports `maxWidth` (auto-fits font size down to `minSize`, or wraps when `wrap: true`) and `safeMargin`
+     * (clamps horizontal placement inside `[safeMargin, W - safeMargin]` so text never clips frame edges).
+     * Returns the drawn width. align: left | center | right.
      */
-    text(ctx, str, x, y, { size = 64, weight = 700, color = C.cream, alpha = 1, align = 'left', tracking = -0.035, mono = false, italic = false, accent = C.orange, baseline = 'alphabetic' } = {}) {
-      const parts = String(str).split(/(\*[^*]+\*)/).filter(Boolean).map((p) => (p.startsWith('*') && p.endsWith('*') ? { s: p.slice(1, -1), em: true } : { s: p, em: false }));
+    text(ctx, str, x, y, { size = 64, weight = 700, color = C.cream, alpha = 1, align = 'left', tracking = -0.035, mono = false, italic = false, accent = C.orange, baseline = 'alphabetic', maxWidth, minSize, wrap = false, maxLines = 3, lineHeight = 1.15, safeMargin } = {}) {
+      const baseOpts = { size, weight, tracking, mono, italic };
+      let sz = size;
+      let lines = [String(str)];
+      if (maxWidth && maxWidth > 0) {
+        if (wrap) {
+          lines = wrapText(ctx, str, baseOpts, maxWidth, maxLines);
+          const widest = Math.max(...lines.map((l) => measureAt(ctx, l, baseOpts)));
+          if (widest > maxWidth) sz = fitSize(ctx, lines.reduce((a, b) => (a.length >= b.length ? a : b)), baseOpts, maxWidth, minSize);
+        } else {
+          sz = fitSize(ctx, str, baseOpts, maxWidth, minSize);
+          // If shrinking to minSize still overflows maxWidth, wrap gracefully so text never bleeds out of its container.
+          if (measureAt(ctx, str, { ...baseOpts, size: sz }) > maxWidth) {
+            lines = wrapText(ctx, str, { ...baseOpts, size: sz }, maxWidth, maxLines);
+            const widest = Math.max(...lines.map((l) => measureAt(ctx, l, { ...baseOpts, size: sz })));
+            if (widest > maxWidth) sz = fitSize(ctx, lines.reduce((a, b) => (a.length >= b.length ? a : b)), { ...baseOpts, size: sz }, maxWidth, Math.min(minSize ?? 16, 16));
+          }
+        }
+      }
       ctx.save();
       ctx.globalAlpha *= alpha;
       ctx.textBaseline = baseline;
-      ctx.letterSpacing = `${(mono ? 0.02 : tracking) * size}px`;
-      const fontOf = (em) => (em ? font(size, { weight: 600, italic: true }) : font(size, { weight, mono, italic }));
-      let total = 0;
-      for (const p of parts) { ctx.font = fontOf(p.em); total += ctx.measureText(p.s).width; }
-      let cx = align === 'center' ? x - total / 2 : align === 'right' ? x - total : x;
-      for (const p of parts) {
-        ctx.font = fontOf(p.em);
-        ctx.fillStyle = p.em ? accent : color;
-        ctx.fillText(p.s, cx, y);
-        cx += ctx.measureText(p.s).width;
-      }
+      ctx.letterSpacing = `${(mono ? 0.02 : tracking) * sz}px`;
+      const fontOf = (em) => (em ? font(sz, { weight: 600, italic: true }) : font(sz, { weight, mono, italic }));
+      let maxDrawn = 0;
+      const lh = sz * lineHeight;
+      const yOffset = lines.length > 1 ? -((lines.length - 1) * lh) / 2 : 0;
+      lines.forEach((ln, li) => {
+        const parts = parseEm(ln);
+        let total = 0;
+        for (const p of parts) { ctx.font = fontOf(p.em); total += ctx.measureText(p.s).width; }
+        maxDrawn = Math.max(maxDrawn, total);
+        let cx = align === 'center' ? x - total / 2 : align === 'right' ? x - total : x;
+        if (safeMargin != null) cx = clamp(cx, safeMargin, Math.max(safeMargin, W - safeMargin - total));
+        for (const p of parts) {
+          ctx.font = fontOf(p.em);
+          ctx.fillStyle = p.em ? accent : color;
+          ctx.fillText(p.s, cx, y + yOffset + li * lh);
+          cx += ctx.measureText(p.s).width;
+        }
+      });
       ctx.restore();
-      return total;
+      return maxDrawn;
     },
     measure(ctx, str, opts = {}) {
-      const size = opts.size || 64;
-      ctx.save();
-      ctx.letterSpacing = `${(opts.mono ? 0.02 : opts.tracking ?? -0.035) * size}px`;
-      let total = 0;
-      for (const p of String(str).split(/(\*[^*]+\*)/).filter(Boolean)) {
-        const em = p.startsWith('*') && p.endsWith('*');
-        ctx.font = em ? font(size, { weight: 600, italic: true }) : font(size, { weight: opts.weight || 700, mono: opts.mono, italic: opts.italic });
-        total += ctx.measureText(em ? p.slice(1, -1) : p).width;
-      }
-      ctx.restore();
-      return total;
+      const sz = opts.maxWidth ? fitSize(ctx, str, opts, opts.maxWidth, opts.minSize) : (opts.size || 64);
+      return measureAt(ctx, str, { ...opts, size: sz });
     },
 
     /** Glass card (24 px radius, hairline, deep shadow). focus 0..1 brightens the border and adds the orange glow. */
@@ -123,10 +235,10 @@ export function makeApiCore({ NF, loadImage, duration, fps, scale }) {
       if (alpha <= 0) return;
       ctx.save();
       ctx.globalAlpha *= alpha;
-      if (focus > 0) { ctx.shadowColor = orange(0.28 * focus); ctx.shadowBlur = 80; rr(ctx, x, y, w, h, radius); ctx.fillStyle = `rgba(15,15,15,${fill})`; ctx.fill(); }
-      ctx.shadowColor = 'rgba(0,0,0,.5)'; ctx.shadowBlur = 60; ctx.shadowOffsetY = 20;
+      if (focus > 0) { ctx.shadowColor = orange(0.28 * focus); ctx.shadowBlur = 18; rr(ctx, x, y, w, h, radius); ctx.fillStyle = `rgba(27,30,33,${fill})`; ctx.fill(); }
+      ctx.shadowColor = 'rgba(0,0,0,.5)'; ctx.shadowBlur = 20; ctx.shadowOffsetY = 8;
       rr(ctx, x, y, w, h, radius);
-      ctx.fillStyle = `rgba(15,15,15,${fill})`; ctx.fill();
+      ctx.fillStyle = `rgba(27,30,33,${fill})`; ctx.fill();
       ctx.shadowColor = 'transparent';
       const g = ctx.createLinearGradient(x, y, x + w, y + h);
       g.addColorStop(0, 'rgba(255,255,255,.04)'); g.addColorStop(1, 'rgba(255,255,255,.01)');
@@ -192,26 +304,59 @@ export function makeApiCore({ NF, loadImage, duration, fps, scale }) {
       ctx.fillStyle = `rgba(255,154,92,${f})`; ctx.beginPath(); ctx.arc(x, y, 3.5, 0, Math.PI * 2); ctx.fill();
     },
 
-    /** Hero number counting up to `value` with the blur-rise pulse. Returns its width. */
-    number(ctx, t, value, x, y, { start = 0, dur = 1.5, size = 240, from = 0, decimals = 0, prefix = '', unit = '', align = 'left', color = C.orange, alpha = 1 } = {}) {
+    /** Hero number counting up to `value` with tabular digit alignment (no horizontal drift) and crisp rise. Returns its width. */
+    number(ctx, t, value, x, y, { start = 0, dur = 1.5, size = 240, from = 0, decimals = 0, prefix = '', unit = '', align = 'left', color = C.orange, alpha = 1, maxWidth } = {}) {
       const k = anim(t, start, start + dur);
       if (k <= 0) return 0;
       const pk = anim(t, start, start + 0.5, Ease.outCubic);
       const v = lerp(from, value, k);
-      const s = prefix + v.toLocaleString('en-US', { minimumFractionDigits: decimals, maximumFractionDigits: decimals });
+      const fmt = (n) => prefix + n.toLocaleString('en-US', { minimumFractionDigits: decimals, maximumFractionDigits: decimals });
+      const s = fmt(v), fs0 = fmt(value);
       ctx.save();
-      ctx.globalAlpha *= clamp(k * 2.5) * alpha;
-      ctx.filter = pk < 1 ? `blur(${((1 - pk) * 7).toFixed(2)}px)` : 'none';
-      ctx.font = font(size, { weight: 800 }); ctx.letterSpacing = `${-0.065 * size}px`;
-      ctx.fillStyle = color; ctx.textBaseline = 'alphabetic';
-      const finalW = (() => { const fs0 = prefix + value.toLocaleString('en-US', { minimumFractionDigits: decimals, maximumFractionDigits: decimals }); return ctx.measureText(fs0).width; })();
+      let sz = size;
+      const measureTab = (str, fsz) => {
+        ctx.font = font(fsz, { weight: 800 }); ctx.letterSpacing = '0px';
+        const track = -0.055 * fsz;
+        let dw = 0;
+        for (const d of '0123456789') dw = Math.max(dw, ctx.measureText(d).width);
+        let tot = 0;
+        for (let i = 0; i < str.length; i++) {
+          const ch = str[i];
+          const adv = /\d/.test(ch) ? dw : ctx.measureText(ch).width;
+          tot += adv + (i < str.length - 1 ? track : 0);
+        }
+        return { tot, dw, track };
+      };
+      let mFinal = measureTab(fs0, sz);
+      if (maxWidth && mFinal.tot > maxWidth) {
+        sz = Math.max(24, Math.floor(sz * (maxWidth / mFinal.tot)));
+        mFinal = measureTab(fs0, sz);
+      }
+      const mCur = measureTab(s, sz);
+      const finalW = mFinal.tot;
       const nx = align === 'center' ? x - finalW / 2 : align === 'right' ? x - finalW : x;
-      ctx.fillText(s, nx, y + (1 - pk) * 14);
-      ctx.filter = 'none';
+      // Right-align counting digits inside the final width for center/right so the units column never drifts.
+      const drawX = align === 'left' ? nx : nx + (finalW - mCur.tot);
+      const scale = lerp(0.95, 1, pk);
+      const cx0 = nx + finalW / 2, cy0 = y - sz * 0.35;
+      ctx.globalAlpha *= clamp(k * 2.5) * alpha;
+      ctx.translate(cx0, cy0 + (1 - pk) * 14);
+      ctx.scale(scale, scale);
+      ctx.translate(-cx0, -cy0);
+      ctx.font = font(sz, { weight: 800 }); ctx.letterSpacing = '0px';
+      ctx.fillStyle = color; ctx.textBaseline = 'alphabetic';
+      let cx = drawX;
+      for (let i = 0; i < s.length; i++) {
+        const ch = s[i];
+        const cw = ctx.measureText(ch).width;
+        const adv = /\d/.test(ch) ? mCur.dw : cw;
+        ctx.fillText(ch, cx + (adv - cw) / 2, y);
+        cx += adv + (i < s.length - 1 ? mCur.track : 0);
+      }
       ctx.restore();
       if (unit) {
         const uk = anim(t, start + dur * 0.8, start + dur * 0.8 + 0.6);
-        api.text(ctx, unit, nx + finalW + size * 0.1 + (1 - uk) * 24, y - size * 0.02, { size: Math.round(size / 6), mono: true, color: cream(0.68), alpha: uk * alpha });
+        api.text(ctx, unit, nx + finalW + sz * 0.1 + (1 - uk) * 24, y - sz * 0.02, { size: Math.round(sz / 6), mono: true, color: cream(0.68), alpha: uk * alpha });
       }
       return finalW;
     },
@@ -258,7 +403,7 @@ export function makeApiCore({ NF, loadImage, duration, fps, scale }) {
       if (k <= 0) return;
       ctx.save(); ctx.globalAlpha *= alpha * clamp(k * 1.4);
       ctx.translate(x + w / 2, y + h / 2 + (1 - k) * 60); ctx.rotate((tilt * Math.PI) / 180); ctx.scale(1 + 0.06 * push, 1 + 0.06 * push);
-      ctx.shadowColor = 'rgba(0,0,0,.55)'; ctx.shadowBlur = 60; ctx.shadowOffsetY = 20;
+      ctx.shadowColor = 'rgba(0,0,0,.55)'; ctx.shadowBlur = 20; ctx.shadowOffsetY = 8;
       rr(ctx, -w / 2, -h / 2, w, h, 16); ctx.fillStyle = C.ink850; ctx.fill(); ctx.shadowColor = 'transparent';
       ctx.save(); rr(ctx, -w / 2, -h / 2, w, h, 16); ctx.clip();
       if (img) { const s = Math.max(w / img.width, h / img.height); ctx.drawImage(img, -img.width * s / 2, -img.height * s / 2, img.width * s, img.height * s); }
@@ -353,21 +498,35 @@ export function alphaBounds(ctx, cw, ch) {
 /** The moment a scene is "settled" (its poster frame): drawn while a picked entrance/exit plays. */
 export const holdTime = (duration) => Math.max(0, Math.min(duration - 0.7, duration * 0.72));
 
+/** True when a scene has continuous or beat-driven internal motion that should NOT be frozen during wrapper anims. */
+export function isAnimatedScene(mod, props = {}) {
+  if (mod?.meta?.animated === true || mod?.meta?.layer === 'full') return true;
+  if (mod?.meta?.animated === false) return false;
+  if (!props || typeof props !== 'object') return false;
+  if (Array.isArray(props.beats) && props.beats.length) return true;
+  if (props.value != null && Number.isFinite(Number(props.value))) return true;
+  return Object.keys(props).some((k) => /At$/.test(k) && typeof props[k] === 'number');
+}
+
 /**
  * Draws a frame of a scene with the editor's changes to that element (over scenes):
  * - `el.transform` { x, y, scale }: moved and scaled (logical px, about the frame's top left);
- * - `el.anim` { in, out, inDur, outDur }: an entrance/exit style instead of the scene's own (the scene is held at
- *   its settled frame while the picked style plays);
+ * - `el.anim` { in, out, inDur, outDur }: an entrance/exit style instead of the scene's own (simple static-ish
+ *   "over" scenes are held at their settled frame while the picked style plays; beat-driven/animated scenes keep
+ *   running live on `t` with only their built-in exit muted when `out` is overridden);
  * - `el.box` { x, y, w, h }: the element's bounds before the transform (for pop and wipe).
  * `base` is the canvas transform for 1920x1080 logical (the output scale).
  */
 export function drawElement(ctx, mod, t, api, props, el = {}, base = api.scale) {
   const D = api.duration, tr = el.transform, an = el.anim || {}, box = el.box || { x: 0, y: 0, w: W, h: H };
   const inS = an.in && an.in !== 'default' ? an.in : null, outS = an.out && an.out !== 'default' ? an.out : null;
+  const animated = isAnimatedScene(mod, props);
   const hold = holdTime(D);
   let tt = t;
-  if (inS && tt < hold) tt = hold;
-  if (outS && tt > hold) tt = hold;
+  if (!animated) {
+    if (inS && tt < hold) tt = hold;
+    if (outS && tt > hold) tt = hold;
+  }
   const ease = Ease.outCubic;
   const kIn = inS ? (inS === 'none' ? 1 : ease(clamp(t / Math.max(0.05, an.inDur ?? 0.5)))) : 1;
   const kOut = outS ? (outS === 'none' ? (t < D - 1 / 30 ? 1 : 0) : ease(clamp((D - t) / Math.max(0.05, an.outDur ?? 0.4)))) : 1;
@@ -385,9 +544,14 @@ export function drawElement(ctx, mod, t, api, props, el = {}, base = api.scale) 
   };
   apply(inS, kIn, 1);
   apply(outS, kOut, -1);
-  // Scenes set their own transforms with ctx.setTransform(scale…): give them one that includes ours.
+  // Scenes set their own transforms with ctx.setTransform(scale…): give them one that includes ours, and mute
+  // built-in exit fade on animated scenes when a custom exit style handles the exit.
   const m = ctx.getTransform();
-  const api2 = tr || inS || outS ? { ...api, background: (c, ...a) => { api.background(c, ...a); c.setTransform(m); } } : api;
+  const api2 = tr || inS || outS ? {
+    ...api,
+    background: (c, ...a) => { api.background(c, ...a); c.setTransform(m); },
+    ...(animated && outS ? { out: () => 1 } : {}),
+  } : api;
   mod.default(ctx, tt, api2, props);
   ctx.restore();
 }

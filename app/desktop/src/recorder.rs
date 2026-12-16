@@ -238,7 +238,10 @@ impl Recorder {
             let mut g = mlock(&self.proc);
             if g.as_ref().map(|p| p.generation) == Some(generation) {
                 if let Some(mut p) = g.take() {
-                    let _ = p.child.wait();
+                    match p.child.wait() {
+                        Ok(st) => eprintln!("recorder: engine exited ({st})"),
+                        Err(e) => eprintln!("recorder: engine exited (wait failed: {e})"),
+                    }
                 }
                 true
             } else {

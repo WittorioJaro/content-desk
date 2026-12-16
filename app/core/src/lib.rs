@@ -1,4 +1,4 @@
-//! Content Desk core, in Rust (the app was called Writing Desk; the sync server still is).
+//! Content Desk core, in Rust.
 //!
 //! Everything behind the window: a faithful port of the original Electron app's main-process logic and the
 //! shared body format (`ui/shared/*.mjs`). Files on disk and the sync wire format are unchanged, so data

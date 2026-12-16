@@ -1,0 +1,62 @@
+<!doctype html>
+<!-- Marker: a key line blurs in whole, then an orange marker sweeps behind the *accent* words on the beat
+     (`markAt`, seconds from the start) and they turn ink on it. For "it's *not* about the tools" moments.
+     GSAP block (HyperFrames' marker-highlight idea, in the brand). Exit anchored to the end.
+     props: { text: "it's *not* about the tools", markAt: 0.9, size: 96 } -->
+<html>
+<head>
+<meta charset="utf-8">
+<script type="application/json" id="cd-meta">{"duration": 3.8, "layer": "full", "label": "marker", "defaults": {"text": "it's *not* about the tools", "markAt": 0.9, "size": 96}}</script>
+<style>
+  body {
+    background: radial-gradient(circle at 18% 84%, rgba(255, 122, 60, 0.14), transparent 50%), var(--ink);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  #line {
+    max-width: 1500px;
+    text-align: center;
+    font-weight: 800;
+    letter-spacing: -0.03em;
+    line-height: 1.18;
+    color: var(--cream);
+  }
+  .mk { position: relative; display: inline-block; padding: 0 0.14em; margin: 0 -0.04em; }
+  .mk .bar {
+    position: absolute; left: 0; right: 0; top: 0.1em; bottom: 0.06em;
+    background: var(--orange); border-radius: 0.08em;
+    transform-origin: 0 50%;
+  }
+  .mk .tx { position: relative; }
+
+  body{background:radial-gradient(ellipse at 75% -30%,#3b342e,transparent 65%),linear-gradient(150deg,#111417,#151618 55%,#0b0d0f)}
+.mk .bar{border-radius:1px;rotate:-1.6deg;clip-path:polygon(0 6%,100% 0,98% 90%,2% 100%)}.mk .tx{font-family:Georgia,serif;font-style:italic;font-weight:400}#line{letter-spacing:-.05em}
+</style>
+</head>
+<body>
+  <div id="line"></div>
+  <script>
+    const p = window.__cdProps || {};
+    const D = window.__cdMeta.duration;
+    const markAt = Number(p.markAt ?? 0.9);
+    const line = document.getElementById('line');
+    line.style.fontSize = `${Number(p.size) || 96}px`;
+    line.innerHTML = String(p.text || '')
+      .replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]))
+      .replace(/\*([^*]+)\*/g, '<span class="mk"><span class="bar"></span><span class="tx">$1</span></span>');
+    const bars = [...line.querySelectorAll('.bar')];
+    const marked = [...line.querySelectorAll('.tx')];
+
+    const tl = gsap.timeline({ paused: true });
+    // The whole line blurs in, 8 -> 0 px.
+    tl.fromTo(line, { opacity: 0, filter: 'blur(8px)' }, { opacity: 1, filter: 'blur(0px)', duration: 0.3, ease: 'power3.out' }, 0.15);
+    // The marker: left to right, ease in and out, the words turn ink as it passes.
+    tl.fromTo(bars, { scaleX: 0 }, { scaleX: 1, duration: 0.42, ease: 'power3.inOut', stagger: 0.12 }, markAt);
+    tl.fromTo(marked, { color: '#efe9e1' }, { color: '#0b0a09', duration: 0.18, ease: 'none', stagger: 0.12 }, markAt + 0.16);
+    // Out: one move, shorter than the way in.
+    tl.to(line, { opacity: 0, filter: 'blur(8px)', duration: 0.22, ease: 'power2.out' }, Math.max(markAt + 0.9, D - 0.27));
+    window.__timelines = { main: tl };
+  </script>
+</body>
+</html>

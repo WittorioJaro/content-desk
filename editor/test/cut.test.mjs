@@ -92,3 +92,11 @@ test('a sure snap left inside a kept clip is unresolved until the plan keeps it 
   assert.equal(unresolvedSnaps(clips, analyses, plan).length, 1, 'the click is only a warning');
   assert.equal(unresolvedSnaps(clips, analyses, { keepSnaps: [`A1@${t.toFixed(2)}`] }).length, 0);
 });
+
+test('Standard keeps a flowing take through breaths and only splits long pauses, even with a legacy plan', () => {
+  const { transcript, db, duration } = take('one two three four five six seven eight', { pauses: { 2: 0.6, 4: 2.2, 6: 3.2 } });
+  const clips = planToClips({ sources: { A1: { duration } } }, { A1: { phrases: phrases(transcript, db) } },
+    { A1: db }, { pace: 'tight', punchIns: true }, 'standard');
+  assert.deepEqual(clips.map(c => c.text), ['one two three four five six', 'seven eight']);
+  assert.ok(clips.every(c => !c.zoom));
+});

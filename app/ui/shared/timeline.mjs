@@ -14,8 +14,9 @@
 //                   at: { src: "A1", t: 45.2 }, dur: 5, trim?: 0, label, note?, fadeIn?, fadeOut?, volume?, fit?, motion?,
 //                   minDur?, sync?: { src: "A1", start: 19.27, duration: 286.6 }, style?: "full" | "pip" } ],
 //     zooms:    [ { id: "z1", at: { src, t }, dur: 2.5, to: 1.15, focus: [0.5, 0.42], style: "push" | "punch" } ],
-//     grade:    { look: "warm-cinema", strength: 0.8 },
+//     grade:    { look: "warm-cinema", strength: 0.5 },
 //     audio:    { preset: "dji-mic-2", lufs: -14, truePeak: -1 },
+//     captions?: { style: "pop" | "karaoke" },   (burned-in captions from the transcript; absent = off)
 //     notes?:   "what the agent did and why"
 //   }
 //
@@ -29,6 +30,8 @@
 // { in, out, inDur, outDur } (entrance/exit picked from ANIMS), `user: true` (made in the editor: may overlap
 // other elements on the "over" layer). `renderKey` is what the render on disk was made from (needsRender).
 
+import { defaultStyleFields, inspectHouseStyle } from './house-style.mjs';
+
 export const VERSION = 1;
 export const KINDS = ['graphic', 'title', 'lower-third', 'broll', 'screen', 'image'];
 export const LAYERS = ['full', 'over'];
@@ -38,6 +41,8 @@ export const ZOOM_STYLES = ['push', 'punch'];
 export const OVERLAY_STYLES = ['full', 'pip'];
 /** Entrance/exit styles for an element (`anim.in` / `anim.out`); "default" is the scene's own. */
 export const ANIMS = ['default', 'none', 'fade', 'rise', 'pop', 'slide', 'wipe'];
+/** Burned-in caption styles (`edit.captions.style`); see captions.mjs. */
+export const CAPTION_STYLES = ['pop', 'karaoke'];
 
 /** What a scene overlay's render is made from: re-render when it changes. */
 export function renderKey(o) {
@@ -58,8 +63,7 @@ export function emptyEdit({ title = '', fps = 30, width = 1920, height = 1080 } 
   return {
     version: VERSION, rev: 0, title, fps, width, height,
     sources: {}, clips: [], overlays: [], zooms: [],
-    grade: { look: 'warm-cinema', strength: 0.8 },
-    audio: { preset: 'dji-mic-2', lufs: -14, truePeak: -1 },
+    ...defaultStyleFields(),
   };
 }
 
@@ -194,6 +198,32 @@ export function pipCrop(edit, o, src) {
   return { x: at[0], y: at[1], q };
 }
 
+/** Logical 1920x1080 PiP circle bounding rect (matches export pipGeometry). */
+export function pipLogicalRect() {
+  const d = Math.round((1080 * PIP.d) / 2) * 2;
+  const m = Math.round((1080 * PIP.margin) / 2) * 2;
+  return { x: 1920 - d - m, y: 1080 - d - m, w: d, h: d };
+}
+
+/**
+ * Spatial context for rendering an overlay scene (shared by live preview and export):
+ * `{ face, pipRect }` where `face` is the active speaker's normalized face and `pipRect` is non-null if a PiP
+ * overlay is visible during this overlay's span.
+ */
+export function sceneContext(edit, o, lay = null) {
+  if (!edit) return { face: null, pipRect: null };
+  const src = o?.at?.src || Object.keys(edit.sources || {})[0];
+  const face = edit.sources?.[src]?.face || null;
+  let pipRect = null;
+  if (o && o.layer === 'over' && edit.clips?.length) {
+    const L0 = lay || layout(edit);
+    const ovs = resolveOverlays(edit, L0);
+    const me = ovs.find((x) => x.id === o.id);
+    if (me && ovs.some((x) => x.style === 'pip' && x.start < me.end && x.end > me.start)) pipRect = pipLogicalRect();
+  }
+  return { face, pipRect };
+}
+
 // ---- edits the window makes --------------------------------------------------------------------------------
 
 const bump = (edit) => { edit.rev = (edit.rev || 0) + 1; return edit; };
@@ -267,13 +297,27 @@ export function splitClip(edit, T) {
 
 /** Removes output range [a, b) from the A-roll (splitting clips at its edges), closing the gap. */
 export function removeRange(edit, a, b) {
-  if (!(b - a > 0.02)) return false;
-  splitClip(edit, a);
-  splitClip(edit, b);
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return false;
   const lay = layout(edit);
-  const gone = new Set(lay.clips.filter((c) => c.start >= a - 0.02 && c.end <= b + 0.02).map((c) => c.id));
-  if (!gone.size || gone.size === edit.clips.length) return false;
-  edit.clips = edit.clips.filter((c) => !gone.has(c.id));
+  a = Math.max(0, a);
+  b = Math.min(lay.duration, b);
+  if (b - a < 0.001) return false;
+  // Intersect once in output time. The blade's 40 ms edge guard would
+  // otherwise skip one-frame cuts and could leave a split after a failed edit.
+  const kept = [];
+  for (const [i, c] of lay.clips.entries()) {
+    const orig = edit.clips[i];
+    if (c.end <= a + 1e-7 || c.start >= b - 1e-7) {
+      kept.push(orig);
+      continue;
+    }
+    const left = r3(c.in + a - c.start);
+    const right = r3(c.in + b - c.start);
+    if (left > c.in) kept.push({ ...orig, out: left });
+    if (right < c.out) kept.push({ ...orig, id: left > c.in ? freshClipId(edit) : c.id, in: right });
+  }
+  if (!kept.length) return false;
+  edit.clips = kept;
   bump(edit);
   return true;
 }
@@ -381,6 +425,30 @@ export function fixSlivers(edit, { only, maxDur = {}, grow = false } = {}) {
   return done;
 }
 
+/**
+ * Push zooms stay zoomed in until their end, so ending mid-clip snaps instantaneously back to 1.0x.
+ * Snaps any `push` zoom whose end sits within `SLIVER` (0.6 s) of a cut (or video end) onto that cut.
+ */
+export function fixPushZooms(edit, { only } = {}) {
+  const lay = layout(edit), cuts = [...cutTimes(lay), lay.duration];
+  const half = 0.5 / (edit.fps || 30);
+  const done = [];
+  for (const z of resolveZooms(edit, lay)) {
+    if ((z.style || 'push') !== 'push') continue;
+    if (only && !only.includes(z.id)) continue;
+    const near = cuts.find((t) => Math.abs(t - z.end) > half && Math.abs(t - z.end) < SLIVER && t - z.start >= 0.5);
+    if (near == null) continue;
+    const raw = (edit.zooms || []).find((k) => k.id === z.id);
+    if (!raw) continue;
+    const prev = raw.dur;
+    raw.dur = r3(near - z.start);
+    if (check(edit).errors.some((e) => e.includes(z.id))) { raw.dur = prev; continue; }
+    done.push({ id: z.id, gap: r3(near - z.end), to: r3(near) });
+  }
+  if (done.length) bump(edit);
+  return done;
+}
+
 // ---- checks -------------------------------------------------------------------------------------------------
 
 /**
@@ -406,6 +474,7 @@ export function check(edit, { files } = {}) {
     if (!(s.duration > 0)) E(`source ${k} has no duration`);
   }
   if (!(edit.clips || []).length) E('no clips: the A-roll is empty (run `cdedit cut apply`)');
+  if (edit.captions != null && !CAPTION_STYLES.includes(edit.captions?.style)) E(`captions.style must be one of ${CAPTION_STYLES.join(', ')} (cdedit captions on --style …)`);
   for (const c of edit.clips || []) {
     uniq(c.id, 'clip');
     const s = sources[c.src];
@@ -484,9 +553,30 @@ export function check(edit, { files } = {}) {
     if (z.focus && !(Array.isArray(z.focus) && z.focus.length === 2 && z.focus.every((v) => v >= 0 && v <= 1))) E(`zoom ${z.id}: focus must be [x, y] between 0 and 1`);
   }
   for (let i = 1; i < zs.length; i++) if (zs[i].start < zs[i - 1].end - EPS) E(`zooms ${zs[i - 1].id} and ${zs[i].id} overlap`);
+  const cutsAll = [...cutTimes(lay), lay.duration];
   for (const z of zs) {
     const full = ovs.find((o) => o.layer === 'full' && o.start < z.end && o.end > z.start);
     if (full && full.start <= z.start && full.end >= z.end) W(`zoom ${z.id} is completely hidden under ${full.id}`);
+    // A `push` zoom stays zoomed in at its end; unless it ends on a cut, video end, or under a full-frame overlay,
+    // the picture snaps instantly from `to` back to 1.0x.
+    if ((z.style || 'push') === 'push') {
+      const endsOnCut = cutsAll.some((t) => Math.abs(t - z.end) <= 0.15);
+      const coveredAtEnd = ovs.some((o) => o.layer === 'full' && z.end >= o.start - 0.1 && z.end <= o.end + 0.1);
+      if (!endsOnCut && !coveredAtEnd) {
+        W(`zoom ${z.id} (push to ${z.to}) ends mid-clip at ${z.end.toFixed(2)}s, so the frame will snap back to 1.0x: extend it onto a cut or use --style punch`);
+      }
+    }
+  }
+  const style = inspectHouseStyle(edit);
+  for (const err of style.invalid) E(`style: ${err}`);
+  for (const d of style.unrecorded) {
+    E(`house style drift: ${d.path} is ${JSON.stringify(d.actual)} (house: ${JSON.stringify(d.house)}) without an explicit override; reset with \`cdedit style reset\` or record it with \`cdedit set ${d.path}=${JSON.stringify(d.actual)} --override --reason "..."\``);
+  }
+  for (const d of style.deviations) {
+    if (d.overridden) W(`house style override: ${d.path} = ${JSON.stringify(d.actual)} (house: ${JSON.stringify(d.house)}) — "${d.reason}"`);
+  }
+  for (const s of style.staleOverrides) {
+    W(`stale style override for ${s.path}: run \`cdedit style reset\` or clean up styleOverrides`);
   }
   return { errors, warnings };
 }

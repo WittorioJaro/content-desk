@@ -1,0 +1,176 @@
+<!doctype html>
+<!-- Growth curve: a thin cream SVG line draws left to right across data points; the final point ignites into a
+     glowing orange hub and the hero end value lands beside it. For growth, trend over time, retention or savings.
+     GSAP block (pure timeline, exit anchored to duration).
+     props: { points: [12, 18, 25, 42, 68, 94], value: "94%", label?: "hours saved", peakAt?: 1.7 } -->
+<html>
+<head>
+<meta charset="utf-8">
+<script type="application/json" id="cd-meta">{
+  "duration": 4.8,
+  "layer": "full",
+  "kind": "graphic",
+  "label": "growth curve",
+  "category": "metric",
+  "family": "line-chart",
+  "motion": "draw-line",
+  "tags": ["growth", "chart", "trend", "line", "trajectory", "over-time", "sparkline", "progress", "metrics"],
+  "intents": ["growth over time", "upward or downward trajectory", "trend line with final stat", "compounding results"],
+  "defaults": {
+    "points": [12, 18, 26, 44, 69, 94],
+    "value": "94%",
+    "label": "hours saved",
+    "peakAt": 1.7
+  },
+  "propsSchema": {
+    "points": { "type": "array", "description": "4-10 numeric data points" },
+    "value": { "type": "string", "description": "hero final value (e.g. '94%', '$4.2k')" },
+    "label": { "type": "string", "description": "optional 1-3 word label" },
+    "peakAt": { "type": "number", "description": "seconds when final orange hub & value land" }
+  }
+}</script>
+<style>
+  body {
+    background:
+      radial-gradient(ellipse 60% 70% at 85% 0%, rgba(255, 122, 60, 0.21), transparent 70%),
+      radial-gradient(ellipse 120% 100% at 50% 50%, transparent 40%, rgba(11, 10, 9, 0.85) 100%),
+      var(--ink);
+    position: relative;
+  }
+  #stage {
+    position: absolute;
+    inset: 0;
+  }
+  svg {
+    position: absolute;
+    inset: 0;
+    width: 1920px;
+    height: 1080px;
+    overflow: visible;
+  }
+  .hero {
+    position: absolute;
+    left: 220px;
+    top: 190px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  .hero-val {
+    font-size: 172px;
+    font-weight: 800;
+    line-height: 0.9;
+    letter-spacing: -0.06em;
+    color: var(--orange);
+    font-variant-numeric: tabular-nums;
+  }
+  .hero-label {
+    font-size: 42px;
+    font-weight: 600;
+    letter-spacing: -0.02em;
+    color: rgba(239, 233, 225, 0.72);
+  }
+
+  body{background:radial-gradient(ellipse at 75% -30%,#3b342e,transparent 65%),linear-gradient(150deg,#111417,#151618 55%,#0b0d0f)}
+.hero-val{font-weight:600;font-variant-numeric:tabular-nums;letter-spacing:-.075em}.hero-label{font:28px "Fira Mono";letter-spacing:.09em;text-transform:uppercase}#stage{background:repeating-linear-gradient(90deg,transparent 0 159px,#fff1 159px 160px);mask-image:linear-gradient(to bottom,transparent,#000 17%,#000 85%,transparent)}
+</style>
+</head>
+<body>
+  <div id="stage">
+    <svg id="chart" viewBox="0 0 1920 1080">
+      <defs>
+        <linearGradient id="areaGrad" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="#ff7a3c" stop-opacity="0.22"/>
+          <stop offset="100%" stop-color="#ff7a3c" stop-opacity="0"/>
+        </linearGradient>
+        <radialGradient id="hubGlow">
+          <stop offset="0%" stop-color="#ff9a5c" stop-opacity="0.72"/>
+          <stop offset="100%" stop-color="#ff7a3c" stop-opacity="0"/>
+        </radialGradient>
+      </defs>
+      <line id="axis" x1="220" y1="840" x2="1680" y2="840" stroke="rgba(239,233,225,0.14)" stroke-width="2"/>
+      <path id="area" fill="url(#areaGrad)" opacity="0"/>
+      <path id="curve" fill="none" stroke="#efe9e1" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+      <g id="dots"></g>
+      <circle id="glow" r="76" fill="url(#hubGlow)" opacity="0"/>
+      <circle id="hubRing" r="24" fill="#0f0f0f" stroke="#ff7a3c" stroke-width="4" opacity="0"/>
+      <circle id="hubCore" r="9" fill="#ff9a5c" opacity="0"/>
+    </svg>
+    <div class="hero" id="hero">
+      <div class="hero-val" id="val"></div>
+      <div class="hero-label" id="lbl"></div>
+    </div>
+  </div>
+  <script>
+    const p = window.__cdProps || {};
+    const D = window.__cdMeta.duration;
+    const ptsRaw = (Array.isArray(p.points) && p.points.length >= 2 ? p.points : [12, 18, 26, 44, 69, 94]).map(Number).filter(Number.isFinite);
+    const pts = ptsRaw.length >= 2 ? ptsRaw.slice(0, 12) : [10, 35, 65, 95];
+    const minV = Math.min(...pts), maxV = Math.max(...pts);
+    const span = Math.max(1e-6, maxV - minV);
+    const x0 = 240, x1 = 1650, yBot = 800, yTop = 340;
+    const coords = pts.map((v, i) => ({
+      x: x0 + ((x1 - x0) * i) / (pts.length - 1),
+      y: yBot - ((v - minV) / span) * (yBot - yTop),
+    }));
+
+    // Smooth quadratic path through midpoints.
+    let d = `M ${coords[0].x.toFixed(1)} ${coords[0].y.toFixed(1)}`;
+    for (let i = 1; i < coords.length - 1; i++) {
+      const mx = (coords[i].x + coords[i + 1].x) / 2;
+      const my = (coords[i].y + coords[i + 1].y) / 2;
+      d += ` Q ${coords[i].x.toFixed(1)} ${coords[i].y.toFixed(1)}, ${mx.toFixed(1)} ${my.toFixed(1)}`;
+    }
+    const last = coords[coords.length - 1];
+    d += ` L ${last.x.toFixed(1)} ${last.y.toFixed(1)}`;
+
+    const curve = document.getElementById('curve');
+    curve.setAttribute('d', d);
+    const area = document.getElementById('area');
+    area.setAttribute('d', `${d} L ${last.x.toFixed(1)} 840 L ${coords[0].x.toFixed(1)} 840 Z`);
+    const len = curve.getTotalLength();
+    curve.style.strokeDasharray = `${len}`;
+    curve.style.strokeDashoffset = `${len}`;
+
+    const dotsGroup = document.getElementById('dots');
+    const dotEls = coords.slice(0, -1).map((c) => {
+      const el = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+      el.setAttribute('cx', c.x.toFixed(1));
+      el.setAttribute('cy', c.y.toFixed(1));
+      el.setAttribute('r', '7');
+      el.setAttribute('fill', '#efe9e1');
+      el.setAttribute('opacity', '0');
+      dotsGroup.append(el);
+      return el;
+    });
+
+    for (const id of ['glow', 'hubRing', 'hubCore']) {
+      const el = document.getElementById(id);
+      el.setAttribute('cx', last.x.toFixed(1));
+      el.setAttribute('cy', last.y.toFixed(1));
+    }
+    document.getElementById('val').textContent = String(p.value ?? `${pts[pts.length - 1]}`);
+    const lblEl = document.getElementById('lbl');
+    if (p.label) lblEl.textContent = String(p.label);
+    else lblEl.style.display = 'none';
+
+    const peakAt = Math.min(Math.max(0.9, Number(p.peakAt ?? 1.7)), Math.max(1.2, D - 1.6));
+    const drawDur = Math.max(0.7, peakAt - 0.25);
+
+    const tl = gsap.timeline({ paused: true });
+    tl.fromTo('#axis', { opacity: 0 }, { opacity: 1, duration: 0.35, ease: 'power2.out' }, 0.1);
+    tl.to(curve, { strokeDashoffset: 0, duration: drawDur, ease: 'power3.inOut' }, 0.22);
+    tl.to(area, { opacity: 1, duration: drawDur * 0.8, ease: 'power2.out' }, 0.45);
+    dotEls.forEach((el, i) => {
+      const tDot = 0.25 + (drawDur * i) / Math.max(1, coords.length - 1);
+      tl.fromTo(el, { opacity: 0, scale: 0.94, transformOrigin: 'center' }, { opacity: 0.65, scale: 1, duration: 0.3, ease: 'power4.out' }, tDot);
+    });
+    tl.fromTo('#glow', { opacity: 0, scale: 0.94, transformOrigin: 'center' }, { opacity: 1, scale: 1, duration: 0.55, ease: 'power4.out' }, peakAt - 0.08);
+    tl.fromTo('#hubRing', { opacity: 0, scale: 0.94, transformOrigin: 'center' }, { opacity: 1, scale: 1, duration: 0.48, ease: 'power4.out' }, peakAt - 0.05);
+    tl.fromTo('#hubCore', { opacity: 0, scale: 0.94, transformOrigin: 'center' }, { opacity: 1, scale: 1, duration: 0.35, ease: 'power4.out' }, peakAt);
+    tl.fromTo('#hero', { opacity: 0, y: 34 }, { opacity: 1, y: 0, duration: 0.72, ease: 'power4.out' }, peakAt - 0.12);
+    tl.to('#stage', { opacity: 0, duration: 0.28, ease: 'power2.out' }, Math.max(peakAt + 1.2, D - 0.32));
+    window.__timelines = { main: tl };
+  </script>
+</body>
+</html>

@@ -219,9 +219,16 @@ export async function frameRecording(dir, kit, { W = 3840, H = 2160, push = 0.04
   const out = path.join(dir, 'framed.mp4');
   const D = pr.duration;
   const bg = kit.backgroundLoop;
-  const z = `1+${push}*t/${D.toFixed(3)}`;
+  const totalFrames = Math.max(1, Math.round(D * fps));
+  // Sub-pixel cubic perspective zoom avoids 2 px integer scale quantization jitter on crisp UI text.
+  const pre = `st(0,1+${push}*clip(in/${totalFrames},0,1));`;
+  const px0 = `'${pre}W/2-W/ld(0)/2'`, py0 = `'${pre}H/2-H/ld(0)/2'`;
+  const px1 = `'${pre}W/2+W/ld(0)/2'`, py1 = `'${pre}H/2+H/ld(0)/2'`;
+  const pushFilter = push > 0
+    ? `format=yuv444p10le,perspective=x0=${px0}:y0=${py0}:x1=${px1}:y1=${py0}:x2=${px0}:y2=${py1}:x3=${px1}:y3=${py1}:interpolation=cubic:sense=source:eval=frame,format=yuv420p`
+    : 'format=yuv420p';
   await must(FFMPEG(), ['-hide_banner', '-v', 'error', '-y',
-    '-stream_loop', '-1', '-i', bg, '-i', rec, '-loop', '1', '-i', maskFile, '-loop', '1', '-i', frameFile, '-loop', '1', '-i', borderFile,
+    ...(fs.existsSync(bg) ? ['-stream_loop', '-1', '-i', bg] : ['-f', 'lavfi', '-i', `color=c=0x202428:s=${W}x${H}:r=${fps}:d=${D}`]), '-i', rec, '-loop', '1', '-i', maskFile, '-loop', '1', '-i', frameFile, '-loop', '1', '-i', borderFile,
     '-filter_complex', [
       `[0:v]fps=${fps},scale=${W}:${H},trim=duration=${D.toFixed(3)},setpts=PTS-STARTPTS,format=yuv420p,colorchannelmixer=rr=.7:gg=.7:bb=.7[bg]`,
       `[1:v]fps=${fps},scale=${bw}:${bh}:flags=lanczos,format=rgba[rv]`,
@@ -230,7 +237,7 @@ export async function frameRecording(dir, kit, { W = 3840, H = 2160, push = 0.04
       `[rm][4:v]overlay=0:0:format=auto[rb]`,
       `[3:v]format=rgba[fr]`,
       `[bg][fr]overlay=(W-w)/2:(H-h)/2+${Math.round(12 * s)}[b1]`,
-      `[b1][rb]overlay=(W-w)/2:(H-h)/2:shortest=1,scale=w='trunc(iw*(${z})/2)*2':h='trunc(ih*(${z})/2)*2':eval=frame,crop=${W}:${H},format=yuv420p[out]`,
+      `[b1][rb]overlay=(W-w)/2:(H-h)/2:shortest=1,${pushFilter}[out]`,
     ].join(';'),
     '-map', '[out]', '-t', D.toFixed(3), '-c:v', 'h264_videotoolbox', '-b:v', W >= 3000 ? '40M' : '16M', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709', out]);
   for (const f2 of [maskFile, frameFile, borderFile]) fs.rmSync(f2, { force: true });

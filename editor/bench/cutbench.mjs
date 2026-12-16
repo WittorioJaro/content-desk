@@ -92,15 +92,19 @@ const jobs = projects.map(async (proj) => {
 });
 const results = (await Promise.all(jobs)).flat();
 const pct = (x) => `${(x * 100).toFixed(1)}%`.padStart(6);
-console.log(`\n${'project'.padEnd(18)} run  precision  recall   extra(3+)  missing(3+)  time   cost`);
+console.log(`\n${'project'.padEnd(18)} run  score   precision  recall   extra(3+)  missing(3+)  edges  time   cost`);
 for (const r of results) {
   if (r.error) { console.log(`${r.name.padEnd(18)} ${r.n}    ERROR ${r.error}`); continue; }
-  console.log(`${r.name.padEnd(18)} ${String(r.n).padEnd(4)} ${pct(r.precision)}    ${pct(r.recall)}  ${String(r.keptExtraWords).padStart(4)} (${r.keptExtraRuns})  ${String(r.cutMissingWords).padStart(5)} (${r.cutMissingRuns})   ${r.seconds ?? '-'}s  ${r.cost != null ? '$' + r.cost.toFixed(2) : '-'}`);
+  const edges = r.audit ? `${r.audit.clippedEdges}/${r.audit.stutterClips}/${r.audit.doubledPhrases}` : '-';
+  console.log(`${r.name.padEnd(18)} ${String(r.n).padEnd(4)} ${r.compositeScore != null ? pct(r.compositeScore) : '   -  '}  ${pct(r.precision)}    ${pct(r.recall)}  ${String(r.keptExtraWords).padStart(4)} (${r.keptExtraRuns})  ${String(r.cutMissingWords).padStart(5)} (${r.cutMissingRuns})  ${edges.padStart(5)}  ${r.seconds ?? '-'}s  ${r.cost != null ? '$' + r.cost.toFixed(2) : '-'}`);
 }
 const ok = results.filter((r) => !r.error);
 if (ok.length > 1) {
   const sum = (k) => ok.reduce((a, r) => a + r[k], 0);
   const P = sum('both') / sum('oursKept'), R = sum('both') / sum('refKept');
-  console.log(`${'ALL (word-pooled)'.padEnd(18)}      ${pct(P)}    ${pct(R)}  ${String(sum('keptExtraWords')).padStart(4)} (${sum('keptExtraRuns')})  ${String(sum('cutMissingWords')).padStart(5)} (${sum('cutMissingRuns')})`);
+  const f1 = P + R > 0 ? (2 * P * R) / (P + R) : 0;
+  const watch = Math.max(0, 1 - sum('keptExtraWords') / Math.max(20, sum('refKept')) - sum('keptExtraRuns') * 0.015);
+  const comp = Math.sqrt(Math.max(0, f1 * watch));
+  console.log(`${'ALL (word-pooled)'.padEnd(18)}      ${pct(comp)}  ${pct(P)}    ${pct(R)}  ${String(sum('keptExtraWords')).padStart(4)} (${sum('keptExtraRuns')})  ${String(sum('cutMissingWords')).padStart(5)} (${sum('cutMissingRuns')})`);
 }
 fs.writeFileSync(path.join(process.cwd(), `cutbench-${label}.json`), JSON.stringify(results, null, 2));

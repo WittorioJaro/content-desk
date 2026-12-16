@@ -3,13 +3,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { readJSON, writeJSON, round3 } from './util.mjs';
-import { audio16k } from './transcribe.mjs';
+import { audio16k, whisper } from './transcribe.mjs';
 import { readWav16k } from './refalign.mjs';
 import { detectSnaps } from './snaps.mjs';
+import { refineWordBoundaries, ctcAlignWords, recoverTranscriptHoles } from './align.mjs';
 
 const FRAME = 0.01; // 10 ms
-/** Bump when phrases or flags change, so cached analyses are made again (2: snaps found in the audio). */
-export const ANALYSIS_VERSION = 2;
+/** Bump when phrases or flags change, so cached analyses are made again (3: attempt spans, click scoring, gap sound, rephrase hints). */
+export const ANALYSIS_VERSION = 3;
 
 /** dB per 10 ms frame of a 16 kHz mono s16 WAV. */
 export function envelopeFromWav(wavFile) {
@@ -89,6 +90,8 @@ function tighten(mask, s, e) {
 }
 
 const norm = (w) => w.toLowerCase().replace(/[^\p{L}\p{N}']/gu, '');
+const STOPWORDS = new Set(['the', 'and', 'that', 'this', 'with', 'from', 'have', 'just', 'like', 'they', 'them', 'then', 'what', 'when', 'where', 'which', 'will', 'would', 'could', 'should', 'about', 'into', 'your', 'youre', 'thats', 'there', 'their', 'here', 'been', 'were', 'also', 'some', 'more', 'very', 'really', 'actually', 'basically', 'going', 'gonna', 'want', 'make', 'thing', 'things', 'know', 'think', 'yeah', 'okay']);
+const contentWords = (ws) => ws.filter((w) => w.length >= 4 && !STOPWORDS.has(w));
 
 /** How alike the openings of two phrases are (0..1): shared words among the first few. */
 function openingOverlap(a, b, n = 5) {
@@ -99,6 +102,35 @@ function openingOverlap(a, b, n = 5) {
   const setY = new Set(y);
   const shared = x.filter((w) => setY.has(w)).length;
   return Math.max(same / Math.min(x.length, y.length), 0.8 * shared / Math.max(x.length, y.length));
+}
+
+/** Content-word overlap (0..1) for spotting rephrased retakes whose openings don't match literally. */
+function contentOverlap(a, b) {
+  const ca = new Set(contentWords(a)), cb = new Set(contentWords(b));
+  if (ca.size < 3 || cb.size < 3) return { ratio: 0, shared: 0 };
+  let shared = 0;
+  for (const w of ca) if (cb.has(w)) shared++;
+  return { ratio: shared / Math.min(ca.size, cb.size), shared };
+}
+
+/** Speaking-level sound inside [a, b] outside any snap click (±60 ms). Returns null if quiet. */
+export function gapSpeech(mask, a, b, snaps = []) {
+  if (b - a < 0.4) return null;
+  const fa = Math.max(0, Math.ceil((a + 0.06) / FRAME));
+  const fb = Math.min(mask.length - 1, Math.floor((b - 0.06) / FRAME));
+  if (fb <= fa) return null;
+  let active = 0, first = -1, last = -1;
+  for (let f = fa; f <= fb; f++) {
+    if (!mask[f]) continue;
+    const t = f * FRAME;
+    if (snaps.some((x) => Math.abs(x.t - t) <= 0.06)) continue;
+    active++;
+    if (first < 0) first = f;
+    last = f;
+  }
+  const activeSeconds = round3(active * FRAME);
+  if (activeSeconds < 0.12) return null;
+  return { from: round3(first * FRAME), to: round3((last + 1) * FRAME), activeSeconds };
 }
 
 /**
@@ -113,10 +145,13 @@ function openingOverlap(a, b, n = 5) {
 export function phrases(transcript, db, { splitGap = 0.3, sentenceGap = 0.1, maxLen = 20, snaps: found = [] } = {}) {
   const { mask } = speechMask(db);
   const snaps = mergeSnaps(transcript.snaps || [], found, transcript.dismissedSnaps);
+  // Refine word bounds with wider adaptive envelope alignment for words not already CTC-aligned.
+  const refined = refineWordBoundaries(transcript.words, db, mask, FRAME);
   const ws = [];
-  for (const w of transcript.words) {
-    const t = tighten(mask, w.s, w.e);
-    ws.push({ ...w, s0: w.s, e0: w.e, s: t ? round3(t[0]) : w.s, e: t ? round3(t[1]) : w.e, silent: !t, n: norm(w.w) });
+  for (let i = 0; i < transcript.words.length; i++) {
+    const w = transcript.words[i], r = refined[i];
+    const t = w.aligned ? [w.s, w.e] : (tighten(mask, r.s, r.e) || [r.s, r.e]);
+    ws.push({ ...w, s0: w.s, e0: w.e, s: round3(t[0]), e: round3(t[1]), silent: !w.aligned && !tighten(mask, r.s, r.e), n: norm(w.w) });
   }
   // Where a speaker restarts mid-flow ("so most people tell you to start so most people tell you to scratch"):
   // a 3-word run that comes again within the next 14 words starts a new phrase where the redo begins.
@@ -175,21 +210,61 @@ export function phrases(transcript, db, { splitGap = 0.3, sentenceGap = 0.1, max
   });
   out.forEach((p, i) => {
     const flags = [];
-    // Up to 4 phrases ahead. Measured against the speaker's own edits, matches further away are mostly a new point
-    // that happens to start the same way ("and we can…"), so they'd be wrong flags half the time.
+    // Up to 4 phrases ahead for literal opening restarts.
+    let hasRestart = false;
     for (let j = i + 1; j < Math.min(out.length, i + 5); j++) {
-      if (openingOverlap(p.norm, out[j].norm) >= 0.6) { flags.push(`restart:${out[j].id}`); break; }
+      if (openingOverlap(p.norm, out[j].norm) >= 0.6) { flags.push(`restart:${out[j].id}`); hasRestart = true; break; }
     }
     const next = out[i + 1];
     // After the middle of its last word, up to the middle of the next phrase's first word.
     const lw = p.words[p.words.length - 1], nw = next?.words[0];
     const after = snaps.filter((x) => x.t > (lw.s + lw.e) / 2 && (!nw || x.t <= (nw.s + nw.e) / 2));
-    if (after.some((x) => x.sure)) flags.push('snap');
-    else if (after.length) flags.push('click');
-    if (after.length) p.snapAt = after[0].t;
+    if (after.some((x) => x.sure)) {
+      flags.push('snap');
+    } else if (after.length) {
+      // Auto-classify a click: if words before it repeat right after it, it's almost certainly a quick snap.
+      const beforeWords = [...(out[i - 1]?.norm || []).slice(-4), ...p.norm.slice(-6)];
+      const afterWords = [...(out[i + 1]?.norm || []).slice(0, 8), ...(out[i + 2]?.norm || []).slice(0, 5)];
+      const beforeSet = new Set(contentWords(beforeWords));
+      const repeated = afterWords.filter((w) => beforeSet.has(w)).length;
+      const openSim = next ? openingOverlap(p.norm, next.norm) : 0;
+      flags.push(repeated >= 2 || openSim >= 0.45 ? 'click:retake' : 'click');
+    }
+    if (after.length) {
+      p.snapAt = after[0].t;
+      p.snaps = after.map((x) => ({ t: x.t, sure: !!x.sure }));
+    }
+    // Rephrased retake hint: if a later phrase (up to 6 ahead) shares ≥ 50% of content words (≥ 3 words) and
+    // there's a snap or a pause ≥ 1.8 s in between, flag it so rephrased full-passage retakes stand out.
+    if (!hasRestart) {
+      for (let j = i + 1; j < Math.min(out.length, i + 7); j++) {
+        const separated = after.length > 0 || out.slice(i + 1, j + 1).some((k) => k.pauseBefore >= 1.8);
+        if (!separated) continue;
+        const ov = contentOverlap(p.norm, out[j].norm);
+        if (ov.shared >= 3 && ov.ratio >= 0.5) { flags.push(`rephrase:${out[j].id}`); break; }
+      }
+    }
+    // Unexplained speaking-level sound in the pause before this phrase (catches untranscribed false starts/mumbles).
+    if (i > 0) {
+      const gs = gapSpeech(mask, out[i - 1].end, p.start, snaps);
+      if (gs) { p.gapSound = gs; flags.push('gapSound'); }
+    }
     if (p.confidence != null && p.confidence < 0.45) flags.push('unsure');
     if (p.norm.length < 3 && next && next.start - p.end > 0.8) flags.push('short');
     p.flags = flags;
+  });
+  // For every snap (or click:retake), trace back to where the failed attempt likely began so cuts.md shows the span.
+  out.forEach((p, i) => {
+    if (!p.flags.includes('snap') && !p.flags.includes('click:retake')) return;
+    let startIdx = i;
+    for (let k = i - 1; k >= Math.max(0, i - 5); k--) {
+      const curP = out[k + 1], prevP = out[k];
+      if (prevP.flags.includes('snap')) break;
+      if (curP.pauseBefore >= 1.8) break;
+      if (/[.?!]["')\]]?$/.test(prevP.text) && curP.pauseBefore >= 0.5) break;
+      startIdx = k;
+    }
+    if (startIdx < i) p.attemptFrom = out[startIdx].id;
   });
   return out.map(({ norm: _n, ...p }) => ({ ...p, words: p.words.map(({ w, s, e, p: pr }) => ({ w, s, e, p: pr })) }));
 }
@@ -212,7 +287,7 @@ export function mergeSnaps(recorded, found, dismissed = []) {
 }
 
 /** Edit/analysis/<src>.json: envelope stats + phrases. Cached; the envelope itself is kept as a binary file. */
-export async function analyzeSource(P, src, source, transcript, { force = false } = {}) {
+export async function analyzeSource(P, src, source, transcript, { force = false, align = true, recoverHoles = true, log } = {}) {
   const out = path.join(P.analysis, `${src}.json`), envFile = path.join(P.analysis, `${src}.env.f32`);
   const trFile = path.join(P.transcripts, `${src}.json`);
   if (!force && fs.existsSync(out) && fs.existsSync(envFile)) {
@@ -228,8 +303,34 @@ export async function analyzeSource(P, src, source, transcript, { force = false 
   let speech = 0; for (const v of sm.mask) speech += v;
   const found = detectSnaps(readWav16k(wav)).map(({ t, sure }) => ({ t, sure }));
   const snaps = mergeSnaps(transcript.snaps || [], found, transcript.dismissedSnaps);
-  const ph = phrases(transcript, db, { snaps });
-  const res = { version: ANALYSIS_VERSION, src, frame: FRAME, floorDb: round3(sm.floor), thresholdDb: round3(sm.threshold), speechSeconds: round3(speech * FRAME), snaps, phrases: ph };
+  let tr = transcript;
+  let recoveredCount = 0;
+  if (recoverHoles && !tr.holesRecovered && tr.words?.length) {
+    const hr = await recoverTranscriptHoles(wav, tr.words, sm.mask, source.duration, snaps, {
+      workDir: P.work, src, language: tr.language || undefined, whisperFn: whisper, log,
+    });
+    recoveredCount = hr.recovered;
+    if (recoveredCount > 0) {
+      tr = { ...tr, words: hr.words, holesRecovered: true };
+      if (fs.existsSync(trFile)) writeJSON(trFile, tr);
+    }
+  }
+  let alignInfo = { words: tr.words, alignedCount: 0, model: null };
+  if (align && tr.words?.length) {
+    alignInfo = await ctcAlignWords(wav, tr.words, {
+      language: tr.language || 'en',
+      cacheFile: path.join(P.analysis, `${src}.ctc.json`),
+      force,
+      log,
+    });
+    if (alignInfo.alignedCount > 0) tr = { ...tr, words: alignInfo.words };
+  }
+  const ph = phrases(tr, db, { snaps });
+  const res = {
+    version: ANALYSIS_VERSION, src, frame: FRAME, floorDb: round3(sm.floor), thresholdDb: round3(sm.threshold),
+    speechSeconds: round3(speech * FRAME), alignedWords: alignInfo.alignedCount, alignModel: alignInfo.model,
+    recoveredWords: recoveredCount, snaps, phrases: ph,
+  };
   writeJSON(out, res);
   return { ...res, db };
 }

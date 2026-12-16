@@ -1,0 +1,152 @@
+<!doctype html>
+<!-- Funnel: 3-4 tapering conversion stages arriving top-to-bottom on beat; upper stages sit in calm hairline glass
+     while only the final outcome stage lights up orange. For conversion, drop-off, filtering or lead pipelines.
+     GSAP block (pure timeline, exit anchored to duration).
+     props: { stages: [{ label: "visitors", value: "1,200" }, { label: "leads", value: "180" }, { label: "booked", value: "24" }, { label: "closed", value: "6" }], beats?: [0.25, 0.75, 1.25, 1.75] } -->
+<html>
+<head>
+<meta charset="utf-8">
+<script type="application/json" id="cd-meta">{
+  "duration": 5.2,
+  "layer": "full",
+  "kind": "graphic",
+  "label": "funnel",
+  "category": "metric",
+  "family": "funnel-drop",
+  "motion": "funnel-narrow",
+  "tags": ["funnel", "conversion", "drop-off", "pipeline", "leads", "filtering", "stages", "narrowing", "metrics"],
+  "intents": ["conversion funnel", "filtering down from many to few", "lead qualification drop-off", "sales or hiring pipeline"],
+  "defaults": {
+    "stages": [
+      { "label": "visitors", "value": "1,200" },
+      { "label": "leads", "value": "180" },
+      { "label": "booked", "value": "24" },
+      { "label": "closed", "value": "6" }
+    ]
+  },
+  "propsSchema": {
+    "stages": { "type": "array", "description": "3-4 stages [{ label, value }]" },
+    "beats": { "type": "array", "description": "optional seconds when each stage enters" },
+    "highlightIndex": { "type": "number", "description": "stage index to highlight orange (default: last)" }
+  }
+}</script>
+<style>
+  body {
+    background:
+      radial-gradient(ellipse 60% 70% at 85% 0%, rgba(255, 122, 60, 0.20), transparent 70%),
+      radial-gradient(ellipse 120% 100% at 50% 50%, transparent 40%, rgba(11, 10, 9, 0.85) 100%),
+      var(--ink);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .stage {
+    width: 1280px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 24px;
+  }
+  .tier {
+    position: relative;
+    height: 126px;
+    border-radius: 22px;
+    border: 1px solid rgba(239, 233, 225, 0.11);
+    background: linear-gradient(135deg, rgba(255, 255, 255, 0.04), rgba(255, 255, 255, 0.01)), rgba(15, 15, 15, 0.86);
+    box-shadow: 0 18px 54px rgba(0, 0, 0, 0.5);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 48px;
+    overflow: hidden;
+  }
+  .tier.focus {
+    border-color: rgba(255, 122, 60, 0.52);
+    background:
+      radial-gradient(110% 160% at 0% 0%, rgba(255, 122, 60, 0.16), transparent 62%),
+      rgba(15, 15, 15, 0.9);
+    box-shadow: 0 20px 60px rgba(0, 0, 0, 0.55), 0 0 76px rgba(255, 122, 60, 0.26);
+  }
+  .tier-label {
+    font-size: 40px;
+    font-weight: 600;
+    letter-spacing: -0.025em;
+    color: rgba(239, 233, 225, 0.72);
+    white-space: nowrap;
+  }
+  .tier.focus .tier-label {
+    color: var(--cream);
+    font-weight: 700;
+  }
+  .tier-val {
+    font-family: "Fira Mono", monospace;
+    font-size: 48px;
+    font-weight: 500;
+    letter-spacing: -0.02em;
+    color: var(--cream);
+    font-variant-numeric: tabular-nums;
+  }
+  .tier.focus .tier-val {
+    font-family: "Rubik", sans-serif;
+    font-size: 56px;
+    font-weight: 800;
+    color: var(--orange);
+    letter-spacing: -0.04em;
+  }
+
+  body{background:radial-gradient(ellipse at 75% -30%,#3b342e,transparent 65%),linear-gradient(150deg,#111417,#151618 55%,#0b0d0f)}
+.stage{gap:12px}.tier{border-radius:3px;background:linear-gradient(100deg,#474f54,#24292e);border:0;border-left:5px solid #adbabe}.tier.focus{box-shadow:none;background:#ff8848}.tier.focus :is(.tier-label,.tier-val){color:#201910}.tier-val{letter-spacing:-.04em}
+</style>
+</head>
+<body>
+  <div class="stage" id="root"></div>
+  <script>
+    const p = window.__cdProps || {};
+    const D = window.__cdMeta.duration;
+    const raw = Array.isArray(p.stages) && p.stages.length ? p.stages.slice(0, 4) : [
+      { label: 'visitors', value: '1,200' },
+      { label: 'leads', value: '180' },
+      { label: 'booked', value: '24' },
+      { label: 'closed', value: '6' },
+    ];
+    const focusIdx = Number.isInteger(p.highlightIndex) ? Math.max(0, Math.min(raw.length - 1, p.highlightIndex)) : raw.length - 1;
+    const widths = raw.length === 3 ? [1180, 860, 560] : raw.length === 2 ? [1120, 680] : [1240, 990, 760, 540];
+    const root = document.getElementById('root');
+    const tiers = raw.map((st, i) => {
+      const el = document.createElement('div');
+      el.className = 'tier' + (i === focusIdx ? ' focus' : '');
+      el.style.width = `${widths[i] || 540}px`;
+      const lbl = document.createElement('div');
+      lbl.className = 'tier-label';
+      lbl.textContent = String(st.label || '');
+      const val = document.createElement('div');
+      val.className = 'tier-val';
+      val.textContent = String(st.value ?? '');
+      el.append(lbl, val);
+      root.append(el);
+      return el;
+    });
+
+    const beats = Array.isArray(p.beats) && p.beats.length >= tiers.length
+      ? p.beats.map(Number)
+      : tiers.map((_, i) => 0.2 + i * Math.min(0.45, Math.max(0.22, (D - 2.4) / Math.max(1, tiers.length))));
+
+    const tl = gsap.timeline({ paused: true });
+    tiers.forEach((el, i) => {
+      const at = Number.isFinite(beats[i]) ? beats[i] : 0.2 + i * 0.35;
+      tl.fromTo(el,
+        { opacity: 0, y: 42, scaleX: 0.92 },
+        { opacity: 1, y: 0, scaleX: 1, duration: 0.72, ease: 'power4.out' },
+        at
+      );
+      if (i > 0 && i - 1 !== focusIdx) {
+        tl.to(tiers[i - 1], { opacity: 0.56, duration: 0.5, ease: 'power3.inOut' }, at + 0.08);
+      }
+    });
+    const lastBeat = Math.max(...beats.slice(0, tiers.length));
+    const exitAt = Math.max(lastBeat + 1.5, D - 0.34);
+    tl.to(root, { opacity: 0, y: -20, duration: 0.28, ease: 'power2.out' }, Math.min(exitAt, D - 0.3));
+    window.__timelines = { main: tl };
+  </script>
+</body>
+</html>

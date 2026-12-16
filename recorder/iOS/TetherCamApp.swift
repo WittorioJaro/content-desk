@@ -1,4 +1,5 @@
 import SwiftUI
+import Combine
 import AVFoundation
 
 @main
@@ -46,7 +47,6 @@ struct PhoneView: View {
         ZStack {
             Color.black.ignoresSafeArea()
             CameraPreview(camera: camera).ignoresSafeArea()
-
             VStack {
                 HStack(alignment: .top) {
                     VStack(alignment: .leading, spacing: 4) {
@@ -54,6 +54,7 @@ struct PhoneView: View {
                               systemImage: server.macConnected ? "cable.connector" : "cable.connector.slash")
                             .foregroundStyle(server.macConnected ? .green : .yellow)
                         Text(camera.uiFormat)
+                        if camera.uiCooling { Text("Cooling down — camera paused").foregroundStyle(.orange) }
                         Text("Mic: \(DeviceStatus.shared.micName)")
                         if let e = camera.uiError { Text(e).foregroundStyle(.orange) }
                     }
@@ -87,6 +88,7 @@ struct PhoneView: View {
                             }
                         }
                     }
+                    .disabled(camera.uiCooling)
                 }
             }
             .padding()

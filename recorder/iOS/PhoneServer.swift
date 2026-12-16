@@ -23,10 +23,16 @@ final class PhoneServer: ObservableObject {
 
     init(camera: CameraController) {
         self.camera = camera
+        camera.usbSink = { [weak self] data in self?.conn?.send(.nv12Preview, data) }
+        camera.hardwareSink = { [weak self] data in self?.conn?.send(.h264Preview, data) }
         camera.previewSink = { [weak self] jpeg in self?.conn?.send(.preview, jpeg) }
         camera.canSendPreview = { [weak self] in
             guard let c = self?.conn, !c.isClosed else { return false }
             return c.pendingBytes < 1_000_000   // drop preview frames rather than build latency
+        }
+        camera.onSubjects = { [weak self] list in
+            guard let c = self?.conn, !c.isClosed, c.pendingBytes < 1_000_000 else { return }
+            c.sendMessage(ToMac.subjects(list))
         }
         motion.geometry = { [weak camera] in camera?.captureGeometry ?? (90, false) }
         motion.onMotion = { [weak self] m in
@@ -99,6 +105,7 @@ final class PhoneServer: ObservableObject {
             self.motion.stop()
             DispatchQueue.main.async { self.macConnected = false }
         }
+        camera.useHardware(false)
         conn = c
         c.start()
         motion.start()
@@ -117,8 +124,7 @@ final class PhoneServer: ObservableObject {
     }
 
     private func sendState() {
-        guard let c = conn, !c.isClosed else { return }
-        camera.snapshot { st in c.sendMessage(ToMac.state(st)) }
+        camera.snapshot { [weak self] st in self?.conn?.sendMessage(ToMac.state(st)) }
     }
 
     // MARK: - Messages
@@ -159,7 +165,10 @@ final class PhoneServer: ObservableObject {
                 try? FileManager.default.removeItem(at: CameraController.recordingsDirectory.appendingPathComponent(safe))
             }
             c.sendMessage(ToMac.files(CameraController.listRecordings()))
+        case .useUSBPreview: camera.useUSBPreview()
+        case .useHardwarePreview: camera.useHardware(true)
         case let .setPreview(enabled, maxWidth, fps):
+            camera.setRemoteIdle(!enabled)
             camera.setPreview(enabled: enabled, maxWidth: maxWidth, fps: fps)
         }
     }
@@ -172,30 +181,45 @@ final class PhoneServer: ObservableObject {
                 c.sendMessage(ToMac.fileError(name: safe, message: "File is still being recorded"))
                 return
             }
-            guard let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value,
-                  let fh = try? FileHandle(forReadingFrom: url) else {
+            guard let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value else {
                 c.sendMessage(ToMac.fileError(name: safe, message: "File not found on iPhone"))
                 return
             }
-            defer { try? fh.close() }
+            let fd = Darwin.open(url.path, O_RDONLY)
+            guard fd >= 0 else {
+                c.sendMessage(ToMac.fileError(name: safe, message: "File not found on iPhone"))
+                return
+            }
+            defer { Darwin.close(fd) }
+            // Bypass the unified buffer cache & ObjC FileHandle autoreleased NSData so multi-GB transfers stay tiny in RAM.
+            _ = fcntl(fd, F_NOCACHE, 1)
             let start = min(max(offset, 0), size)
             c.sendMessage(ToMac.fileBegin(name: safe, offset: start, size: size))
-            do {
-                try fh.seek(toOffset: UInt64(start))
-                var sent = start
-                while sent < size {
-                    if c.isClosed { return }
-                    // Never compete with an active recording for storage bandwidth.
-                    while camera.isRecording && !c.isClosed { Thread.sleep(forTimeInterval: 0.25) }
-                    while c.pendingBytes > 8_000_000 && !c.isClosed { usleep(2000) }
-                    guard let chunk = try fh.read(upToCount: 1 << 20), !chunk.isEmpty else { break }
-                    c.send(.fileChunk, chunk)
-                    sent += Int64(chunk.count)
+            var sent = start
+            let chunkSize = 1 << 20
+            while sent < size {
+                if c.isClosed { return }
+                // Never compete with an active recording for storage bandwidth.
+                while camera.isRecording && !c.isClosed { Thread.sleep(forTimeInterval: 0.25) }
+                while c.pendingBytes > 8_000_000 && !c.isClosed { usleep(2000) }
+                if c.isClosed { return }
+                let want = Int(min(Int64(chunkSize), size - sent))
+                var chunk = Data(count: want)
+                let n: Int = chunk.withUnsafeMutableBytes { buf in
+                    guard let base = buf.baseAddress else { return 0 }
+                    return Darwin.pread(fd, base, buf.count, off_t(sent))
                 }
-                c.sendMessage(ToMac.fileEnd(name: safe, size: sent))
-            } catch {
-                c.sendMessage(ToMac.fileError(name: safe, message: error.localizedDescription))
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    c.sendMessage(ToMac.fileError(name: safe, message: String(cString: strerror(errno))))
+                    return
+                }
+                if n == 0 { break }
+                if n < want { chunk.count = n }
+                c.send(.fileChunk, chunk)
+                sent += Int64(n)
             }
+            c.sendMessage(ToMac.fileEnd(name: safe, size: sent))
         }
     }
 }

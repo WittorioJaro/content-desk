@@ -14,6 +14,8 @@ enum TetherProtocol {
 enum FrameType: UInt8 {
     case json = 1       // ToPhone / ToMac message
     case preview = 2    // JPEG preview frame
+    case nv12Preview = 5 // big-endian UInt16 width, height, UInt32 pixel format, packed Y and CbCr planes
+    case h264Preview = 4 // independently decodable SPS, PPS and AVCC sample
     case fileChunk = 3  // raw bytes of the file announced by the last .fileBegin
 }
 
@@ -111,6 +113,9 @@ struct CameraSettings: Codable, Equatable {
     var bitrate: BitrateMode = .standard
     /// Freeze auto exposure and auto white balance for the duration of a take (restored to auto afterwards).
     var lockOnRecord = true
+    /// Cinematic mode: the phone records depth alongside the video and the Mac renders the background blur
+    /// into the take after the copy (the file from the phone itself is sharp).
+    var cinematic = false
 
     init() {}
 
@@ -126,6 +131,7 @@ struct CameraSettings: Codable, Equatable {
         orientation = (try? c.decodeIfPresent(CaptureOrientation.self, forKey: .orientation)) ?? d.orientation
         bitrate = (try? c.decodeIfPresent(BitrateMode.self, forKey: .bitrate)) ?? d.bitrate
         lockOnRecord = (try? c.decodeIfPresent(Bool.self, forKey: .lockOnRecord)) ?? d.lockOnRecord
+        cinematic = (try? c.decodeIfPresent(Bool.self, forKey: .cinematic)) ?? d.cinematic
     }
     private static let defaults = CameraSettings()
 }
@@ -156,6 +162,11 @@ struct Capabilities: Codable, Equatable {
     var minZoom: Double = 1
     var maxZoom: Double = 10
     var supportsManualFocus = true
+    /// Optional so a Mac still decodes an older TetherCam's state (virtual Cinematic cameras can't do custom exposure/WB).
+    var supportsManualExposure: Bool?
+    var supportsManualWB: Bool?
+    /// The phone can record in Cinematic mode. Optional so a Mac still decodes an older TetherCam's state.
+    var cinematic: Bool?
 }
 
 struct PhoneState: Codable, Equatable {
@@ -189,6 +200,11 @@ struct PhoneState: Codable, Equatable {
     var battery: Float = -1
     var charging = false
     var thermal = "nominal"
+    var cameraPressure: String?
+    var previewTransport: String? // filled by the Mac from the received frame type
+    var previewPaused: Bool?
+    var previewDrops: Int?
+    var captureWarning: String?
     var freeBytes: Int64 = 0
     var micName = ""
     var lastError: String?
@@ -204,6 +220,20 @@ struct Motion: Codable, Equatable {
     /// straight up or down. Relative to magnetic north when `absolute`, else to where motion tracking started.
     var heading: Double?
     var absolute: Bool
+}
+
+/// Something Cinematic mode has detected (a face, body, pet or object), like the boxes in the Camera app.
+struct Subject: Codable, Equatable {
+    var id: Int
+    /// Normalized rect in the preview image (0,0 = top-left), already rotated like the preview.
+    var x: Double, y: Double, w: Double, h: Double
+    /// "face", "body", "object", ...
+    var kind: String
+    /// Cinematic is keeping this one in focus: "strong" (you picked it), "weak" (auto) or "none".
+    var focus: String
+    var fixed: Bool
+    /// Same value for the face and body of one person (nil or -1 = no group).
+    var group: Int?
 }
 
 struct RemoteFile: Codable, Equatable, Identifiable {
@@ -230,6 +260,8 @@ enum ToPhone: Codable {
     case listFiles
     case getFile(name: String, offset: Int64)
     case deleteFile(name: String)
+    case useUSBPreview
+    case useHardwarePreview
     case setPreview(enabled: Bool, maxWidth: Int, fps: Int)
 }
 
@@ -247,6 +279,8 @@ enum ToMac: Codable {
     case error(String)
     /// ~20 times a second while the Mac is connected (newer TetherCam builds only).
     case motion(Motion)
+    /// ~15 times a second while Cinematic is on; an empty list when it turns off (newer TetherCam builds only).
+    case subjects([Subject])
 }
 
 extension Float { var finiteOrZero: Float { isFinite ? self : 0 } }

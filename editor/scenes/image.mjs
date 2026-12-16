@@ -6,7 +6,7 @@ export const fields = [
   { key: 'frame', type: 'select', label: 'Frame', options: [['card', 'Rounded, shadow'], ['none', 'As is']] },
   { key: 'radius', type: 'number', label: 'Corners', min: 0, max: 80, step: 2 },
 ];
-export const defaults = { width: 520, frame: 'card', radius: 18 };
+export const defaults = { width: 660, frame: 'card', radius: 18 };
 
 let img = null;
 export async function setup(api, p, { dir }) {
@@ -19,8 +19,8 @@ export default function render(ctx, t, api, p0) {
   if (!img) return;
   const { W, H } = api;
   const w = Number(p.width) || 520, h = (w * img.height) / img.width;
-  const r = api.rise(t, 0.1, { dist: 30, dur: 0.8 });
-  const a = r.alpha * api.out(t, 0.45);
+  const r = api.rise(t, 0.1, { dist: 64, dur: 0.72 });
+  const a = r.alpha * api.out(t, 0.32);
   if (a <= 0) return;
   const x = W / 2 - w / 2, y = H / 2 - h / 2 + r.dy, rad = p.frame === 'none' ? 0 : Number(p.radius ?? 18);
   ctx.save();

@@ -1,52 +1,117 @@
 // Small previews for the app's editor (Edit/proxies/): every source graded with its LUT and with the processed,
 // level-matched voice; every overlay at 960 px (graphics already have theirs from rendering). The editor plays
-// these live, so what you see while nudging is the export's grade, framing and sound.
+// these live, so what you see and hear while nudging matches the export's grade, framing and sound.
+//
+// Each source proxy keeps a lossless FLAC companion (`<id>-<key>.flac`) alongside its 320k AAC MP4 so flat
+// preview builds (flat.mjs) never re-encode already-lossy AAC.
 import fs from 'node:fs';
 import path from 'node:path';
-import { FFMPEG, must, hashKey, writeJSON } from './util.mjs';
+import { FFMPEG, must, hashKey, writeJSON, UserError } from './util.mjs';
 import { probe } from './media.mjs';
 import { lutFile, inputTransformFor, isIdentity } from './color.mjs';
-import { chain as voiceChain, toMono, measureLoudness, loudnormPass2 } from './audio.mjs';
+import { processVoice, AUDIO_CHAIN_VERSION } from './audio.mjs';
+import { HOUSE_STYLE, resolveStyle, houseStyleFingerprint } from '../../app/ui/shared/house-style.mjs';
 
 const PW = 960, PH = 540;
+const PROXY_CACHE_VERSION = 'p5';
 
 function colorIn(v) {
-  const m = v.matrix === 'bt2020nc' || v.matrix === 'bt2020c' ? 'bt2020' : 'bt709';
+  const m = v.matrix === 'bt2020nc' || v.matrix === 'bt2020c' ? 'bt2020' : v.matrix === 'smpte170m' || v.matrix === 'bt470bg' ? 'bt601' : 'bt709';
   return `in_color_matrix=${m}:in_range=${v.range === 'pc' ? 'pc' : 'tv'}`;
 }
 
-async function videoFilter(P, pr, { look, strength, correction, grade }) {
+function escapeFilterPath(p) {
+  return String(p)
+    .replace(/\\/g, '\\\\\\\\')
+    .replace(/:/g, '\\\\:')
+    .replace(/'/g, "\\\\\\'")
+    .replace(/,/g, '\\,')
+    .replace(/;/g, '\\;')
+    .replace(/\[/g, '\\[')
+    .replace(/\]/g, '\\]');
+}
+
+const audioStream = (pr) => (pr?.audio?.index != null ? `0:${pr.audio.index}` : '0:a:0');
+
+async function videoFilter(P, pr, { look, strength, correction, grade, fit = 'cover', alpha = false, layer = 'full' }) {
   const v = pr.video;
   const opts = { input: inputTransformFor(v), correction: correction || {}, look: grade ? look : 'none', strength };
   const lut = isIdentity(opts) ? null : await lutFile(P.luts, opts);
-  return [`scale=${PW}:${PH}:force_original_aspect_ratio=increase:flags=bicubic:${colorIn(v)}`, `crop=${PW}:${PH}`, 'format=gbrp16le',
-    ...(lut ? [`lut3d=file='${lut}':interp=tetrahedral`] : []), 'scale=out_color_matrix=bt709:out_range=tv', 'format=yuv420p'].join(',');
+  const rgb = alpha ? 'gbrap16le' : 'gbrp16le';
+  const padColor = alpha && layer === 'over' ? '0x00000000' : '0x0b0a09';
+  const frame = fit === 'contain'
+    ? [`scale=${PW}:${PH}:force_original_aspect_ratio=decrease:flags=bicubic:${colorIn(v)}`, `format=${rgb}`, `pad=${PW}:${PH}:(ow-iw)/2:(oh-ih)/2:color=${padColor}`]
+    : [`scale=${PW}:${PH}:force_original_aspect_ratio=increase:flags=bicubic:${colorIn(v)}`, `crop=${PW}:${PH}`, `format=${rgb}`];
+  return [
+    ...frame,
+    ...(lut ? [`lut3d=file=${escapeFilterPath(lut)}:interp=tetrahedral`] : []),
+    ...(alpha ? ['format=bgra'] : ['scale=out_color_matrix=bt709:out_range=tv', 'format=yuv420p']),
+  ].join(',');
 }
 
 const vt = ['-c:v', 'h264_videotoolbox', '-b:v', '3500k', '-g', '10', '-profile:v', 'high', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709', '-color_range', 'tv'];
+const vtAlpha = ['-c:v', 'hevc_videotoolbox', '-alpha_quality', '0.8', '-b:v', '6M', '-tag:v', 'hvc1', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709'];
+
+/** Path of the lossless companion voice file for a proxy MP4. */
+export function proxyLosslessAudio(proxyPath) {
+  return String(proxyPath).replace(/\.mp4$/i, '.flac');
+}
+
+/** Deterministic cache key for a source proxy (invalidates whenever audio chain, house style, grade, or file changes). */
+export async function sourceProxyKey(file, size, style, correction) {
+  return hashKey(JSON.stringify([
+    file,
+    size,
+    style.grade,
+    correction || {},
+    style.audio,
+    houseStyleFingerprint(),
+    AUDIO_CHAIN_VERSION,
+    HOUSE_STYLE.render.audioBitrate,
+    PROXY_CACHE_VERSION,
+  ]));
+}
 
 /** Makes missing proxies; records them in edit.json (sources[x].proxy, overlays[i].preview). Returns edit. */
 export async function makeProxies(P, edit, { log = () => {}, force = false } = {}) {
   fs.mkdirSync(P.proxies, { recursive: true });
-  const grade = edit.grade || {};
+  const style = resolveStyle(edit);
+  const { grade, audio } = style;
   for (const [id, s] of Object.entries(edit.sources)) {
     const file = P.abs(s.path), pr = await probe(file);
-    const key = await hashKey(JSON.stringify([file, fs.statSync(file).size, grade, s.correct || {}, edit.audio || {}, 'p3']));
+    const key = await sourceProxyKey(file, fs.statSync(file).size, style, s.correct);
     const out = path.join(P.proxies, `${id}-${key}.mp4`);
-    if (!force && fs.existsSync(out)) { s.proxy = P.rel(out); continue; }
+    const outFlac = proxyLosslessAudio(out);
+    if (!force && fs.existsSync(out) && fs.existsSync(outFlac)) { s.proxy = P.rel(out); continue; }
+    if (!pr.audio) throw new UserError(`source ${id} has no audio`);
     log(`proxy: source ${id}`);
-    const vf = await videoFilter(P, pr, { look: grade.look, strength: grade.strength ?? 0.8, correction: s.correct, grade: true });
-    // Voice: the export's chain, gain matched to the target loudness over the whole take.
-    const af0 = `aresample=48000,${toMono(pr.audio?.channels)},${voiceChain(edit.audio?.preset).join(',') || 'anull'}`;
-    const tmpWav = path.join(P.work, `${id}.proxy-voice.wav`);
+    const vf = await videoFilter(P, pr, { look: grade.look, strength: grade.strength, correction: s.correct, grade: true });
+    // Voice: exact same deterministic chain as export (render.mjs), saved losslessly to FLAC + 320k AAC in MP4.
+    const tmpWav = path.join(P.work, `${id}.${process.pid}.proxy-voice.wav`);
+    const tmpFlac = `${outFlac}.${process.pid}.part.flac`;
+    const tmpMp4 = `${out}.${process.pid}.part.mp4`;
     fs.mkdirSync(P.work, { recursive: true });
-    await must(FFMPEG(), ['-v', 'error', '-y', '-i', file, '-map', '0:a:0', '-af', `${af0},pan=stereo|c0=c0|c1=c0`, '-c:a', 'pcm_f32le', tmpWav]);
-    const opts = { lufs: edit.audio?.lufs ?? -14, truePeak: edit.audio?.truePeak ?? -1 };
-    const meas = await measureLoudness(tmpWav, opts);
-    await must(FFMPEG(), ['-v', 'error', '-y', '-hwaccel', 'videotoolbox', '-i', file, '-i', tmpWav, '-map', '0:v:0', '-map', '1:a:0', '-vf', vf,
-      '-af', `${loudnormPass2(meas, opts)},aresample=48000`, ...vt, '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', out]);
-    fs.rmSync(tmpWav, { force: true });
-    for (const old of fs.readdirSync(P.proxies)) if (old.startsWith(`${id}-`) && path.join(P.proxies, old) !== out) fs.rmSync(path.join(P.proxies, old), { force: true });
+    try {
+      await processVoice(file, tmpWav, {
+        preset: audio.preset,
+        lufs: audio.lufs,
+        truePeak: audio.truePeak,
+        channels: pr.audio.channels || 2,
+        stream: audioStream(pr),
+      });
+      await must(FFMPEG(), ['-v', 'error', '-y', '-i', tmpWav, '-c:a', 'flac', '-compression_level', '5', tmpFlac]);
+      await must(FFMPEG(), ['-v', 'error', '-y', '-hwaccel', 'videotoolbox', '-i', file, '-i', tmpWav, '-map', '0:v:0', '-map', '1:a:0', '-vf', vf,
+        ...vt, '-c:a', 'aac', '-b:a', HOUSE_STYLE.render.audioBitrate, '-movflags', '+faststart', tmpMp4]);
+      fs.renameSync(tmpFlac, outFlac);
+      fs.renameSync(tmpMp4, out);
+    } finally {
+      for (const f of [tmpWav, tmpFlac, tmpMp4]) fs.rmSync(f, { force: true });
+    }
+    for (const old of fs.readdirSync(P.proxies)) {
+      if (!old.startsWith(`${id}-`)) continue;
+      const p = path.join(P.proxies, old);
+      if ((old.endsWith('.mp4') || old.endsWith('.flac')) && p !== out && p !== outFlac) fs.rmSync(p, { force: true });
+    }
     s.proxy = P.rel(out);
   }
   for (const o of edit.overlays || []) {
@@ -59,19 +124,38 @@ export async function makeProxies(P, edit, { log = () => {}, force = false } = {
     const file = P.abs(o.file);
     if (!fs.existsSync(file)) continue;
     const pr = await probe(file);
-    const key = await hashKey(JSON.stringify([file, fs.statSync(file).size, o.kind === 'broll' ? grade : null, o.correct || {}, 'p3']));
+    const alpha = !!pr.video?.alpha;
+    const fit = o.fit || 'cover';
+    const broll = o.kind === 'broll';
+    const key = await hashKey(JSON.stringify([file, fs.statSync(file).size, broll ? grade : null, broll ? (o.correct || {}) : {}, fit, alpha, o.layer || 'full', houseStyleFingerprint(), PROXY_CACHE_VERSION]));
     if (pr.image) {
       const out = path.join(P.proxies, `img-${key}.jpg`);
-      if (force || !fs.existsSync(out)) await must(FFMPEG(), ['-v', 'error', '-y', '-i', file, '-vf', `scale=${PW}:${PH}:force_original_aspect_ratio=decrease`, out]);
+      if (force || !fs.existsSync(out)) {
+        const tmpImg = `${out}.${process.pid}.part.jpg`;
+        try {
+          await must(FFMPEG(), ['-v', 'error', '-y', '-i', file, '-vf', `scale=${PW}:${PH}:force_original_aspect_ratio=decrease`, tmpImg]);
+          fs.renameSync(tmpImg, out);
+        } finally {
+          fs.rmSync(tmpImg, { force: true });
+        }
+      }
       o.preview = P.rel(out);
       continue;
     }
-    const out = path.join(P.proxies, `ov-${key}.mp4`);
+    const ext = alpha ? '.mov' : '.mp4';
+    const out = path.join(P.proxies, `ov-${key}${ext}`);
     if (force || !fs.existsSync(out)) {
       log(`proxy: ${o.id} (${path.basename(file)})`);
-      const vf = await videoFilter(P, pr, { look: grade.look, strength: grade.strength ?? 0.8, correction: o.correct, grade: o.kind === 'broll' });
-      await must(FFMPEG(), ['-v', 'error', '-y', '-hwaccel', 'videotoolbox', '-i', file, '-map', '0:v:0', ...(pr.audio ? ['-map', '0:a:0', '-c:a', 'aac', '-b:a', '96k', '-ac', '2'] : []),
-        '-vf', vf, ...vt, '-movflags', '+faststart', out]);
+      const vf = await videoFilter(P, pr, { look: grade.look, strength: grade.strength, correction: broll ? o.correct : {}, grade: broll, fit, alpha, layer: o.layer || 'full' });
+      const tmpOv = `${out}.${process.pid}.part${ext}`;
+      try {
+        await must(FFMPEG(), ['-v', 'error', '-y', ...(alpha ? [] : ['-hwaccel', 'videotoolbox']), '-i', file, '-map', '0:v:0',
+          ...(pr.audio ? ['-map', audioStream(pr), '-c:a', 'aac', '-b:a', '192k', '-ac', '2'] : []),
+          '-vf', vf, ...(alpha ? vtAlpha : vt), '-movflags', '+faststart', tmpOv]);
+        fs.renameSync(tmpOv, out);
+      } finally {
+        fs.rmSync(tmpOv, { force: true });
+      }
     }
     o.preview = P.rel(out);
   }

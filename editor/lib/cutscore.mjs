@@ -50,11 +50,21 @@ export function scoreCut(words, ref, ours, { scope } = {}) {
     phrases: [...new Set(x.words.map((w) => w.n).filter((n) => n != null))], text: x.words.map((w) => w.w).join(' '),
   }));
   const big = (t) => R.filter((x) => x.type === t && x.count >= 3);
+  const precision = round3(both / Math.max(1, oursN));
+  const recall = round3(both / Math.max(1, refN));
+  // Edited-scale watchability/editorial score (Scarlet's evals/DIALOGUE.md):
+  // Geometric mean of editorial match (F1 on kept words) and watchability (penalizes 3+ word kept-extra runs
+  // and acoustic defects on the scale of the finished cut, not raw footage length).
+  const keptExtraRuns = big('kept-extra').length;
+  const cutMissingRuns = big('cut-missing').length;
+  const editorialMatch = precision + recall > 0 ? (2 * precision * recall) / (precision + recall) : 0;
+  const watchability = Math.max(0, 1 - (oursN - both) / Math.max(20, refN) - keptExtraRuns * 0.015);
+  const compositeScore = round3(Math.sqrt(Math.max(0, editorialMatch * watchability)));
   return {
     words: judged.length, refKept: refN, oursKept: oursN, both,
-    precision: round3(both / Math.max(1, oursN)), recall: round3(both / Math.max(1, refN)),
+    precision, recall, editorialMatch: round3(editorialMatch), watchability: round3(watchability), compositeScore,
     keptExtraWords: oursN - both, cutMissingWords: refN - both,
-    keptExtraRuns: big('kept-extra').length, cutMissingRuns: big('cut-missing').length,
+    keptExtraRuns, cutMissingRuns,
     runs: R,
   };
 }
@@ -63,8 +73,14 @@ export function scoreMarkdown(title, s) {
   const pct = (x) => `${Math.round(x * 1000) / 10}%`;
   let md = `# Cut vs reference: ${title}\n\n`;
   md += `Words judged: ${s.words}. Reference kept ${s.refKept}, this cut kept ${s.oursKept}, both ${s.both}.\n\n`;
+  if (s.compositeScore != null) {
+    md += `- **Composite Score** (edited-scale Geometric Mean of Watchability × Match): **${pct(s.compositeScore)}** (watchability ${pct(s.watchability)}, match ${pct(s.editorialMatch)})\n`;
+  }
   md += `- **Precision** (of what this cut keeps, the reference kept too): ${pct(s.precision)}, ${s.keptExtraWords} words kept that the reference cut (${s.keptExtraRuns} runs of 3+ words)\n`;
   md += `- **Recall** (of what the reference kept, this cut keeps too): ${pct(s.recall)}, ${s.cutMissingWords} words cut that the reference kept (${s.cutMissingRuns} runs of 3+ words)\n\n`;
+  if (s.audit) {
+    md += `- **Acoustic audit**: ${s.audit.clippedEdges} clipped edges, ${s.audit.stutterClips} stutter clips, ${s.audit.doubledPhrases} surviving doubled phrases\n\n`;
+  }
   for (const [t, h] of [['kept-extra', 'Kept here, cut in the reference (bad takes left in?)'], ['cut-missing', 'Cut here, kept in the reference (good takes left out?)']]) {
     const xs = s.runs.filter((r) => r.type === t);
     md += `## ${h}\n\n`;

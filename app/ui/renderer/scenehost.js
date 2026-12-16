@@ -3,11 +3,10 @@
 // and picking an animation show at once. The rendered files catch up in the background (needsRender).
 //
 // Everything is loaded from disk through cdmedia:// (the toolkit, the brand kit and the static fonts are on the
-// media allowlist): the api and scenes as blob modules, the brand's network field as a blob script, the fonts
+// media allowlist): the api and scenes as blob modules, the fonts
 // as FontFaces with the names the export registers ("Rubik 700", "Rubik Italic 600", "Fira Mono 500").
 
 let core = null;          // the api module
-let NF = null;            // the brand's network field (globalThis.VJNetworkField)
 let initP = null;
 let failed = null;
 const scenes = new Map(); // key -> { mod, cfg, dir, fields, defaults, setupKey, setupP, boxes: Map }
@@ -22,24 +21,12 @@ async function importText(src) {
   const url = URL.createObjectURL(new Blob([src], { type: 'text/javascript' }));
   try { return await import(url); } finally { setTimeout(() => URL.revokeObjectURL(url), 1000); }
 }
-function loadScript(src) {
-  return new Promise((resolve, reject) => {
-    const url = URL.createObjectURL(new Blob([src], { type: 'text/javascript' }));
-    const s = document.createElement('script');
-    s.src = url;
-    s.onload = () => { URL.revokeObjectURL(url); s.remove(); resolve(); };
-    s.onerror = () => { URL.revokeObjectURL(url); s.remove(); reject(new Error('network field failed to load')); };
-    document.head.append(s);
-  });
-}
 
-/** Loads the api, the network field and the fonts once. `media(abs)` makes a cdmedia URL; `tk` is S.toolkit. */
+/** Loads the api and the fonts once. `media(abs)` makes a cdmedia URL; `tk` is S.toolkit. */
 export function init(media, tk) {
   if (initP) return initP;
   initP = (async () => {
     core = await importText(await text(media(`${tk.editor}/lib/scene/api.mjs`)));
-    if (!globalThis.VJNetworkField) await loadScript(await text(media(`${tk.kit}/background/network-field.js`)));
-    NF = globalThis.VJNetworkField;
     const faces = [
       ...core.WEIGHTS.map((w) => [`Rubik ${w}`, `Rubik-${w}.ttf`]),
       ...core.ITALICS.map((w) => [`Rubik Italic ${w}`, `Rubik-Italic-${w}.ttf`]),
@@ -56,7 +43,7 @@ export function init(media, tk) {
   })().catch((e) => { failed = e; initP = null; throw e; });
   return initP;
 }
-export const ready = () => !!core && !!NF;
+export const ready = () => !!core;
 export const error = () => failed;
 export const ANIMS = () => core?.ANIMS || ['default'];
 export const holdTime = (d) => core.holdTime(d);
@@ -67,15 +54,20 @@ async function loadImage(media, p) {
   return createImageBitmap(await r.blob());
 }
 
-function apiFor(media, duration, fps, scale) {
-  const k = `${duration}|${fps}|${scale}`;
+function apiFor(media, duration, fps, scale, extra = {}) {
+  const { face = null, pipRect = null } = extra || {};
+  const k = `${duration}|${fps}|${scale}|${face ? `${face.x},${face.y},${face.h}` : ''}|${pipRect ? `${pipRect.x},${pipRect.y}` : ''}`;
   if (!apis.has(k)) {
-    if (apis.size > 40) apis.clear();
-    apis.set(k, core.makeApiCore({ NF, loadImage: (p) => loadImage(media, p), duration, fps, scale }));
+    if (apis.size > 60) apis.clear();
+    apis.set(k, core.makeApiCore({ loadImage: (p) => loadImage(media, p), duration, fps, scale, face, pipRect }));
   }
   return apis.get(k);
 }
 
+export function prune(overlays = []) {
+  const active = new Set(overlays.filter(o => o.scene).map(keyOf));
+  for (const key of scenes.keys()) if (!active.has(key)) scenes.delete(key);
+}
 const keyOf = (o) => `${o.scene}|${o.rendered ?? ''}|${o.file ?? ''}`;
 
 /**
@@ -97,7 +89,7 @@ export function scene(o, folder, media, onLoad) {
     if (typeof mod.default !== 'function') throw new Error(`${o.scene} has no render function`);
     let cfg = {}; try { cfg = JSON.parse(cfgText); } catch {}
     Object.assign(entry, { mod, cfg, dir, fields: mod.fields || mod.meta?.fields || null, defaults: mod.defaults || {} });
-    onLoad?.();
+    if (scenes.get(k) === entry) onLoad?.();
   })().catch((e) => { entry.error = e; console.warn('scene', o.id, e); });
   return null;
 }
@@ -126,16 +118,16 @@ function setupFor(sc, o, props, media, fps) {
  * The element's bounds before its transform (logical px), from its settled frame. Cached per props and length.
  * null when it draws nothing yet.
  */
-export function box(o, sc, media, fps) {
+export function box(o, sc, media, fps, extra) {
   const props = propsOf(o, sc);
   const wait = setupFor(sc, o, props, media, fps);
   if (wait) return null;
-  const k = `${o.dur}|${JSON.stringify(props)}`;
+  const k = `${o.dur}|${JSON.stringify(props)}|${JSON.stringify(extra || null)}`;
   if (sc.boxes.has(k)) return sc.boxes.get(k);
   const cw = 480, ch = 270;
   const cv = new OffscreenCanvas(cw, ch), c = cv.getContext('2d', { willReadFrequently: true });
   c.setTransform(cw / core.W, 0, 0, cw / core.W, 0, 0);
-  try { sc.mod.default(c, core.holdTime(o.dur), apiFor(media, o.dur, fps, cw / core.W), props); } catch (e) { console.warn(e); }
+  try { sc.mod.default(c, core.holdTime(o.dur), apiFor(media, o.dur, fps, cw / core.W, extra), props); } catch (e) { console.warn(e); }
   const b = core.alphaBounds(c, cw, ch);
   if (sc.boxes.size > 30) sc.boxes.clear();
   sc.boxes.set(k, b);
@@ -146,12 +138,12 @@ export function box(o, sc, media, fps) {
  * Draws overlay `o` at local time `t` onto ctx (a canvas `scale` px per logical px). Returns false when it
  * can't draw yet (still loading). `onReady` is called when a pending setup finishes.
  */
-export function draw(ctx, o, sc, t, scale, media, fps, onReady) {
+export function draw(ctx, o, sc, t, scale, media, fps, onReady, extra) {
   const props = propsOf(o, sc);
   const wait = setupFor(sc, o, props, media, fps);
   if (wait) { wait.then(onReady, () => {}); return false; }
-  const api = apiFor(media, o.dur, fps, scale);
-  const el = o.transform || o.anim ? { transform: o.transform, anim: o.anim, box: box(o, sc, media, fps) || undefined } : null;
+  const api = apiFor(media, o.dur, fps, scale, extra);
+  const el = o.transform || o.anim ? { transform: o.transform, anim: o.anim, box: box(o, sc, media, fps, extra) || undefined } : null;
   ctx.save();
   ctx.globalAlpha = 1; ctx.filter = 'none';
   try {

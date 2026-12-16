@@ -11,7 +11,7 @@ export const fields = [
   { key: 'align', type: 'select', label: 'Align', options: [['left', 'Left'], ['center', 'Center'], ['right', 'Right']] },
   { key: 'backdrop', type: 'select', label: 'Behind', options: [['shadow', 'Soft shadow'], ['pill', 'Pill'], ['none', 'Nothing']] },
 ];
-export const defaults = { text: 'Your *text*', font: 'rubik', weight: 700, size: 88, color: 'cream', align: 'center', backdrop: 'shadow' };
+export const defaults = { text: 'Your *text*', font: 'rubik', weight: 600, size: 106, color: 'cream', align: 'center', backdrop: 'shadow' };
 
 export default function render(ctx, t, api, p0) {
   const p = { ...defaults, ...p0 };
@@ -19,8 +19,8 @@ export default function render(ctx, t, api, p0) {
   const st = api.textStyle(p), size = Number(p.size) || 88, align = p.align || 'center';
   const lines = String(p.text ?? '').split('\n');
   const lh = size * 1.12, x = W / 2, y0 = H / 2 - ((lines.length - 1) * lh) / 2 + size * 0.35;
-  const r = api.rise(t, 0.1, { dist: 34, dur: 0.8 });
-  const a = r.alpha * api.out(t, 0.45);
+  const r = api.rise(t, 0.1, { dist: 58, dur: 0.67 });
+  const a = r.alpha * api.out(t, 0.32);
   if (a <= 0) return;
   const widths = lines.map((l) => api.measure(ctx, l, { size, weight: st.weight, mono: st.mono, italic: st.italic }));
   const wMax = Math.max(1, ...widths);

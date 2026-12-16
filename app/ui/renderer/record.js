@@ -2,6 +2,8 @@
 // transcript. The engine is recorder/ (Swift), run by recorder.rs; this file only draws it and sends commands.
 // It does exactly what the standalone Tether app did: same controls, same take folders, same sync.
 
+import { interacting, onSettle } from './stable.js';
+
 const desk = window.desk;
 const rec = desk.rec;
 const $ = (s, r = document) => r.querySelector(s);
@@ -18,6 +20,7 @@ let visible = false;
 let projectId = null;
 let folder = '';
 let hasFrame = false;
+let lastDraw = 0;
 let openedAt = 0;      // when the Record step last opened: the first moments show one calm "Connecting…"
 const SETTLE_MS = 2500;
 let aspect = 16 / 9;
@@ -67,6 +70,7 @@ const ICON = {
   warn: '<path d="M12 4l9 16H3z"/><path d="M12 10v4M12 17v.5"/>',
   grid: '<rect x="4" y="4" width="16" height="16" rx="2"/><path d="M9.3 4v16M14.7 4v16M4 9.3h16M4 14.7h16"/>',
   level: '<path d="M3 12h5M16 12h5"/><circle cx="12" cy="12" r="3.2"/>',
+  aperture: '<circle cx="12" cy="12" r="8.5"/><path d="M9.5 7.7h5l2.5 4.3-2.5 4.3h-5L7 12z"/>',
   flip: '<path d="M4 9a8 8 0 0 1 14.3-3M20 15a8 8 0 0 1-14.3 3"/><path d="M18.5 2.5V6H15M5.5 21.5V18H9"/>',
   battery: '<rect x="3" y="8" width="16" height="8" rx="2"/><path d="M21 11v2"/>',
   drive: '<rect x="3.5" y="6" width="17" height="12" rx="2.5"/><path d="M7 14h.01M10 14h.01"/>',
@@ -92,11 +96,56 @@ const closestIndex = (v, opts) => {
   return best;
 };
 const clamp = (v, a, b) => Math.min(Math.max(v, a), b);
+
+// Level meters move like a real meter: up at once, down slowly (24 dB/s), and the number holds its peak for a
+// second. The engine sends a raw 50 ms peak; drawn as is, the bar and number flicker hard.
+const meters = new Map();   // bar element -> { shown, target, peak, peakAt, num }
+let meterRAF = 0, meterLast = 0;
+function setMeter(bar, db, num = null) {
+  let m = meters.get(bar);
+  if (!m) { m = { shown: -90, target: -90, peak: -90, peakAt: 0, num }; meters.set(bar, m); }
+  m.target = Number.isFinite(db) ? Math.max(-90, db) : -90;
+  m.num = num;
+  if (!meterRAF) meterRAF = requestAnimationFrame(tickMeters);
+}
+function tickMeters(now) {
+  meterRAF = 0;
+  const dt = meterLast ? Math.min(0.1, (now - meterLast) / 1000) : 0.016;
+  meterLast = now;
+  let moving = false;
+  for (const [bar, m] of meters) {
+    if (!bar.isConnected) { meters.delete(bar); continue; }
+    if (m.target > m.shown) m.shown += (m.target - m.shown) * Math.min(1, dt * 30);
+    else m.shown = Math.max(m.target, m.shown - 24 * dt);
+    bar.style.transform = `scaleX(${clamp((m.shown + 60) / 60, 0, 1).toFixed(4)})`;
+    if (m.num) {
+      if (m.target >= m.peak || now - m.peakAt > 1000) { m.peak = m.target; m.peakAt = now; }
+      const txt = m.peak > -59 ? String(Math.round(m.peak)) : '−∞';
+      if (m.num.textContent !== txt) m.num.textContent = txt;
+    }
+    if (Math.abs(m.shown - m.target) > 0.05 || (m.num && m.peak !== m.target)) moving = true;
+  }
+  if (moving && meters.size) meterRAF = requestAnimationFrame(tickMeters); else meterLast = 0;
+}
+
+// A pane is never rebuilt under your hand (stable.js); when an interaction ends, catch up.
+onSettle(() => schedule());
+/** The one way a section is rebuilt: only when its key changed, and never under your hand (it catches up on
+ *  pointerup / blur). Keys hold what the section shows as controls; live numbers are updated in place. */
+function rebuild(name, key, container, build) {
+  if (sig[name] === key || interacting(container)) return false;
+  sig[name] = key;
+  const scroll = container.scrollTop;
+  container.innerHTML = '';
+  build();
+  container.scrollTop = scroll;
+  return true;
+}
 const LABEL = {
   codec: { hevc: 'HEVC', h264: 'H.264', proRes422: 'ProRes 422', proRes422HQ: 'ProRes 422 HQ' },
   color: { sdr: 'SDR', hlg: 'HDR · HLG', appleLog: 'Apple Log' },
   colorLong: { sdr: 'SDR (Rec.709)', hlg: 'HDR (HLG)', appleLog: 'Apple Log' },
-  stab: { off: 'Stab off', standard: 'Stab std', cinematic: 'Cinematic', cinematicExtended: 'Cinematic+' },
+  stab: { off: 'Stab off', standard: 'Stab std', cinematic: 'Stab cine', cinematicExtended: 'Stab cine+' },
   stabLong: { off: 'Off', standard: 'Standard', cinematic: 'Cinematic', cinematicExtended: 'Cinematic Extended' },
   orientation: { auto: 'Auto (follow phone)', landscape: 'Landscape', landscapeFlipped: 'Landscape (flipped)', portrait: 'Portrait', portraitFlipped: 'Portrait (flipped)' },
   lens: { ultraWide: '.5', wide: '1×', telephoto: 'T', front: '' },
@@ -107,6 +156,12 @@ const setExposure = (mode, iso = null, shutter = null, bias = null) => phone({ s
 const setWB = (mode, temperature, tint) => phone({ setWhiteBalance: { mode, temperature, tint } });
 const setFocus = (mode, lensPosition) => phone({ setFocus: { mode, lensPosition } });
 const setZoom = (factor) => phone({ setZoom: { factor } });
+// Back-camera Cinematic uses a virtual multi-camera device (Dual Wide / Triple), where iOS disables
+// AVCaptureExposureMode.custom, custom WB gains, and custom lens position.
+const backCinematic = (p) => !!p?.settings?.cinematic && p.settings.lens !== 'front';
+const canManualExposure = (p) => p?.capabilities?.supportsManualExposure ?? !backCinematic(p);
+const canManualWB = (p) => p?.capabilities?.supportsManualWB ?? !backCinematic(p);
+const canManualFocus = (p) => !p?.settings?.cinematic && (p?.capabilities?.supportsManualFocus ?? true);
 
 // A native menu behind a chip: looks like the chip, opens the system menu.
 function chipSelect(text, options, value, onPick, { icon, disabled, title } = {}) {
@@ -118,7 +173,8 @@ function chipSelect(text, options, value, onPick, { icon, disabled, title } = {}
   for (const [v, label] of options) { const o = h('option', '', label); o.value = String(v); if (String(v) === String(value)) o.selected = true; sel.append(o); }
   sel.disabled = !!disabled;
   chip.classList.toggle('disabled', !!disabled);
-  sel.addEventListener('change', () => { const o = options.find(([v]) => String(v) === sel.value); if (o) onPick(o[0]); });
+  sel.addEventListener('change', () => { const o = options.find(([v]) => String(v) === sel.value); if (o) onPick(o[0]); sel.blur(); });
+  sel.addEventListener('blur', () => schedule());   // catch up on anything that changed while it was open
   chip.append(sel);
   return chip;
 }
@@ -171,7 +227,16 @@ function seg(options, value, onPick) {
     s.append(b);
     return [v, b];
   });
-  return { el: s, set(v) { for (const [k, b] of btns) b.classList.toggle('on', k === v); } };
+  return {
+    el: s,
+    set(v) { for (const [k, b] of btns) b.classList.toggle('on', k === v); },
+    setMuted(v, on, title = '') {
+      const pair = btns.find(([k]) => k === v);
+      if (!pair) return;
+      pair[1].classList.toggle('unavail', !!on);
+      pair[1].title = on ? title : '';
+    },
+  };
 }
 
 // ---------- Preview ----------
@@ -200,6 +265,7 @@ async function pump() {
       const a = bmp.width / Math.max(1, bmp.height);
       if (Math.abs(a - aspect) > 0.01) { aspect = a; layoutFrame(); }
       ctx.drawImage(bmp, 0, 0, el.canvas.width, el.canvas.height);
+      lastDraw = performance.now();
       bmp.close?.();
       if (!hasFrame) { hasFrame = true; renderStage(); }
     } catch {
@@ -208,7 +274,63 @@ async function pump() {
   }
   pumping = false;
 }
+// ---------- Cinematic subjects, drawn like the Camera app ----------
+// The phone reports each person several times (face, body, full body, "salient object"). Like Apple, show one
+// square box per person (around the face), white while only detected, amber for the one subject in focus, and a
+// second ring plus a label when you've locked it by clicking.
+const subjectLayer = h('div', 'rv-subjects');
+el.frame.append(subjectLayer);
+const subjectBoxes = new Map();   // person/object key -> element
+const FOCUS_RANK = { strong: 2, weak: 1, none: 0 };
+const HEADS = new Set(['face', 'petHead']);
+const MAX_OTHERS = 4;
+function pickSubjects(list) {
+  const groups = new Map();
+  for (const s of list) {
+    const k = s.group >= 0 ? `g${s.group}` : `o${s.id}`;
+    if (!groups.has(k)) groups.set(k, []);
+    groups.get(k).push(s);
+  }
+  const boxes = [];
+  for (const [key, members] of groups) {
+    const head = members.find((m) => HEADS.has(m.kind));
+    const focus = members.reduce((a, m) => (FOCUS_RANK[m.focus] > FOCUS_RANK[a] ? m.focus : a), 'none');
+    // Only people and pets get a box while merely detected; anything else only when it's what's in focus.
+    if (!head && focus === 'none') continue;
+    const r = head || members.find((m) => m.focus === focus) || members[0];
+    boxes.push({ key, r, head: !!head, focus, fixed: members.some((m) => m.fixed && m.focus !== 'none') });
+  }
+  const area = (b) => b.r.w * b.r.h;
+  // One subject in focus at a time: the strongest, then the biggest.
+  const inFocus = boxes.filter((b) => b.focus !== 'none').sort((a, b) => FOCUS_RANK[b.focus] - FOCUS_RANK[a.focus] || area(b) - area(a))[0];
+  for (const b of boxes) if (b !== inFocus) b.focus = 'none';
+  const others = boxes.filter((b) => b !== inFocus).sort((a, b) => area(b) - area(a)).slice(0, MAX_OTHERS);
+  return inFocus ? [inFocus, ...others] : others;
+}
+function renderSubjects(list) {
+  const on = !!P()?.settings?.cinematic && hasFrame;
+  const boxes = on ? pickSubjects(list || []) : [];
+  const W = el.frame.clientWidth || 1, H = el.frame.clientHeight || 1;
+  const seen = new Set();
+  for (const b of boxes) {
+    seen.add(b.key);
+    let e = subjectBoxes.get(b.key);
+    if (!e) { e = h('div', 'rv-subject'); e.append(h('span', 'rv-subject-label')); subjectLayer.append(e); subjectBoxes.set(b.key, e); }
+    // A square around the head, a little larger than the face, in pixels (the frame isn't square).
+    const cx = (b.r.x + b.r.w / 2) * W, cy = (b.r.y + b.r.h / 2) * H;
+    let w = b.r.w * W, hh = b.r.h * H;
+    if (b.head) { w = hh = Math.max(w, hh) * 1.3; }
+    e.style.transform = `translate(${(cx - w / 2).toFixed(1)}px, ${(cy - hh / 2).toFixed(1)}px)`;
+    e.style.width = `${w.toFixed(1)}px`;
+    e.style.height = `${hh.toFixed(1)}px`;
+    e.className = `rv-subject${b.focus !== 'none' ? ' focus' : ''}${b.focus === 'strong' ? ' locked' : ''}`;
+    e.firstChild.textContent = b.focus === 'strong' ? (b.fixed ? 'FOCUS LOCK' : 'TRACKING LOCK') : '';
+  }
+  for (const [k, e] of subjectBoxes) if (!seen.has(k)) { e.remove(); subjectBoxes.delete(k); }
+}
+
 function clearFrame() {
+  renderSubjects([]);
   hasFrame = false;
   ctx.fillStyle = '#000';
   ctx.fillRect(0, 0, el.canvas.width, el.canvas.height);
@@ -249,9 +371,7 @@ function renderStepDot() { document.body.classList.toggle('is-recording', record
 function renderBar() {
   const p = P();
   const k = JSON.stringify([p?.settings, p?.capabilities, p?.isRecording, showGrid, showLevel, !!S?.motion, yawRef == null]);
-  if (sig.bar !== k) {
-    sig.bar = k;
-    el.formats.innerHTML = '';
+  rebuild('bar', k, el.formats, () => {
     if (p) {
       const c = p.capabilities, st = p.settings, locked = p.isRecording;
       el.formats.append(
@@ -263,6 +383,16 @@ function renderBar() {
         el.formats.append(chipSelect(st.bitrate === 'high' ? 'High bitrate' : 'Std bitrate', [['standard', 'Standard bitrate'], ['high', 'High bitrate']], st.bitrate, (v) => apply((n) => { n.bitrate = v; }), { disabled: locked, title: 'Bitrate' }));
       }
       el.formats.append(chipSelect(LABEL.stab[st.stabilization] || st.stabilization, Object.entries(LABEL.stabLong), st.stabilization, (v) => apply((n) => { n.stabilization = v; }), { disabled: locked, title: 'Stabilization' }));
+      if (c.cinematic) {
+        const cb = h('button', `rv-chipbtn rv-cine${st.cinematic ? ' on' : ''}`);
+        cb.title = st.cinematic
+          ? 'Cinematic mode is on: background blur, rendered into each take on the Mac after it copies. Click to turn off.'
+          : 'Cinematic mode: blurred background like the Camera app (1× main or front camera, up to 30 fps). The blur is rendered on the Mac after each take.';
+        cb.disabled = locked;
+        cb.append(svg(ICON.aperture), h('span', '', 'Cinematic'));
+        cb.addEventListener('click', () => apply((n) => { n.cinematic = !n.cinematic; }));
+        el.formats.append(cb);
+      }
       const g = h('button', `rv-chipbtn${showGrid ? ' on' : ''}`);
       g.title = 'Rule-of-thirds grid';
       g.append(svg(ICON.grid));
@@ -288,7 +418,7 @@ function renderBar() {
         el.formats.append(st);
       }
     }
-  }
+  });
   const v = [];
   if (p) {
     if (p.thermal && p.thermal !== 'nominal') v.push(['thermo', p.thermal[0].toUpperCase() + p.thermal.slice(1), p.thermal === 'fair' ? 'amber' : 'red']);
@@ -329,18 +459,24 @@ function connectContent() {
 }
 
 function renderStage() {
-  const showConnect = !hasFrame || !connected();
+  const paused = P()?.previewPaused || (P()?.captureWarning && !P()?.sessionRunning);
+  const silence = S?.audio?.running && S.audio.noSignal ? 'No mic signal. Check the transmitter and mute switch.' : '';
+  const stale = hasFrame && lastDraw && P()?.isRecording && !paused && performance.now() - lastDraw > 2000;
+  const warning = [stale ? 'Live preview stalled. Check the iPhone.' : '', silence, P()?.captureWarning, S?.link?.message].filter(Boolean).join(' · ');
+  const showConnect = paused || !hasFrame || !connected();
   el.view.classList.toggle('no-frame', showConnect);
   if (showConnect) {
-    const c = connectContent();
-    const k = JSON.stringify(c);
-    if (sig.connect !== k) {
-      sig.connect = k;
-      el.connect.innerHTML = '';
+    const c = paused ? {
+      icon: 'phone', title: P().isRecording ? 'Recording on iPhone' : 'Camera paused',
+      sub: P().isRecording ? 'Mac preview paused to protect the recording. It will resume after you stop.' : P().captureWarning,
+      warning: P().isRecording ? warning : silence,
+    } : connectContent();
+    rebuild('connect', JSON.stringify(c), el.connect, () => {
       const badge = h('div', `rv-connect-badge ${c.tint || ''}`);
       if (c.spin) badge.append(h('span', 'rv-spin')); else badge.append(svg(ICON[c.icon] || ICON.phone));
       el.connect.append(badge, h('h3', '', c.title));
       if (c.sub) el.connect.append(h('p', '', c.sub));
+      if (c.warning) el.connect.append(h('p', 'rv-capture-warning', c.warning));
       if (c.actions) {
         const row = h('div', 'rv-row center');
         const open = h('button', 'rv-btn primary', c.trust ? 'I’ve trusted it · open TetherCam' : 'Open TetherCam');
@@ -350,7 +486,7 @@ function renderStage() {
         row.append(open, re);
         el.connect.append(row);
       }
-    }
+    });
   }
   const p = P();
   el.grid.classList.toggle('show', showGrid && hasFrame);
@@ -358,7 +494,8 @@ function renderStage() {
   el.recBadge.hidden = !(hasFrame && p?.isRecording);
   if (p?.isRecording) el.recTc.textContent = timecode(p.recordingSeconds);
   renderLevel();
-  const msg = S?.link?.message;
+  const msg = warning;
+  $('#rv-alert-close').hidden = !S?.link?.message;
   el.alert.hidden = !msg;
   if (msg) el.alertText.textContent = msg;
 }
@@ -453,21 +590,34 @@ function step(k, dir) {
   if (!p) return;
   const c = p.capabilities;
   switch (k) {
-    case 'iso': setExposure('manual', clamp(p.iso * 2 ** (dir / 3), c.minISO, c.maxISO), p.shutter, null); break;
+    case 'iso':
+      if (!canManualExposure(p)) { openPop(k, tiles[k].b, { showManual: true }); return; }
+      setExposure('manual', clamp(p.iso * 2 ** (dir / 3), c.minISO, c.maxISO), p.shutter > 0 ? p.shutter : null, null);
+      break;
     case 'shutter': {
+      if (!canManualExposure(p)) { openPop(k, tiles[k].b, { showManual: true }); return; }
       const o = shutterOptions(c);
       if (!o.length) return;
       const j = clamp(closestIndex(p.shutter, o) - dir, 0, o.length - 1); // scroll up = longer = brighter
-      setExposure('manual', p.iso, o[j], null);
+      setExposure('manual', p.iso > 0 ? p.iso : null, o[j], null);
       break;
     }
     case 'ev':
       if (p.exposureMode !== 'auto') return;
       setExposure('auto', null, null, Math.round(clamp(p.bias + 0.1 * dir, c.minBias, c.maxBias) * 10) / 10);
       break;
-    case 'wb': setWB('manual', clamp(p.temperature + 100 * dir, 2000, 10000), p.tint); break;
-    case 'tint': setWB('manual', p.temperature, clamp(p.tint + 2 * dir, -150, 150)); break;
-    case 'focus': setFocus('manual', clamp(p.lensPosition + 0.01 * dir, 0, 1)); break;
+    case 'wb':
+      if (!canManualWB(p)) { openPop(k, tiles[k].b, { showManual: true }); return; }
+      setWB('manual', clamp(p.temperature + 100 * dir, 2000, 10000), p.tint);
+      break;
+    case 'tint':
+      if (!canManualWB(p)) { openPop(k, tiles[k].b, { showManual: true }); return; }
+      setWB('manual', p.temperature, clamp(p.tint + 2 * dir, -150, 150));
+      break;
+    case 'focus':
+      if (!canManualFocus(p)) { openPop(k, tiles[k].b, { showManual: true }); return; }
+      setFocus('manual', clamp(p.lensPosition + 0.01 * dir, 0, 1));
+      break;
     case 'zoom': setZoom(clamp(p.zoom * 1.04 ** dir, c.minZoom, Math.min(c.maxZoom, 10))); break;
   }
 }
@@ -492,16 +642,32 @@ function renderDeck() {
     }
     const lk = tiles.lock.b, on = p.settings.lockOnRecord;
     lk.classList.toggle('on', on);
-    lk.innerHTML = `<span class="rv-param-top"><span class="rv-param-label">On record</span></span><span class="rv-param-value small">${on ? 'AE/AWB lock' : 'Free'}</span>`;
+    // In place (it used to be re-set on every update, which swallowed clicks on it).
+    if (lk.dataset.on !== String(on)) {
+      lk.dataset.on = String(on);
+      lk.innerHTML = `<span class="rv-param-top"><span class="rv-param-label">On record</span></span><span class="rv-param-value small">${on ? 'AE/AWB lock' : 'Free'}</span>`;
+    }
+    if (pendingManual && !p.settings.cinematic) {
+      const kind = pendingManual;
+      if (kind === 'exposure' && canManualExposure(p)) {
+        pendingManual = null;
+        setExposure('manual', p.iso > 0 ? p.iso : null, p.shutter > 0 ? p.shutter : null, null);
+      } else if (kind === 'wb' && canManualWB(p)) {
+        pendingManual = null;
+        setWB('manual', p.temperature, p.tint);
+      } else if (kind === 'focus' && canManualFocus(p)) {
+        pendingManual = null;
+        setFocus('manual', p.lensPosition);
+      }
+    }
     if (openParam) updatePop();
-  } else if (openParam) {
-    closePop();
+  } else {
+    pendingManual = null;
+    if (openParam) closePop();
   }
   // Lenses
   const lk = JSON.stringify([p?.capabilities?.lenses, p?.settings?.lens, p?.isRecording]);
-  if (sig.lenses !== lk) {
-    sig.lenses = lk;
-    el.lenses.innerHTML = '';
+  rebuild('lenses', lk, el.lenses, () => {
     if (p) {
       for (const l of p.capabilities.lenses) {
         const b = h('button', `rv-lens${p.settings.lens === l ? ' on' : ''}`);
@@ -512,11 +678,11 @@ function renderDeck() {
         el.lenses.append(b);
       }
     }
-  }
+  });
   // Transport
   const r = recording();
   el.recBtn.classList.toggle('on', r);
-  el.recBtn.disabled = !connected() && !r;
+  el.recBtn.disabled = (!connected() || !P()?.sessionRunning) && !r;
   el.recBtn.setAttribute('aria-label', r ? 'Stop' : 'Record');
   el.tc.textContent = timecode(p?.recordingSeconds || 0);
   el.tc.classList.toggle('live', r);
@@ -525,42 +691,49 @@ function renderDeck() {
   // Meter
   const a = S?.audio;
   const lv = a?.running && a.levels?.length ? a.levels.slice(0, 2) : [];
-  el.meterBars.forEach((bar, i) => {
-    const db = lv.length ? (lv[i] ?? lv[0]) : -90;
-    const f = clamp((Number(db) + 60) / 60, 0, 1);
-    bar.style.transform = `scaleX(${f})`;
-  });
+  el.meterBars.forEach((bar, i) => setMeter(bar, Number(lv.length ? (lv[i] ?? lv[0]) : -90)));
   const dev = a?.devices?.find((d) => d.id === a.selectedID);
-  el.meterName.textContent = a?.running ? (dev?.isDJI ? 'DJI · Mac' : dev?.name || 'Mac input') : a?.permissionDenied ? 'Mic blocked' : 'No mic';
-  el.meterName.classList.toggle('warn', !a?.running);
+  el.meterName.textContent = a?.running && a.noSignal ? 'No mic signal' : a?.running ? (dev?.isDJI ? 'DJI · Mac' : dev?.name || 'Mac input') : a?.permissionDenied ? 'Mic blocked' : 'No mic';
+  el.meterName.classList.toggle('warn', !a?.running || !!a.noSignal);
 }
 
 // ---------- Param popover ----------
 let openParam = null;
+let openAnchor = null;
 let popParts = null;
+let pendingManual = null; // 'exposure' | 'wb' | 'focus' | null: auto-enter manual once Cinematic turns off
+function exitCinematicForManual(kind) {
+  const q = P();
+  if (!q || q.isRecording) return;
+  pendingManual = kind;
+  apply((n) => { n.cinematic = false; });
+}
 function closePop() {
   openParam = null;
+  openAnchor = null;
   popParts = null;
   el.pop.hidden = true;
   el.pop.innerHTML = '';
   Object.values(tiles).forEach((t) => t.b.classList.remove('active'));
 }
 function placePop(anchor) {
+  if (!anchor || el.pop.hidden) return;
   const a = anchor.getBoundingClientRect(), v = el.view.getBoundingClientRect();
   const w = el.pop.offsetWidth, hh = el.pop.offsetHeight;
   const left = clamp(a.left + a.width / 2 - w / 2 - v.left, 10, v.width - w - 10);
   el.pop.style.left = `${left}px`;
   el.pop.style.top = `${a.top - v.top - hh - 10}px`;
 }
-function openPop(k, anchor) {
+function openPop(k, anchor, opts = {}) {
   const p = P();
   if (!p) return;
   closePop();
   openParam = k;
+  openAnchor = anchor;
   anchor.classList.add('active');
   el.pop.innerHTML = '';
   el.pop.hidden = false;
-  popParts = buildPop(k, p);
+  popParts = buildPop(k, p, opts);
   el.pop.append(...popParts.nodes);
   placePop(anchor);
 }
@@ -581,30 +754,66 @@ function evMeter() {
   m.append(track, marks);
   return { el: m, set(ev) { dot.style.left = `${((clamp(ev, -2, 2) + 2) / 4) * 100}%`; dot.classList.toggle('warn', Math.abs(ev) > 1); } };
 }
-function buildPop(k, p) {
-  const c = p.capabilities;
+function unavailManualNote(kind, q) {
+  const box = h('div', 'rv-pop-body');
+  const label = kind === 'exposure' ? 'Manual ISO & shutter aren’t' : kind === 'wb' ? 'Manual white balance isn’t' : 'Manual focus isn’t';
+  if (q.settings?.cinematic) {
+    const why = kind === 'focus'
+      ? 'Cinematic mode owns focus for subject tracking and blur.'
+      : 'iOS’s multi-camera Cinematic mode only allows Auto and Lock.';
+    box.append(h('p', 'rv-note', `${label} available in Cinematic mode. ${why}`));
+    const btn = h('button', 'rv-btn primary small', 'Turn off Cinematic & use Manual');
+    btn.disabled = !!q.isRecording;
+    if (q.isRecording) btn.title = 'Stop recording first to change camera mode';
+    btn.addEventListener('click', () => exitCinematicForManual(kind));
+    const row = h('div', 'rv-row');
+    row.append(btn);
+    box.append(row);
+  } else {
+    box.append(h('p', 'rv-note', `${label} supported on this camera.`));
+  }
+  return box;
+}
+function buildPop(k, p, { showManual = false } = {}) {
   const title = (t) => h('div', 'rv-pop-title', t);
   const MODES = [['auto', 'Auto'], ['locked', 'Lock'], ['manual', 'Manual']];
   if (k === 'iso' || k === 'shutter' || k === 'ev') {
     const body = h('div', 'rv-pop-body');
-    const m = seg(MODES, p.exposureMode, (mode) => { const q = P(); if (!q) return; setExposure(mode, q.iso, q.shutter, mode === 'auto' ? q.bias : null); });
+    let wantUnavail = showManual && !canManualExposure(p);
+    const shownMode = (q) => (wantUnavail && !canManualExposure(q) ? 'manual' : q.exposureMode);
+    const m = seg(MODES, shownMode(p), (mode) => {
+      const q = P(); if (!q) return;
+      if (mode === 'manual' && !canManualExposure(q)) {
+        wantUnavail = true;
+        sync(q);
+        return;
+      }
+      wantUnavail = false;
+      pendingManual = null;
+      setExposure(mode, mode === 'manual' && q.iso > 0 ? q.iso : null, mode === 'manual' && q.shutter > 0 ? q.shutter : null, mode === 'auto' ? q.bias : null);
+    });
     const ev = evMeter();
-    let mode = null, parts = {};
+    let builtKey = '', parts = {};
     const build = (q) => {
-      mode = q.exposureMode;
+      const c = q.capabilities;
+      const sm = shownMode(q);
+      const can = canManualExposure(q);
+      builtKey = JSON.stringify([sm, can, !!q.settings?.cinematic, !!q.isRecording, c.minISO, c.maxISO, c.minShutter, c.maxShutter, c.minBias, c.maxBias]);
       body.innerHTML = '';
       parts = {};
-      if (mode === 'auto') {
+      if (sm === 'manual' && !can) {
+        body.append(unavailManualNote('exposure', q));
+      } else if (sm === 'auto') {
         parts.bias = slider({ label: 'Compensation', min: c.minBias, max: c.maxBias, value: q.bias, fmt: (v) => `${v >= 0 ? '+' : ''}${v.toFixed(1)} EV`, onInput: (v) => setExposure('auto', null, null, Math.round(v * 10) / 10) });
         body.append(parts.bias.el);
-      } else if (mode === 'manual') {
-        parts.iso = slider({ label: 'ISO', min: c.minISO, max: c.maxISO, value: q.iso, log: true, fmt: (v) => String(Math.round(v)), onInput: (v) => { const z = P(); if (!z) return; setExposure('manual', v, z.shutter, null); } });
+      } else if (sm === 'manual') {
+        parts.iso = slider({ label: 'ISO', min: c.minISO, max: c.maxISO, value: q.iso, log: true, fmt: (v) => String(Math.round(v)), onInput: (v) => { const z = P(); if (!z) return; setExposure('manual', v, z.shutter > 0 ? z.shutter : null, null); } });
         const opts = shutterOptions(c);
         const row = h('div', 'rv-shutter');
         const sel = h('select');
         opts.forEach((o) => { const op = h('option', '', shutterLabel(o)); op.value = String(o); sel.append(op); });
-        const send = (i) => { if (!opts.length) return; const z = P(); if (!z) return; setExposure('manual', z.iso, opts[clamp(i, 0, opts.length - 1)], null); };
-        sel.addEventListener('change', () => send(opts.indexOf(+sel.value)));
+        const send = (i) => { if (!opts.length) return; const z = P(); if (!z) return; setExposure('manual', z.iso > 0 ? z.iso : null, opts[clamp(i, 0, opts.length - 1)], null); };
+        sel.addEventListener('change', () => { send(opts.indexOf(+sel.value)); sel.blur(); });
         const prev = h('button', 'rv-btn small', '‹'), next = h('button', 'rv-btn small', '›');
         prev.addEventListener('click', () => { const z = P(); if (!z) return; send(closestIndex(z.shutter, opts) - 1); });
         next.addEventListener('click', () => { const z = P(); if (!z) return; send(closestIndex(z.shutter, opts) + 1); });
@@ -619,52 +828,132 @@ function buildPop(k, p) {
         parts.held = h('p', 'rv-note');
         body.append(parts.held);
       }
+      placePop(openAnchor);
     };
-    build(p);
-    return {
-      nodes: [title('Exposure'), m.el, body, ev.el],
-      update(q) {
-        m.set(q.exposureMode);
-        if (q.exposureMode !== mode) build(q);
-        parts.bias?.set(q.bias);
-        parts.iso?.set(q.iso);
-        parts.shutter?.set(q.shutter);
-        if (parts.held) parts.held.textContent = `Held at ISO ${Math.round(q.iso)}, ${shutterLabel(q.shutter)}.`;
-        ev.set(q.exposureOffset);
-      },
+    const sync = (q) => {
+      const can = canManualExposure(q);
+      if (can) wantUnavail = false;
+      const c = q.capabilities;
+      const sm = shownMode(q);
+      m.set(sm);
+      m.setMuted('manual', !can, q.settings?.cinematic ? 'Not available in Cinematic mode' : 'Not supported on this camera');
+      const key = JSON.stringify([sm, can, !!q.settings?.cinematic, !!q.isRecording, c.minISO, c.maxISO, c.minShutter, c.maxShutter, c.minBias, c.maxBias]);
+      if (key !== builtKey) build(q);
+      parts.bias?.set(q.bias);
+      parts.iso?.set(q.iso);
+      parts.shutter?.set(q.shutter);
+      if (parts.held) parts.held.textContent = `Held at ISO ${Math.round(q.iso)}, ${shutterLabel(q.shutter)}.`;
+      ev.set(q.exposureOffset);
     };
+    sync(p);
+    return { nodes: [title('Exposure'), m.el, body, ev.el], update: sync };
   }
   if (k === 'wb' || k === 'tint') {
+    const body = h('div', 'rv-pop-body');
     let manual = false;
-    const shown = (q) => (q.wbMode === 'locked' && manual ? 'manual' : q.wbMode);
-    const m = seg(MODES, shown(p), (mode) => { manual = mode === 'manual'; const q = P(); if (!q) return; setWB(mode, q.temperature, q.tint); });
-    const temp = slider({ label: 'Temperature', min: 2000, max: 10000, value: p.temperature, fmt: (v) => `${Math.round(v)} K`, trackClass: 'track-temp', onInput: (v) => { manual = true; const q = P(); if (!q) return; setWB('manual', v, q.tint); } });
-    const tint = slider({ label: 'Tint', min: -150, max: 150, value: p.tint, fmt: (v) => `${v >= 0 ? '+' : ''}${Math.round(v)}`, trackClass: 'track-tint', onInput: (v) => { manual = true; const q = P(); if (!q) return; setWB('manual', q.temperature, v); } });
+    let wantUnavail = showManual && !canManualWB(p);
+    const shown = (q) => {
+      if (!canManualWB(q)) return wantUnavail ? 'manual' : q.wbMode;
+      return q.wbMode === 'locked' && manual ? 'manual' : q.wbMode;
+    };
+    const m = seg(MODES, shown(p), (mode) => {
+      const q = P(); if (!q) return;
+      if (mode === 'manual' && !canManualWB(q)) { wantUnavail = true; sync(q); return; }
+      wantUnavail = false;
+      pendingManual = null;
+      manual = mode === 'manual';
+      setWB(mode, q.temperature, q.tint);
+    });
+    const temp = slider({ label: 'Temperature', min: 2000, max: 10000, value: p.temperature, fmt: (v) => `${Math.round(v)} K`, trackClass: 'track-temp', onInput: (v) => { manual = true; const q = P(); if (!q || !canManualWB(q)) return; setWB('manual', v, q.tint); } });
+    const tint = slider({ label: 'Tint', min: -150, max: 150, value: p.tint, fmt: (v) => `${v >= 0 ? '+' : ''}${Math.round(v)}`, trackClass: 'track-tint', onInput: (v) => { manual = true; const q = P(); if (!q || !canManualWB(q)) return; setWB('manual', q.temperature, v); } });
     const presets = h('div', 'rv-presets');
     const PRE = [['Tungsten', 3200], ['Fluoresc.', 4300], ['Daylight', 5600], ['Cloudy', 6500]];
     const pbtn = PRE.map(([name, k2]) => {
       const b = h('button', 'rv-preset');
       b.append(h('b', '', `${k2}`), h('span', '', name));
-      b.addEventListener('click', () => { manual = true; setWB('manual', k2, 0); });
+      b.addEventListener('click', () => { const q = P(); if (!q || !canManualWB(q)) return; manual = true; setWB('manual', k2, 0); });
       presets.append(b);
       return [k2, b];
     });
-    return {
-      nodes: [title('White balance'), m.el, temp.el, tint.el, presets],
-      update(q) {
-        m.set(shown(q)); temp.set(q.temperature); tint.set(q.tint);
+    let builtKey = '', held = null;
+    const sync = (q) => {
+      const can = canManualWB(q);
+      if (can && wantUnavail) { wantUnavail = false; manual = true; }
+      const sm = shown(q);
+      m.set(sm);
+      m.setMuted('manual', !can, q.settings?.cinematic ? 'Not available in Cinematic mode' : 'Not supported on this camera');
+      const key = JSON.stringify([can, sm === 'manual' && !can, !can && sm === 'locked', !!q.settings?.cinematic, !!q.isRecording]);
+      if (key !== builtKey) {
+        builtKey = key;
+        body.innerHTML = '';
+        held = null;
+        if (can) {
+          body.append(temp.el, tint.el, presets);
+        } else if (sm === 'manual') {
+          body.append(unavailManualNote('wb', q));
+        } else {
+          held = h('p', 'rv-note');
+          body.append(held);
+        }
+        placePop(openAnchor);
+      }
+      if (can) {
+        temp.set(q.temperature); tint.set(q.tint);
         for (const [k2, b] of pbtn) b.classList.toggle('on', Math.abs(Math.round(q.temperature) - k2) < 30 && q.wbMode !== 'auto');
-      },
+      } else if (held) {
+        held.textContent = q.wbMode === 'locked'
+          ? `Held at ${Math.round(q.temperature)} K, tint ${q.tint >= 0 ? '+' : ''}${Math.round(q.tint)}.`
+          : `Auto (${Math.round(q.temperature)} K, tint ${q.tint >= 0 ? '+' : ''}${Math.round(q.tint)}).`;
+      }
     };
+    sync(p);
+    return { nodes: [title('White balance'), m.el, body], update: sync };
   }
   if (k === 'focus') {
+    const body = h('div', 'rv-pop-body');
     let manual = false;
-    const shown = (q) => (q.focusMode === 'locked' && manual ? 'manual' : q.focusMode);
-    const m = seg(MODES, shown(p), (mode) => { manual = mode === 'manual'; const q = P(); if (!q) return; setFocus(mode, q.lensPosition); });
-    const d = slider({ label: 'Distance', min: 0, max: 1, value: p.lensPosition, fmt: (v) => (v < 0.02 ? 'Near' : v > 0.98 ? 'Far' : v.toFixed(2)), onInput: (v) => { manual = true; setFocus('manual', v); } });
-    return { nodes: [title('Focus'), m.el, d.el, h('p', 'rv-note', 'Click the image to focus and meter on a point.')], update(q) { m.set(shown(q)); d.set(q.lensPosition); } };
+    let wantUnavail = showManual && !canManualFocus(p);
+    const shown = (q) => {
+      if (!canManualFocus(q)) return wantUnavail ? 'manual' : q.focusMode;
+      return q.focusMode === 'locked' && manual ? 'manual' : q.focusMode;
+    };
+    const m = seg(MODES, shown(p), (mode) => {
+      const q = P(); if (!q) return;
+      if (mode === 'manual' && !canManualFocus(q)) { wantUnavail = true; sync(q); return; }
+      wantUnavail = false;
+      pendingManual = null;
+      manual = mode === 'manual';
+      setFocus(mode, q.lensPosition);
+    });
+    const d = slider({ label: 'Distance', min: 0, max: 1, value: p.lensPosition, fmt: (v) => (v < 0.02 ? 'Near' : v > 0.98 ? 'Far' : v.toFixed(2)), onInput: (v) => { manual = true; const q = P(); if (!q || !canManualFocus(q)) return; setFocus('manual', v); } });
+    const tip = h('p', 'rv-note', 'Click the image to focus and meter on a point.');
+    let builtKey = '';
+    const sync = (q) => {
+      const can = canManualFocus(q);
+      if (can && wantUnavail) { wantUnavail = false; manual = true; }
+      const sm = shown(q);
+      m.set(sm);
+      m.setMuted('manual', !can, q.settings?.cinematic ? 'Not available in Cinematic mode' : 'Not supported on this camera');
+      const key = JSON.stringify([can, sm === 'manual' && !can, !!q.settings?.cinematic, !!q.isRecording]);
+      if (key !== builtKey) {
+        builtKey = key;
+        body.innerHTML = '';
+        if (can) {
+          body.append(d.el, tip);
+        } else if (sm === 'manual') {
+          body.append(unavailManualNote('focus', q));
+        } else {
+          body.append(h('p', 'rv-note', q.settings?.cinematic ? 'Cinematic tracks subjects automatically. Click a subject to track it, or switch to Lock.' : 'Click the image to focus and meter on a point.'));
+        }
+        placePop(openAnchor);
+      }
+      if (can) d.set(q.lensPosition);
+    };
+    sync(p);
+    return { nodes: [title('Focus'), m.el, body], update: sync };
   }
   if (k === 'zoom') {
+    const c = p.capabilities;
     const max = Math.max(c.minZoom + 0.1, Math.min(c.maxZoom, 10));
     const z = slider({ label: 'Zoom', min: c.minZoom, max, value: p.zoom, log: true, fmt: (v) => `${v.toFixed(2)}×`, onInput: (v) => setZoom(v) });
     const presets = h('div', 'rv-presets');
@@ -704,14 +993,29 @@ function renderTakes() {
   const takes = (S?.takes || []).filter((t) => t.inProject || ['starting', 'recording', 'finishing', 'downloading', 'syncing'].includes(t.status));
   const dl = S?.link?.download;
   const files = S?.link?.files || [];
-  const k = JSON.stringify([takes, dl && [dl.name, Math.round((dl.received / Math.max(1, dl.total)) * 200)], files, folder, TR?.takeID, connected()]);
-  if (sig.takes === k) return;
-  // Don't rebuild under an open confirmation.
-  if (el.paneTakes.querySelector('.confirming')) return;
-  sig.takes = k;
+  // Download progress is updated in place below, not part of the key (it used to rebuild the list 200 times
+  // per download, swallowing clicks on every button in it).
+  // Same for a take's progress line (a Cinematic render or a sync reports every percent).
+  const k = JSON.stringify([takes.map((t) => ({ ...t, detail: !!t.detail })), dl?.name, files, folder, TR?.takeID, connected()]);
   const pane = el.paneTakes;
-  const scroll = pane.scrollTop;
-  pane.innerHTML = '';
+  // Don't rebuild under an open confirmation.
+  if (!pane.querySelector('.confirming')) rebuild('takes', k, pane, () => buildTakes(takes, dl, files));
+  if (takesProgress && dl) {
+    takesProgress.fill.style.transform = `scaleX(${clamp(dl.received / Math.max(1, dl.total), 0, 1)})`;
+    const text = `${bytes(dl.received)} of ${bytes(dl.total)}`;
+    if (takesProgress.text.textContent !== text) takesProgress.text.textContent = text;
+  }
+  for (const t of takes) {
+    const p = takeDetails.get(t.id);
+    if (p && t.detail && p.textContent !== t.detail) p.textContent = t.detail;
+  }
+}
+const takeDetails = new Map();
+let takesProgress = null;
+function buildTakes(takes, dl, files) {
+  const pane = el.paneTakes;
+  takesProgress = null;
+  takeDetails.clear();
 
   const head = h('div', 'rv-sec-head');
   head.append(h('h4', '', 'Takes in this project'));
@@ -730,19 +1034,22 @@ function renderTakes() {
     top.append(h('i', 'rv-dot'), h('b', '', takeName(t)), h('span', 'rv-take-status', t.label));
     li.append(top);
     if (!t.inProject) li.append(h('p', 'rv-take-detail', 'Recorded into another project.'));
-    if (t.status === 'downloading' && dl) {
+    if (t.status === 'downloading' && dl?.name === t.id + '.mov') {
       const bar = h('div', 'rv-progress');
       const fill = h('i');
-      fill.style.transform = `scaleX(${clamp(dl.received / Math.max(1, dl.total), 0, 1)})`;
       bar.append(fill);
-      li.append(bar, h('p', 'rv-take-detail mono', `${bytes(dl.received)} of ${bytes(dl.total)}`));
+      const text = h('p', 'rv-take-detail mono', '');
+      li.append(bar, text);
+      takesProgress = { fill, text };
     }
     if (t.failure) li.append(h('p', 'rv-take-fail', t.failure));
-    if (t.detail) li.append(h('p', 'rv-take-detail', t.detail));
+    if (t.detail) { const d = h('p', 'rv-take-detail', t.detail); takeDetails.set(t.id, d); li.append(d); }
     if (t.status === 'done' || t.status === 'failed') {
       const row = h('div', 'rv-row');
       const fin = h('button', 'rv-btn small'); fin.append(svg(ICON.folder), h('span', '', 'Show'));
-      fin.addEventListener('click', () => cmd('reveal', { id: t.id }));
+      // Revealed by the app (open -R), not by the recorder engine: a background helper process can't reliably
+      // bring Finder forward.
+      fin.addEventListener('click', () => desk.edit.revealPath(t.output || t.folder));
       const rs = h('button', 'rv-btn small'); rs.append(svg(ICON.resync), h('span', '', 'Re-sync'));
       rs.addEventListener('click', () => cmd('resync', { id: t.id }));
       row.append(fin, rs);
@@ -774,7 +1081,7 @@ function renderTakes() {
     const info = h('div', 'rv-file-info');
     info.append(h('b', '', f.name), h('span', '', bytes(f.size)));
     const imp = h('button', 'rv-btn small'); imp.append(svg(ICON.download), h('span', '', 'Import'));
-    imp.title = 'Copy into this project (iPhone audio only)';
+    imp.title = 'Copy into this project and recover any matching Mac audio';
     imp.addEventListener('click', () => cmd('import', { name: f.name }));
     const del = h('button', 'rv-icbtn danger'); del.append(svg(ICON.trash)); del.title = 'Delete from the iPhone';
     del.addEventListener('click', () => {
@@ -791,7 +1098,6 @@ function renderTakes() {
     fl.append(li);
   }
   pane.append(fl);
-  pane.scrollTop = scroll;
 }
 
 function section(title) { const s = h('section', 'rv-sec'); s.append(h('h4', '', title)); return s; }
@@ -800,33 +1106,34 @@ function nativeSelect(options, value, onPick, disabled) {
   const sel = h('select', 'rv-select');
   for (const [v, l] of options) { const o = h('option', '', l); o.value = v == null ? '' : String(v); if ((v ?? '') === (value ?? '')) o.selected = true; sel.append(o); }
   sel.disabled = !!disabled;
-  sel.addEventListener('change', () => onPick(sel.value === '' ? null : sel.value));
+  // Let go of focus once picked, so the pane can update again (it waits while a dropdown has focus).
+  sel.addEventListener('change', () => { onPick(sel.value === '' ? null : sel.value); sel.blur(); });
+  sel.addEventListener('blur', () => schedule());
   return sel;
 }
 let setupMeters = [];
 function renderSetup() {
   const a = S?.audio, st = S?.settings, p = P(), inst = S?.installer, link = S?.link;
-  const k = JSON.stringify([a && { ...a, levels: null }, st, p && [p.settings.orientation, p.isRecording, p.activeFormat, p.micName], inst, link && [link.attached, link.status, link.clockRTT && Math.round(link.clockRTT * 1e5)], running]);
-  if (sig.setup !== k) {
-    const active = document.activeElement;
-    if (!(active && el.paneSetup.contains(active) && active.type === 'range')) {
-      sig.setup = k;
-      const scroll = el.paneSetup.scrollTop;
-      el.paneSetup.innerHTML = '';
-      buildSetup(a, st, p, inst, link);
-      el.paneSetup.scrollTop = scroll;
-    }
-  }
+  // Only what the pane shows as controls goes in the key: live numbers (levels, the USB clock) are updated in
+  // place below. With the clock's jitter in the key the pane was rebuilt many times a second, so nothing could
+  // be clicked or picked.
+  // The speech model's download percentage too; the channel count does decide how many meters there are.
+  const k = JSON.stringify([a && { ...a, levels: a.levels?.length || 0, recording: null }, st && { ...st, modelStatus: !!st.modelStatus }, p && [p.settings.orientation, p.isRecording, p.activeFormat, p.micName], inst, link && [link.attached, link.status, !!link.clockRTT], running]);
+  rebuild('setup', k, el.paneSetup, () => buildSetup(a, st, p, inst, link));
   const lv = a?.levels || [];
-  setupMeters.forEach(({ bar, num }, i) => {
-    const db = Number(lv[i] ?? -90);
-    bar.style.transform = `scaleX(${clamp((db + 60) / 60, 0, 1)})`;
-    num.textContent = db > -59 ? Math.round(db) : '−∞';
-  });
+  setupMeters.forEach(({ bar, num }, i) => setMeter(bar, Number(lv[i] ?? -90), num));
+  if (setupModel && st?.modelStatus && setupModel.textContent !== st.modelStatus) setupModel.textContent = st.modelStatus;
+  if (setupClock) {
+    const text = link?.clockRTT ? `USB clock sync ±${(link.clockRTT * 500).toFixed(2)} ms` : '';
+    if (setupClock.textContent !== text) setupClock.textContent = text;
+  }
 }
+let setupClock = null, setupModel = null;
 function buildSetup(a, st, p, inst, link) {
   const pane = el.paneSetup;
   setupMeters = [];
+  setupClock = null;
+  setupModel = null;
   // Input
   const inp = section('Microphone on this Mac');
   if (a) {
@@ -863,9 +1170,9 @@ function buildSetup(a, st, p, inst, link) {
       let langs = st.languages.map((l) => [l.id, l.name]);
       if (!langs.some(([id]) => id === st.language)) langs = [[st.language, st.language], ...langs];
       tr.append(field('Language', nativeSelect(langs, st.language, (v) => cmd('setting', { key: 'language', value: v }))));
-      if (st.modelStatus) tr.append(h('p', 'rv-note', st.modelStatus));
+      if (st.modelStatus) { setupModel = h('p', 'rv-note', st.modelStatus); tr.append(setupModel); }
     }
-    tr.append(slider({ label: 'Split at pauses longer than', min: 0.4, max: 3, value: st.minPause, fmt: (v) => `${v.toFixed(1)} s`, onInput: () => {}, onCommit: (v) => cmd('setting', { key: 'minPause', value: Math.round(v * 10) / 10 }) }).el);
+    tr.append(slider({ label: 'Split at pauses longer than', min: 0.4, max: 8, log: true, value: st.minPause, fmt: (v) => `${v.toFixed(1)} s`, onInput: () => {}, onCommit: (v) => cmd('setting', { key: 'minPause', value: Math.round(v * 10) / 10 }) }).el);
     tr.append(slider({ label: 'Finger-snap sensitivity', min: 0, max: 1, value: st.snapSensitivity, fmt: (v) => (v < 0.34 ? 'Strict' : v < 0.67 ? 'Normal' : 'Sensitive'), onInput: () => {}, onCommit: (v) => cmd('setting', { key: 'snapSensitivity', value: v }) }).el);
     tr.append(h('p', 'rv-note', 'Snap your fingers after a mistake (or press ⌘E): what you just said turns red and is split off there, and the editor cuts it. Click a red mark to remove it, or ✂ on any segment to add one. Each take gets a transcript (.md, .json, .srt) timed to the final video, ready to hand to an AI editor.'));
     pane.append(tr);
@@ -884,7 +1191,8 @@ function buildSetup(a, st, p, inst, link) {
     const o = section('Output');
     o.append(toggle('Keep the iPhone mic as a muted 2nd track', st.keepScratch, (v) => cmd('setting', { key: 'keepScratch', value: v })));
     o.append(toggle('Delete from the iPhone after copying', st.deleteFromPhone, (v) => cmd('setting', { key: 'deleteFromPhone', value: v })));
-    if (link?.clockRTT) o.append(h('p', 'rv-note mono', `USB clock sync ±${(link.clockRTT * 500).toFixed(2)} ms`));
+    setupClock = h('p', 'rv-note mono', '');
+    o.append(setupClock);
     pane.append(o);
   }
 
@@ -910,211 +1218,260 @@ function buildSetup(a, st, p, inst, link) {
 }
 
 // ---------- Transcript ----------
+// The transcript is a stack that only ever moves smoothly: rows are updated in place (never torn down and rebuilt),
+// new ones unfold at the bottom, removed ones fold away, the list glides to the newest line, and words still being
+// heard stay on screen until their final text lands, so nothing blinks or jumps.
+const TR_ANIM = { enter: 340, exit: 220 };
+const reduceMotion = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
 let trTakeID = null;
-let trRows = [];      // [{ key, gapEl, rowEl, txtEl, volEl }]
-let trEmptyEl = null;
-let trEmptyKey = '';
-let trVolOnlyEl = null;
-let trErrEl = null;
+let trRows = [];          // one entry per segment index (see makeRow)
+const trTail = { empty: null, err: null };
+let trFollow = true;      // keep the newest line in view; off while you scroll back through the take
+let trGlide = 0, trGlideUntil = 0;
+let trHeld = { text: '', base: '', until: 0 }, trHeldTimer = 0;
+let trSpeaking = false;
+let trHead = null;
+
+el.trList.addEventListener('wheel', (e) => { if (e.deltaY < 0) { trFollow = false; } }, { passive: true });
+el.trList.addEventListener('scroll', () => {
+  const l = el.trList;
+  if (l.scrollHeight - l.scrollTop - l.clientHeight < 40) trFollow = true;
+}, { passive: true });
+
+function glideToBottom(instant) {
+  const l = el.trList;
+  if (instant || reduceMotion()) { cancelAnimationFrame(trGlide); trGlide = 0; l.scrollTop = l.scrollHeight; return; }
+  trGlideUntil = performance.now() + TR_ANIM.enter + 80;   // rows still unfolding keep growing the list
+  if (trGlide) return;
+  const step = () => {
+    const target = l.scrollHeight - l.clientHeight;
+    const d = target - l.scrollTop;
+    if (!trFollow || (Math.abs(d) < 1 && performance.now() > trGlideUntil)) { trGlide = 0; return; }
+    if (Math.abs(d) >= 1) l.scrollTop += Math.sign(d) * Math.max(1, Math.abs(d) * 0.2);
+    trGlide = requestAnimationFrame(step);
+  };
+  trGlide = requestAnimationFrame(step);
+}
+
+function unfold(node) {
+  if (reduceMotion()) return;
+  const hgt = node.offsetHeight;
+  node.style.overflow = 'hidden';
+  const a = node.animate(
+    [{ height: '0px', opacity: 0, transform: 'translateY(10px)' }, { height: `${hgt}px`, opacity: 1, transform: 'none' }],
+    { duration: TR_ANIM.enter, easing: 'cubic-bezier(.2,.8,.2,1)' });
+  a.onfinish = a.oncancel = () => { node.style.overflow = ''; };
+}
+function foldAway(node) {
+  if (reduceMotion() || !node.isConnected) { node.remove(); return; }
+  const hgt = node.offsetHeight;
+  node.style.overflow = 'hidden';
+  node.style.pointerEvents = 'none';
+  const a = node.animate([{ height: `${hgt}px`, opacity: 1 }, { height: '0px', opacity: 0 }],
+    { duration: TR_ANIM.exit, easing: 'ease-in', fill: 'forwards' });
+  a.onfinish = () => node.remove();
+}
 
 function renderTranscriptHeader(t) {
-  el.trHead.innerHTML = '';
+  if (!trHead || !trHead.root.isConnected) {
+    el.trHead.innerHTML = '';
+    const live = h('span', 'rv-live'), dot = h('i'), label = h('span', 'rv-live-label');
+    live.append(dot, label);
+    const take = h('span', 'rv-tr-take');
+    const right = h('span', 'rv-tr-stats');
+    const snaps = h('span', 'red'), retakes = h('span', 'amber'), count = h('span', '');
+    right.append(snaps, retakes, count);
+    el.trHead.append(live, take, right);
+    trHead = { root: live, live, label, take, snaps, retakes, count };
+  }
+  const H = trHead;
+  H.live.hidden = !t?.live;
+  H.take.hidden = !!t?.live;
   if (t?.live) {
-    const speaking = t.silence <= 0.3;
-    const s = h('span', `rv-live ${speaking ? 'speaking' : ''}`);
-    s.append(h('i'), h('span', '', t.silence >= 0.5 ? `pause ${t.silence.toFixed(1)} s` : 'speaking'));
-    if (t.silence >= t.minPause) s.classList.add('split');
-    el.trHead.append(s);
-  } else if (t?.takeID) {
-    el.trHead.append(h('span', 'rv-tr-take', takeName({ id: t.takeID })));
-  } else el.trHead.append(h('span', 'rv-tr-take', 'Transcript'));
-  const right = h('span', 'rv-tr-stats');
-  if (t?.snaps) right.append(h('span', 'red', `✂ ${t.snaps}`));
-  const retakes = (t?.segments || []).filter((s) => s.retakeOf).length;
-  if (retakes) right.append(h('span', 'amber', `↺ ${retakes}`));
-  right.append(h('span', '', `${(t?.segments || []).length} segments`));
-  el.trHead.append(right);
+    // Hysteresis: the gap between two syllables isn't a pause, so the light doesn't flicker while you talk.
+    if (t.silence <= 0.25) trSpeaking = true;
+    else if (t.silence >= 0.7) trSpeaking = false;
+    H.live.classList.toggle('speaking', trSpeaking);
+    H.live.classList.toggle('split', t.silence >= t.minPause);
+    const text = trSpeaking ? 'speaking' : `pause ${(Math.floor(t.silence * 2) / 2).toFixed(1)} s`;   // half-second steps
+    if (H.label.textContent !== text) H.label.textContent = text;
+  } else {
+    const text = t?.takeID ? takeName({ id: t.takeID }) : 'Transcript';
+    if (H.take.textContent !== text) H.take.textContent = text;
+  }
+  const segs = t?.segments || [];
+  const nRetakes = segs.filter((s) => s.retakeOf).length;
+  H.snaps.hidden = !t?.snaps; H.snaps.textContent = t?.snaps ? `✂ ${t.snaps}` : '';
+  H.retakes.hidden = !nRetakes; H.retakes.textContent = nRetakes ? `↺ ${nRetakes}` : '';
+  const c = `${segs.length} segment${segs.length === 1 ? '' : 's'}`;
+  if (H.count.textContent !== c) H.count.textContent = c;
 }
 
-function buildTranscriptRow(s, nextStart, last, live, volatileText) {
-  let gapEl = null;
-  if (s.id > 1 && s.pauseBefore >= 1) {
-    gapEl = h('div', 'rv-gap');
-    gapEl.append(h('i'), h('span', '', `${s.pauseBefore.toFixed(1)} s`), h('i'));
-  }
-  const rowEl = h('div', `rv-seg-row${last ? ' last' : ''}${s.snap != null ? ' snapped' : ''}`);
-  if (s.snap != null) rowEl.title = 'Marked as a mistake: the editor cuts it';
-  rowEl.append(h('span', 'rv-seg-tc', timecode(s.start)));
+function makeRow() {
+  const item = h('div', 'rv-seg-item');
+  const row = h('div', 'rv-seg-row');
+  const tc = h('span', 'rv-seg-tc');
   const body = h('div', 'rv-seg-body');
-  const txtEl = h('p', 'rv-seg-text', s.text || (last && volatileText ? '' : '…'));
-  let volEl = null;
-  if (last && volatileText) {
-    volEl = h('span', 'volatile', `${s.text ? ' ' : ''}${volatileText}`);
-    txtEl.append(volEl);
-  }
-  body.append(txtEl);
-  if (s.retakeOf || s.snap != null) {
-    const tags = h('div', 'rv-tags');
-    if (s.retakeOf) tags.append(h('span', 'rv-tag amber', `↺ retake of #${s.retakeOf}`));
-    if (s.snap != null) {
-      const tag = h('button', 'rv-tag red', `✂ mistake · ${s.manual ? 'marked' : `snap ${timecode(s.snap)}`}`);
-      tag.title = 'Not a mistake? Click to remove the mark';
-      tag.addEventListener('click', () => cmd('mark', { t: s.snap }));
-      tags.append(tag);
-    }
-    body.append(tags);
-  }
+  const txt = h('p', 'rv-seg-text');
+  const fin = document.createTextNode('');
+  const vol = h('span', 'volatile');
+  txt.append(fin, vol);
+  body.append(txt);
   const side = h('span', 'rv-seg-side');
-  side.append(h('span', 'rv-seg-id', `#${s.id}`));
-  if (s.snap == null && !(last && live)) {
-    const mk = h('button', 'rv-seg-mark', '✂');
-    mk.title = 'Mark as a mistake (the editor cuts it)';
-    mk.addEventListener('click', () => cmd('mark', { t: Math.min(s.end + 0.05, nextStart != null ? nextStart - 0.05 : s.end + 0.05) }));
-    side.append(mk);
-  }
-  rowEl.append(body, side);
-  return { gapEl, rowEl, txtEl, volEl };
+  const id = h('span', 'rv-seg-id');
+  const mk = h('button', 'rv-seg-mark', '✂');
+  mk.title = 'Mark as a mistake (the editor cuts it)';
+  side.append(id, mk);
+  row.append(tc, body, side);
+  item.append(row);
+  const r = { item, row, tc, body, txt, fin, vol, newEl: null, id, mk, gap: null, gapText: null, tags: null,
+    text: null, volText: null, gapKey: null, tagsKey: null, cls: null, markAt: null };
+  mk.addEventListener('click', () => { if (r.markAt != null) cmd('mark', { t: r.markAt }); });
+  return r;
 }
 
-function syncTranscriptTail(t, segs) {
-  const list = el.trList;
-  const emptyText = (!segs.length && !t?.volatile)
+function setRowText(r, text, vol) {
+  if (text === r.text && vol === r.volText) return;
+  if (text !== r.text) {
+    // Words that just turned final fade in where they are; everything before them stays put.
+    const grew = !!r.text && text.startsWith(r.text) && !reduceMotion();
+    r.newEl?.remove();
+    r.newEl = null;
+    r.fin.nodeValue = grew ? r.text : text;
+    if (grew) {
+      r.newEl = h('span', 'rv-new', text.slice(r.text.length));
+      r.txt.insertBefore(r.newEl, r.vol);
+    }
+    r.text = text;
+  }
+  r.volText = vol;
+  const v = vol ? `${text ? ' ' : ''}${vol}` : (text ? '' : '…');
+  if (r.vol.textContent !== v) r.vol.textContent = v;
+}
+
+function fillRow(r, s, i, segs, live, vol) {
+  const last = i === segs.length - 1;
+  const gapKey = s.id > 1 && s.pauseBefore >= 1 ? `${s.pauseBefore.toFixed(1)} s` : '';
+  if (gapKey !== r.gapKey) {
+    r.gapKey = gapKey;
+    if (gapKey) {
+      if (!r.gap) { r.gap = h('div', 'rv-gap'); r.gapText = h('span'); r.gap.append(h('i'), r.gapText, h('i')); r.item.prepend(r.gap); }
+      r.gapText.textContent = gapKey;
+    } else if (r.gap) { r.gap.remove(); r.gap = null; }
+  }
+  const cls = `rv-seg-row${last ? ' last' : ''}${s.snap != null ? ' snapped' : ''}`;
+  if (cls !== r.cls) {
+    r.cls = cls;
+    r.row.className = cls;
+    r.row.title = s.snap != null ? 'Marked as a mistake: the editor cuts it' : '';
+  }
+  const tc = s.virtual ? '' : timecode(s.start);
+  if (r.tc.textContent !== tc) r.tc.textContent = tc;
+  const idText = s.virtual ? '' : `#${s.id}`;
+  if (r.id.textContent !== idText) r.id.textContent = idText;
+  setRowText(r, s.text || '', last ? vol : '');
+  const tagsKey = `${s.retakeOf ?? ''}|${s.snap ?? ''}|${s.manual ? 1 : 0}`;
+  if (tagsKey !== r.tagsKey) {
+    r.tagsKey = tagsKey;
+    r.tags?.remove();
+    r.tags = null;
+    if (s.retakeOf || s.snap != null) {
+      r.tags = h('div', 'rv-tags');
+      if (s.retakeOf) r.tags.append(h('span', 'rv-tag amber', `↺ retake of #${s.retakeOf}`));
+      if (s.snap != null) {
+        const tag = h('button', 'rv-tag red', `✂ mistake · ${s.manual ? 'marked' : `snap ${timecode(s.snap)}`}`);
+        tag.title = 'Not a mistake? Click to remove the mark';
+        const at = s.snap;
+        tag.addEventListener('click', () => cmd('mark', { t: at }));
+        r.tags.append(tag);
+      }
+      r.body.append(r.tags);
+    }
+  }
+  const nextStart = segs[i + 1] ? segs[i + 1].start : null;
+  const showMark = !s.virtual && s.snap == null && !(last && live);
+  r.mk.hidden = !showMark;
+  r.markAt = showMark ? Math.min(s.end + 0.05, nextStart != null ? nextStart - 0.05 : s.end + 0.05) : null;
+}
+
+/** The words being heard right now. When they turn final the engine clears them a moment before the final text
+ *  arrives; holding them until it does (at most 1.5 s) is what keeps the last line from blinking. */
+function heardText(t, segs) {
+  const v = t?.volatile || '';
+  const base = segs.length ? (segs[segs.length - 1].text || '') : '';
+  const now = performance.now();
+  if (v) { trHeld = { text: v, base, until: now + 1500 }; return v; }
+  if (t?.live && trHeld.text && now < trHeld.until && base === trHeld.base && segs.length) {
+    clearTimeout(trHeldTimer);
+    trHeldTimer = setTimeout(() => reconcileTranscript(false), trHeld.until - now + 20);
+    return trHeld.text;
+  }
+  trHeld.text = '';
+  return '';
+}
+
+function syncTail(t, shown) {
+  const emptyText = !shown
     ? (t?.live ? 'Listening…' : t?.enabled === false ? 'Live transcript is off (Setup).' : 'What you say appears here while you record, split at pauses and finger snaps.')
     : '';
-  let changed = false;
-  if (emptyText) {
-    if (!trEmptyEl) { trEmptyEl = h('p', 'rv-empty big', emptyText); list.append(trEmptyEl); changed = true; }
-    else if (trEmptyKey !== emptyText) { trEmptyEl.textContent = emptyText; changed = true; }
-    trEmptyKey = emptyText;
-  } else if (trEmptyEl) {
-    trEmptyEl.remove(); trEmptyEl = null; trEmptyKey = ''; changed = true;
-  }
-  const volOnly = (!segs.length && t?.volatile) ? t.volatile : '';
-  if (volOnly) {
-    if (!trVolOnlyEl) { trVolOnlyEl = h('p', 'rv-seg-text volatile', volOnly); list.append(trVolOnlyEl); changed = true; }
-    else if (trVolOnlyEl.textContent !== volOnly) { trVolOnlyEl.textContent = volOnly; changed = true; }
-  } else if (trVolOnlyEl) {
-    trVolOnlyEl.remove(); trVolOnlyEl = null; changed = true;
-  }
   const errText = t?.error ? `Transcription: ${t.error}` : '';
-  if (errText) {
-    if (!trErrEl) { trErrEl = h('p', 'rv-note warn', errText); list.append(trErrEl); changed = true; }
-    else if (trErrEl.textContent !== errText) { trErrEl.textContent = errText; changed = true; }
-  } else if (trErrEl) {
-    trErrEl.remove(); trErrEl = null; changed = true;
+  let changed = false;
+  for (const [k, text, cls] of [['empty', emptyText, 'rv-empty big'], ['err', errText, 'rv-note warn']]) {
+    const cur = trTail[k];
+    if (text) {
+      if (!cur) { trTail[k] = h('p', `${cls} rv-fade-in`, text); el.trList.append(trTail[k]); changed = true; }
+      else if (cur.textContent !== text) { cur.textContent = text; changed = true; }
+    } else if (cur) { foldAway(cur); trTail[k] = null; changed = true; }
   }
   return changed;
 }
 
-function setRowVolatile(entry, segText, vol) {
-  entry.vol = vol;
-  if (!segText) {
-    if (vol) {
-      if (entry.txtEl.firstChild?.nodeType === 3) entry.txtEl.firstChild.nodeValue = '';
-    } else {
-      if (entry.volEl) { entry.volEl.remove(); entry.volEl = null; }
-      entry.txtEl.textContent = '…';
-      return;
-    }
-  }
-  if (vol) {
-    const text = `${segText ? ' ' : ''}${vol}`;
-    if (!entry.volEl || entry.volEl.parentNode !== entry.txtEl) {
-      entry.volEl = h('span', 'volatile', text);
-      entry.txtEl.append(entry.volEl);
-    } else {
-      entry.volEl.textContent = text;
-    }
-  } else if (entry.volEl) {
-    entry.volEl.remove();
-    entry.volEl = null;
-  }
-}
-
-function updateTranscriptVolatile() {
+function reconcileTranscript(force) {
   if (!visible || tab !== 'transcript') return;
   const t = TR;
   renderTranscriptHeader(t);
   const list = el.trList;
-  const atBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 60;
-  const segs = t?.segments || [];
-  let changed = false;
-  if (segs.length && trRows.length === segs.length) {
-    const lastSeg = segs[segs.length - 1];
-    const entry = trRows[trRows.length - 1];
-    const vol = t?.volatile || '';
-    if (vol !== entry.vol) {
-      setRowVolatile(entry, lastSeg.text, vol);
-      changed = true;
-    }
-  }
-  if (syncTranscriptTail(t, segs)) changed = true;
-  if (changed && (atBottom || t?.live)) list.scrollTop = list.scrollHeight;
-}
-
-function renderTranscript(force = false) {
-  if (!visible || tab !== 'transcript') return;
-  const t = TR;
-  renderTranscriptHeader(t);
-  const list = el.trList;
-  const atBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 60;
-  const segs = t?.segments || [];
   const takeID = t?.takeID ?? null;
-  if (force || takeID !== trTakeID) {
+  const reset = force || takeID !== trTakeID;
+  if (reset) {
+    if (takeID !== trTakeID) trFollow = true;
     trTakeID = takeID;
     trRows = [];
-    trEmptyEl = null; trEmptyKey = '';
-    trVolOnlyEl = null;
-    trErrEl = null;
+    trTail.empty = trTail.err = null;
+    trHeld.text = '';
     list.innerHTML = '';
   }
+  const animate = !reset;
+  let segs = t?.segments || [];
+  const vol = heardText(t, segs);
+  // Words heard before the first segment exists go into what becomes that segment's row, so it doesn't jump.
+  if (!segs.length && vol) segs = [{ id: 1, start: 0, end: 0, text: '', pauseBefore: 0, virtual: true }];
 
-  let changed = false;
-  // Remove trailing rows if segment count shrank (e.g. a snap was dismissed and merged two segments).
+  let changed = reset;
   while (trRows.length > segs.length) {
     const old = trRows.pop();
-    old.gapEl?.remove();
-    old.rowEl.remove();
+    if (animate) foldAway(old.item); else old.item.remove();
     changed = true;
   }
-
-  const tailAnchor = () => trEmptyEl || trVolOnlyEl || trErrEl || null;
+  const anchor = () => trTail.empty || trTail.err || null;
   for (let i = 0; i < segs.length; i++) {
-    const s = segs[i];
-    const last = i === segs.length - 1;
-    const nextStart = segs[i + 1] ? segs[i + 1].start : null;
-    const vol = (last && t?.volatile) ? t.volatile : '';
-    const showMark = s.snap == null && !(last && t?.live);
-    const key = `${s.id}|${s.start}|${s.end}|${s.text}|${s.retakeOf ?? ''}|${s.snap ?? ''}|${s.manual ? 1 : 0}|${s.pauseBefore}|${last ? 1 : 0}|${showMark ? 1 : 0}|${nextStart ?? ''}`;
-    const existing = trRows[i];
-    if (existing && existing.key === key) {
-      if (existing.vol !== vol) {
-        setRowVolatile(existing, s.text, vol);
-        changed = true;
-      }
-      continue;
-    }
-    const built = buildTranscriptRow(s, nextStart, last, !!t?.live, vol);
-    const entry = { key, vol, ...built };
-    if (existing) {
-      const anchor = existing.rowEl.nextSibling;
-      existing.gapEl?.remove();
-      existing.rowEl.remove();
-      if (entry.gapEl) list.insertBefore(entry.gapEl, anchor);
-      list.insertBefore(entry.rowEl, anchor);
-      trRows[i] = entry;
-    } else {
-      const anchor = tailAnchor();
-      if (entry.gapEl) list.insertBefore(entry.gapEl, anchor);
-      list.insertBefore(entry.rowEl, anchor);
-      trRows.push(entry);
-    }
-    changed = true;
+    let r = trRows[i];
+    const isNew = !r;
+    if (isNew) { r = makeRow(); trRows.push(r); }
+    const before = `${r.text}|${r.volText}|${r.cls}|${r.gapKey}|${r.tagsKey}`;
+    fillRow(r, segs[i], i, segs, !!t?.live, vol);
+    if (isNew) {
+      list.insertBefore(r.item, anchor());
+      if (animate) unfold(r.item);
+      changed = true;
+    } else if (before !== `${r.text}|${r.volText}|${r.cls}|${r.gapKey}|${r.tagsKey}`) changed = true;
   }
-
-  if (syncTranscriptTail(t, segs)) changed = true;
-  if ((changed || force) && (atBottom || t?.live)) list.scrollTop = list.scrollHeight;
+  if (syncTail(t, segs.length > 0)) changed = true;
+  if (changed && (trFollow || t?.live && reset)) glideToBottom(reset);
 }
+
+function renderTranscript(force = false) { reconcileTranscript(force); }
+function updateTranscriptVolatile() { reconcileTranscript(false); }
 
 // ---------- Engine events ----------
 rec.onState((s) => {
@@ -1129,6 +1486,7 @@ rec.onState((s) => {
 rec.onTranscript((t) => { TR = t; if (visible) requestAnimationFrame(() => renderTranscript()); });
 rec.onEvent((e) => {
   if (e.t === 'previewClear') clearFrame();
+  if (e.t === 'subjects' && visible) renderSubjects(e.s);
   if (e.t === 'transcriptLive') {
     if (TR && TR.takeID === e.takeID) {
       TR.live = e.live;

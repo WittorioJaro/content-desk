@@ -36,6 +36,8 @@ final class AudioRecorder: NSObject, ObservableObject {
     }
     private var autoSelecting = false
     @Published private(set) var levels: [Float] = []    // dBFS peak per channel
+    @Published private(set) var noSignal = false
+    private var silentSeconds = 0.0
     @Published private(set) var formatText = ""
     @Published private(set) var isRunning = false
     @Published private(set) var isRecording = false
@@ -44,7 +46,16 @@ final class AudioRecorder: NSObject, ObservableObject {
     /// or a take is recording.
     var wanted = false { didSet { if oldValue != wanted { applyRunning() } } }
     @Published var monitor = false {
-        didSet { queue.async { self.previewOutput.volume = self.monitor ? 1 : 0 } }
+        didSet {
+            let enabled = monitor
+            queue.async {
+                if enabled && !self.session.outputs.contains(self.previewOutput) && self.session.canAddOutput(self.previewOutput) {
+                    self.session.addOutput(self.previewOutput)
+                }
+                self.previewOutput.volume = enabled ? 1 : 0
+                if !enabled && self.session.outputs.contains(self.previewOutput) { self.session.removeOutput(self.previewOutput) }
+            }
+        }
     }
 
     private let session = AVCaptureSession()
@@ -73,6 +84,46 @@ final class AudioRecorder: NSObject, ObservableObject {
     private var peaks: [Float] = []
     private var lastLevelPublish: CFTimeInterval = 0
     private var lastFormatKey = ""
+    // AVFoundation can remain "running" after CoreAudio loses the physical device.
+    // Probe delivery on the same queue that receives buffers. Never substitute another mic.
+    private var watchdog: DispatchSourceTimer?
+    private var lastBuffer: CFTimeInterval = 0
+    private var lastRetry: CFTimeInterval = 0
+    private var checkingInput = false
+
+    private func watchInput(_ run: Bool) {
+        checkingInput = run
+        if !run {
+            watchdog?.cancel()
+            watchdog = nil
+            return
+        }
+        guard watchdog == nil else { return }
+        lastBuffer = CACurrentMediaTime()
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + 1, repeating: 0.5)
+        timer.setEventHandler { [weak self] in
+            guard let self, self.checkingInput else { return }
+            let now = CACurrentMediaTime()
+            guard now - self.lastBuffer > 1.5, now - self.lastRetry > 3 else { return }
+            self.lastRetry = now
+            self.warn("Mac mic stopped delivering audio. Reconnecting the selected input.")
+            DispatchQueue.main.async {
+                self.levels = []
+                self.noSignal = true
+                self.isRunning = false
+                if self.wanted || self.isRecording { self.configure(restart: true) }
+            }
+        }
+        watchdog = timer
+        timer.resume()
+    }
+
+    #if MIC_CHECK
+    func simulateLostInput() {
+        queue.async { self.session.stopRunning() }
+    }
+    #endif
 
     override init() {
         super.init()
@@ -87,7 +138,6 @@ final class AudioRecorder: NSObject, ObservableObject {
         previewOutput.volume = 0
         session.beginConfiguration()
         if session.canAddOutput(output) { session.addOutput(output) }
-        if session.canAddOutput(previewOutput) { session.addOutput(previewOutput) }
         session.commitConfiguration()
 
         let nc = NotificationCenter.default
@@ -133,7 +183,7 @@ final class AudioRecorder: NSObject, ObservableObject {
             autoSelecting = true
             selectedID = target
             autoSelecting = false
-        } else if let t = target, present(t), input?.device.uniqueID != t {
+        } else if let t = target, present(t), queue.sync(execute: { input?.device.uniqueID }) != t {
             configure()   // device (re)appeared: reattach the session
         }
     }
@@ -146,20 +196,23 @@ final class AudioRecorder: NSObject, ObservableObject {
             if run, self.input != nil, !self.session.isRunning { self.session.startRunning() }
             if !run, self.session.isRunning {
                 self.session.stopRunning()
+                self.silentSeconds = 0
                 self.lastFormatKey = ""
             }
+            self.watchInput(run && self.input != nil || self.info != nil)
             let running = self.session.isRunning && self.input != nil
             DispatchQueue.main.async {
                 self.isRunning = running
-                if !running { self.levels = []; self.formatText = "" }
+                if !running { self.levels = []; self.formatText = ""; self.noSignal = false }
             }
         }
     }
 
-    private func configure() {
+    private func configure(restart: Bool = false) {
         let id = selectedID
         let run = wanted || isRecording
         queue.async {
+            if restart && self.session.isRunning { self.session.stopRunning() }
             self.session.beginConfiguration()
             if let old = self.input { self.session.removeInput(old); self.input = nil }
             if let id, let dev = AVCaptureDevice(uniqueID: id),
@@ -171,10 +224,11 @@ final class AudioRecorder: NSObject, ObservableObject {
             self.session.commitConfiguration()
             if run, self.input != nil, !self.session.isRunning { self.session.startRunning() }
             if !run, self.session.isRunning { self.session.stopRunning(); self.lastFormatKey = "" }
+            self.watchInput(run && self.input != nil || self.info != nil)
             let running = self.session.isRunning && self.input != nil
             DispatchQueue.main.async {
                 self.isRunning = running
-                if !running { self.levels = []; self.formatText = "" }
+                if !running { self.levels = []; self.formatText = ""; self.noSignal = false }
             }
         }
     }
@@ -193,7 +247,9 @@ final class AudioRecorder: NSObject, ObservableObject {
             self.reportedFormatChange = false
             self.writeErrorCount = 0
         }
-        DispatchQueue.main.async { self.isRecording = true }
+        // At once when called on main (it is): set a turn later, a "Record step hidden" arriving in between saw no
+        // recording and stopped the microphone for the take.
+        if Thread.isMainThread { isRecording = true } else { DispatchQueue.main.async { self.isRecording = true } }
     }
 
     /// Stops writing and returns what was recorded (nil if no samples arrived).
@@ -292,6 +348,7 @@ extension AudioRecorder: AVCaptureAudioDataOutputSampleBufferDelegate {
         guard status == noErr else { return }
         var pts = hostSeconds(CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
 
+        lastBuffer = CACurrentMediaTime()
         meter(buf, format: format)
 
         // Open the file on the first buffer after start(), using the device's native format.
@@ -413,12 +470,19 @@ extension AudioRecorder: AVCaptureAudioDataOutputSampleBufferDelegate {
         if peaks.count != n { peaks = [Float](repeating: 0, count: n) }
         let stride = format.isInterleaved ? n : 1
         let count = vDSP_Length(buf.frameLength)
+        var signal = false
         for c in 0..<n {
             var m: Float = 0
             let ptr = format.isInterleaved ? ch[0] + c : ch[c]
             vDSP_maxmgv(ptr, stride, &m, count)
+            if m > 0 && m.isFinite { signal = true }
             peaks[c] = max(peaks[c], m)
         }
+        // A connected wireless receiver can send valid buffers of zeros while its
+        // transmitter is off. Quiet room noise is still a signal.
+        if signal { silentSeconds = 0 }
+        else if format.sampleRate > 0 { silentSeconds += Double(count) / format.sampleRate }
+        let silent = silentSeconds >= 3
         let now = CACurrentMediaTime()
         let sr = format.sampleRate.isFinite ? Int(min(max(format.sampleRate, 0), 1e9)) : 0
         let key = "\(sr) Hz · \(n) ch"
@@ -430,6 +494,7 @@ extension AudioRecorder: AVCaptureAudioDataOutputSampleBufferDelegate {
             lastFormatKey = key
             DispatchQueue.main.async {
                 self.levels = db
+                if self.noSignal != silent { self.noSignal = silent }
                 if changed { self.formatText = key }
             }
         }

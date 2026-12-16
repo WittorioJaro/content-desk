@@ -1,4 +1,34 @@
-# Writing Desk app
+# Content Desk app
+
+## Video editing agents
+
+In **Edit**, choose an agent beside Start editing, Start over / Try again or Send. The choice is remembered on this Mac.
+Only the selected CLI needs to be signed in. Content Desk prefers OpenBot’s verified Codex runtime over
+the standalone CLI and finds T3’s active Antigravity runtime if `agy` is not on PATH. Claude remains the default when installed.
+The app supplies the same `agents/content-desk-edit/SKILL.md` to each CLI; timestamped notes and messages use the full editing model and resume a matching project session when available. Stopped or failed edits can be resumed directly on their saved session without discarding the timeline; revisions resume only within the same project folder and provider.
+
+- Claude: `claude` (Opus). Existing `model` and `quickModel` settings still apply.
+- [Codex](https://developers.openai.com/codex/noninteractive/): `codex exec` with `gpt-6.3-astra`.
+  Check access with the selected binary’s `debug models` command. Workspace-write limits writes to the project and editor cache;
+  preinstall dependencies and cache transcription models before editing. Network-dependent steps may be blocked.
+- [Antigravity](https://antigravity.google/docs/cli/headless/): `agy -p` with `gemini-4-neon-medium`.
+  Check access with the selected binary’s `models` command. The app requests sandboxed auto mode
+  with the toolkit, shared timeline, protocol, brand kit, available library folders and project as workspace roots. It allows `command(cdedit)` for the editing session only, without modifying global CLI settings.
+
+To use account-specific model IDs, merge these keys into `editor.json` under `CONTENT_DESK_HOME`
+(normally `~/Library/Application Support/ContentDesk`). `quickModel` defaults to that provider’s `model`.
+
+```json
+{
+  "codex": { "model": "gpt-6.3-astra" },
+  "antigravity": { "model": "gemini-4-neon-medium" }
+}
+```
+
+The app checks for executables, not account access. No job falls back to another provider on failure.
+Completion requires a successful CLI result, a zero exit code and `cdedit finish`.
+
+## Architecture
 
 Rust behind the window, the system WebKit view in front of it ([Tauri](https://tauri.app)). Until v3 the
 app was Electron; this is the same app rebuilt, with the same look, motion, data files and sync protocol, so
@@ -8,7 +38,7 @@ data from the Electron version carries over unchanged.
   `window.desk` API that `app.js` uses, backed by Tauri commands.
 - **`core/`** (`wd-core`): everything behind the window: the data model, saving, the sync merge rules, the
   network sync, sparks and the inbox, smart covers (Codex), the 18 agent tools, the loopback bridge and the MCP
-  server. Also the `writing-desk-cli` binary (CLI and MCP server; installed as `writing-desk`).
+  server. Also the `content-desk-cli` binary (CLI and MCP server; installed as `content-desk`).
 - **`desktop/`**: the Tauri shell: window, menus, clipboard, file panels, drag-out, the `wdfont:` font
   scheme, and the review harness (`WD_SHOTS`, `WD_BENCH`).
 - **`bench/`**: the in-page benchmark, workspace seeders and a stand-in for the Codex CLI.
@@ -17,8 +47,8 @@ data from the Electron version carries over unchanged.
 
 ```sh
 cargo test                    # core unit tests and the differential test (needs node)
-cargo build --release         # target/release/writing-desk (app), writing-desk-cli (CLI/MCP)
-scripts/bundle.sh             # target/bundle/Writing Desk.app
+cargo build --release         # target/release/content-desk (app), content-desk-cli (CLI/MCP)
+scripts/bundle.sh             # target/bundle/Content Desk.app
 bench/run.sh /tmp/wd-bench    # benchmark on a 200-piece workspace (needs node)
 ```
 

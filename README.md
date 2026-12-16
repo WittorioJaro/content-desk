@@ -1,8 +1,8 @@
 # Content Desk
 
-A content studio for one person, in three steps per **project**: **1 Write** (the writing desk below: X article, YouTube script, covers), **2 Record** (your iPhone as the camera over USB, your mic on the Mac, synced and transcribed takes; see [Record](#2-record)) and **3 Edit & export** (an editing agent cuts and dresses the video, you nudge and export; see [Edit & export](#3-edit--export)). It opens on **Projects**, a page of everything you're working on. Every project has its own folder on the Mac (`~/Movies/Content Desk/<title>/`) holding its drafts as Markdown, its images and its recordings. Content Desk was called Writing Desk; your data and sync carry over.
+A content studio for one person, in three steps per **project**: **1 Write** (X article, YouTube script, covers), **2 Record** (your iPhone as the camera over USB, your mic on the Mac, synced and transcribed takes; see [Record](#2-record)) and **3 Edit & export** (an editing agent cuts and dresses the video, you nudge and export; see [Edit & export](#3-edit--export)). It opens on **Projects**, a page of everything you're working on. Every project has its own folder on the Mac (`~/Movies/Content Desk/<title>/`) holding its drafts as Markdown, its images and its recordings.
 
-**Step 1, Write.** A quiet writing desk: a large empty page, a daily goal, a streak that keeps you going, a Sparks panel of things to write about, and offline 5:2 cover art. Built with Rust on the system WebKit view ([Tauri](https://tauri.app)): a 15 MB app that idles at 0% CPU. Everything stays on your own Macs; the optional sync goes only to your own server over Tailscale.
+**Step 1, Write.** A quiet workspace with a large empty page, a daily goal, a streak that keeps you going, a Sparks panel of things to write about, and offline 5:2 cover art. Built with Rust on the system WebKit view ([Tauri](https://tauri.app)): a 15 MB app that idles at 0% CPU. Everything stays on your own Macs; the optional sync goes only to your own server over Tailscale.
 
 - **The page**: title and body in a big serif on an empty canvas. Start typing and everything else fades away; move the mouse to bring it back. Autosaved as you type. You write all article text: the app never generates or suggests any.
   - **Headings, subheadings, dividers, images**: the **+** beside the line you're on, the **Format** menu (⌥⌘1 heading, ⌥⌘2 subheading, ⌥⌘0 body text, ⌥⌘− divider, ⌥⌘I image), or Markdown-style: type `#` or `##` and a space, or `---` and Return. Paste or drop images anywhere in the text; hover one to copy or remove it, or drag it out. Pasting from Google Docs, Notion and the like keeps headings, dividers, paragraphs and embedded images, and drops fonts and colors. ⌘Z undoes all of it.
@@ -30,20 +30,22 @@ The iPhone is the camera (the **TetherCam** app, `recorder/iOS`), your microphon
 
 The recording engine is a Swift helper inside the app (`recorder/Engine`, run by `app/desktop/src/recorder.rs`), since Apple's capture, speech and muxing frameworks have no Rust equivalent. It needs macOS 26.
 
-**TetherCam signs and installs itself.** A free Apple developer account signs apps for 7 days, so when the iPhone is plugged in Content Desk checks TetherCam, re-signs it with `xcodebuild -allowProvisioningUpdates` when it has under 48 h left, installs it with `devicectl` and opens it. For that, the Mac that records needs **Xcode** with your Apple ID under **Xcode › Settings › Accounts**, and this checkout must stay where it was built from (the app finds `recorder/` there). Log: `~/Library/Logs/Content Desk/installer.log`. Your team ID is in `recorder/project.yml`.
+**TetherCam signs and installs itself.** A free Apple developer account signs apps for 7 days, so when the iPhone is plugged in Content Desk checks TetherCam, re-signs it with `xcodebuild -allowProvisioningUpdates` when it has under 48 h left, installs it with `devicectl` and opens it. For that, the Mac that records needs **Xcode** with your Apple ID under **Xcode › Settings › Accounts**, and this checkout must stay where it was built from (the app finds `recorder/` there). Log: `~/Library/Logs/Content Desk/installer.log`. Before pairing, create `~/Library/Application Support/ContentDesk/tethercam.json` on the recording Mac with your own signing team and a unique bundle identifier, for example `{"team":"YOURTEAMID","bundleID":"com.example.my-tethercam"}`. Keep that file local. Existing installations should retain their original bundle identifier.
 
 ## 3. Edit & export
 
-The editing is done by an agent, and the editor is small, for nudges. In the Edit step you pick a style (**Raw**, **Standard**, **Full**), switch zooms, graphics & titles, B-roll and screen recordings on or off, add any instructions ("show their pricing page when I mention it", "keep the intro long") and press **Start editing**. Content Desk runs `claude -p` in the project folder with the [content-desk-edit](agents/content-desk-edit/SKILL.md) instructions, and you watch it work through its phases (stop it any time). It:
+The editing is done by an agent, and the editor is small, for nudges. In the Edit step you pick a style (**Raw**, **Standard**, **Full**), switch zooms, graphics & titles, B-roll and screen recordings on or off, add any instructions ("show their pricing page when I mention it", "keep the intro long") and press **Start editing**. Content Desk runs the selected editing agent in the project folder with the [content-desk-edit](agents/content-desk-edit/SKILL.md) instructions, and you watch it work through its phases (stop it any time). It:
 
-- **cuts** pauses (to the style's pace, at the quietest moment) and bad takes: false starts, ↺ restarts, ✂ snaps, filler and set-up talk, keeping the last good take; jump cuts get alternating punch-ins. Snaps are found in the sound of every take (also takes recorded before the Record step), even when you talk again right away: a snap always ends a phrase, a cut never starts or ends on one, and the cut won't leave one in unless the agent says why;
+- **cuts** pauses (to the style's pace, at the quietest moment) and bad takes: false starts, ↺ restarts, ✂ snaps, filler and set-up talk, keeping the last good take. Standard preserves natural speech and spaces out zooms. Snaps are found in the sound of every take (also takes recorded before the Record step), even when you talk again right away: a snap always ends a phrase, a cut never starts or ends on one, and the cut won't leave one in unless the agent says why;
 - adds **zooms** (slow pushes, quick punches) on points that deserve them;
-- makes **graphics, titles and lower thirds** in your design system (the brand kit's fonts, colors, network background and rules), timed to the words, and checks each against the kit's QA list;
+- makes **graphics, titles and lower thirds** in your design system (the brand kit’s fonts, colors and motion rules), timed to the words, and checks each against the kit's QA list;
 - places **B-roll** from your library (indexed once, with a contact sheet and a description per clip, shared by every video);
 - records **screen recordings** of public pages it mentions (a scripted Chrome with a drawn cursor), framed in the brand's screen block;
 - sets the **grade** (the house warm cinematic look, from generated LUTs; HLG and Apple Log are tone-mapped) and the **sound** (an EQ, de-esser and compressor tuned for the DJI Mic 2, then -14 LUFS / -1 dBTP stereo for YouTube).
 
-Then the editor opens: a live preview (graded proxies with the graphics composited on top, so what you see is the export) and a timeline. Drag a title, graphic or B-roll to move it (it snaps to words, cuts and other items; ⌥ turns snapping off), drag its edges to change its length, trim or drop A-roll clips, adjust zooms, ⌘Z to undo. Graphics re-render for their new length by themselves. **Ask for changes** sends a revision to the same agent session ("no B-roll in the intro"); **New edit…** starts over (the old timeline goes to `Edit/history/`). **Export video** renders the final file (HEVC 10-bit by default, H.264 or ProRes) into the project's `Exports/` folder.
+**Review** opens with a video preview and the project conversation. Press **M** to pin notes, then send them together. Jump to clips, graphics, B-roll and zooms in the compact timeline. Browse animations in **Motion Gallery** and add them at the playhead.
+
+Switch to **Timeline** for manual control. Drag a title, graphic or B-roll to move it (it snaps to words, cuts and other items; ⌥ turns snapping off), drag its edges to change its length, trim or drop A-roll clips, adjust zooms, ⌘Z to undo. Graphics re-render for their new length by themselves. **Send** resumes a matching agent session when available ("no B-roll in the intro"); **New edit…** starts over (the old timeline goes to `Edit/history/`). **Export video** renders the final file (HEVC 10-bit by default, H.264 or ProRes) into the project's `Exports/` folder.
 
 Everything lives in the project folder's `Edit/`: `edit.json` is the timeline (sources, kept clips, overlays and zooms anchored to moments in the takes, so they stay on their words when cuts change), next to the brief, the agent's job and log, transcripts, graphics, screen recordings, proxies and LUTs.
 
@@ -51,19 +53,22 @@ Full-frame overlays (B-roll, graphics, screen recordings) never leave a few fram
 
 **Benchmarking the cuts.** To measure the A-roll cut against an edit you made by hand of the same takes: `cdedit eval reference "<finished video>"` matches its sound back onto the takes (music, EQ and retakes don't fool it), then `cdedit eval score` (or `--plan Edit/cut-plan.json`) compares word by word and lists every bad take kept and good take cut in `Edit/eval/score.md`. `node editor/bench/cutbench.mjs <project>... --runs 2` runs the agent's cut phase on several such projects and prints precision and recall.
 
-The toolkit is `editor/` (Node: `cdedit help`), the timeline model `app/ui/shared/timeline.mjs` (shared by the toolkit and the window), the job runner `app/desktop/src/editjob.rs`. Needs on the Mac that edits: [Claude Code](https://claude.com/claude-code) (`claude`, signed in), Node, Homebrew's `ffmpeg`, `mlx-whisper` (only for takes without a Record-step transcript), `uv` (fonts) and Google Chrome (screen recordings). `cdedit doctor` checks them; `cdedit settings` sets the brand kit folder and the B-roll library (default `/Volumes/Media/Youtube/LongForm/B-roll`).
+The toolkit is `editor/` (Node: `cdedit help`), the timeline model `app/ui/shared/timeline.mjs` (shared by the toolkit and the window), the job runner `app/desktop/src/editjob.rs`. Needs on the Mac that edits: one signed-in [editing agent](app/README.md#video-editing-agents), Node 22+, Homebrew's `ffmpeg`, `mlx-whisper` (only for takes without a Record-step transcript), `uv` (fonts) and Google Chrome (screen recordings). `cdedit doctor` checks them; `cdedit settings` sets an optional custom brand kit and B-roll library. The default kit includes Rubik and Fira Mono under their respective SIL Open Font Licenses.
 
 ## Install on a Mac
 
+Build on each Apple silicon Mac with macOS 26, Rust, Xcode 26, Node 22 or newer and npm. Keep the checkout in place after building. The app locates its editing toolkit and camera project there. For video editing install ffmpeg and uv, then sign in to a supported agent.
+
 ```sh
-git clone https://github.com/WittorioJaro/writing-desk.git
-cd writing-desk
+git clone https://github.com/WittorioJaro/content-desk.git
+cd content-desk
+(cd editor && npm ci && npx playwright install chromium)
 make install      # needs Rust (https://rustup.rs) and Xcode's command-line tools; builds "Content Desk.app" into /Applications
 ```
 
 The app is signed with your "Apple Development" certificate if you have one (so macOS remembers the microphone permission), ad-hoc otherwise; it isn't notarized. If macOS blocks the first launch, right-click it in Applications and choose **Open**. The build is for Apple silicon.
 
-Each Mac keeps its own copy in `~/Library/Application Support/ContentDesk/` (moved there from `WritingDesk/` on first launch, with a link left behind). To share it between Macs, turn on [sync](#sync-between-macs-over-tailscale).
+Each Mac keeps its own copy in `~/Library/Application Support/ContentDesk/`. To share it between Macs, turn on [sync](#sync-between-macs-over-tailscale).
 
 ## Sync between Macs (over Tailscale)
 
@@ -91,15 +96,17 @@ The server listens only on `127.0.0.1:8766`. `tailscale serve` publishes it to y
 
 **Footprint:** one ~600 KB native binary. Idle it uses ~10 MB of memory and no CPU (no timers; it only wakes for a request). A sync of ~700 KB of writing costs ~14 ms of CPU, so two Macs syncing every 30 s use about a minute of CPU a day. Only syncs that change something are written to the database and the log.
 
-**Server files** (`~/Library/Application Support/WritingDeskServer/`):
+Existing servers keep their original data folder on upgrade.
+
+**Server files** (`~/Library/Application Support/ContentDeskServer/`):
 
 | Path | What |
 |---|---|
-| `writing-desk.sqlite` | the database: table `docs(kind, id, json)` (`article`, `idea` (sparks), `cover`, `meta`). Inspect it with `sqlite3 writing-desk.sqlite "select kind, id from docs"` |
+| `content-desk.sqlite` | the database: table `docs(kind, id, json)` (`article`, `idea` (sparks), `cover`, `meta`). Inspect it with `sqlite3 content-desk.sqlite "select kind, id from docs"` |
 | `blobs/` | content-addressed cover PNGs and images from pieces (`<sha256>.png`, whatever the image type) |
 | `backups/yyyy-MM-dd.sqlite` | a snapshot taken before each day's first change (the newest 14 are kept) |
 | `server.log` | server log: only syncs that changed something, and errors |
-| `~/Library/LaunchAgents/local.writingdesk.server.plist` | starts the server at login and restarts it if it stops |
+| `~/Library/LaunchAgents/local.contentdesk.server.plist` | starts the server at login and restarts it if it stops |
 
 The app uses plain HTTP to reach the server; the traffic is encrypted by Tailscale (WireGuard). Only the app's background process talks to the server — the writing window itself has no network access at all.
 
@@ -133,7 +140,7 @@ codex  mcp add content-desk -- "/Applications/Content Desk.app/Contents/MacOS/co
 | **Sparks** | `list_sparks`, `add_sparks` (checks each spark has a tension, context, question and source; rejects drafts and repeats), `update_spark`, `get_taste_rules`, `set_taste_rules`, `import_inbox` |
 | **Momentum & sync** | `get_status`, `set_daily_goal`, `sync_now` |
 
-For agents delivering sparks, [`agents/writing-desk-sparks/SKILL.md`](agents/writing-desk-sparks/SKILL.md) is a ready-made skill: what makes a good spark, the daily batch, recording ratings and outcomes, and keeping the taste rules.
+For agents delivering sparks, [`agents/content-desk-sparks/SKILL.md`](agents/content-desk-sparks/SKILL.md) is a ready-made skill: what makes a good spark, the daily batch, recording ratings and outcomes, and keeping the taste rules.
 
 Shell-only agents can call any tool directly:
 
@@ -188,10 +195,14 @@ One note per line; each lands in the Sparks backlog as your own note. Leading `-
 
 If `state.json` exists but can't be read (for example, it's corrupted or was edited by hand), Content Desk opens **read-only**: a red banner shows the error, editing is disabled, and nothing is written. The startup inbox import and sync are paused too. The file is left exactly as it was. To recover, fix `state.json` or move it aside (use **Show in Finder** on the banner), then relaunch. If there's no `state.json` at all, that's treated as a normal first launch.
 
+## Before publishing
+
+Run `make check-public` with Gitleaks installed. This checks history and a temporary snapshot including untracked, non-ignored files. Review the diff and binary assets separately. Never commit a signed build or your local settings.
+
 ## Notes
 
-- Nothing is sent over the network except to the sync server you configure, and, while **Smart suggestions with Codex** is on, the **title and the opening (~180 words)** of a piece, which the Codex CLI sends to OpenAI under your own sign-in. Codex runs read-only in an empty temporary folder with `--ephemeral`, so it keeps no session. The window itself can only load the app's own files (enforced by a content-security policy).
-- Each Codex run works in an empty temporary folder (`-s workspace-write`, which image generation needs, and `--ephemeral`). Codex saves the image under `~/.codex/generated_images/`; the app accepts it only if it's a fresh PNG inside that folder, then moves it to `covers/suggested/<piece>/`. Images come back at 1983×793 (5:2); anything else is center-cropped to 5:2. Exports use the image's full resolution. The model defaults to `gpt-6-luna` with low reasoning (the image model does the painting), set in `covers.json`, because the default in this Mac's Codex config isn't available with a ChatGPT sign-in.
+- Projects are stored locally. Optional sync sends project data to the configured server. AI features can send writing, transcripts, media and other project data to your chosen provider. Editing agents can run commands and access files. Review each provider’s permissions before using private material. Web captures and logo lookups contact external sites.
+- Each Codex run works in an empty temporary folder (`-s workspace-write`, which image generation needs, and `--ephemeral`). Codex saves the image under `~/.codex/generated_images/`; the app accepts it only if it's a fresh PNG inside that folder, then moves it to `covers/suggested/<piece>/`. Images come back at 1983×793 (5:2); anything else is center-cropped to 5:2. Exports use the image's full resolution. The model defaults to `gpt-6-luna` with low reasoning (the image model does the painting), set in `covers.json`.
 - Chosen covers and completed Codex suggestions sync between Macs (metadata in `state.json`, PNG bytes once per content hash via `/v1/blobs/<sha256>`). Older servers without cover support keep working — local covers are left untouched until the server is updated.
 - The app never writes or suggests article text (Codex only paints pictures, and is told not to put any words in them). Sparks live in their own panel and never touch your writing.
 - Bodies are still plain text, one block per line: `# Heading`, `## Subheading`, `---` (divider), `![](wd-image:<sha256>.<ext>)` (an image), anything else a paragraph line (see `app/ui/shared/doc.mjs`). Text written before this keeps its exact form; word counts skip the markup.

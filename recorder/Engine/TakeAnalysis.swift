@@ -44,6 +44,19 @@ struct TakeAnalysisData: Codable {
     var manualSnaps: [Double]? = nil
     var dismissedSnaps: [Double]? = nil
 
+    /// Quiet speech can be recognized below the energy detector's threshold.
+    func livePause(at position: Double, detectedSilence: Double) -> Double {
+        guard let last = chunks.last else { return detectedSilence }
+        return max(0, min(detectedSilence, position - last.end))
+    }
+
+    /// Live transcription went wrong (an error, or no words although there was speech): the take's transcript
+    /// should be redone from the saved audio file. Not when transcription was switched off (no engine, no error).
+    var needsTranscriptRepair: Bool {
+        if transcriptionError != nil { return true }
+        return !engine.isEmpty && chunks.isEmpty && speech.reduce(0) { $0 + $1.duration } > 1
+    }
+
     /// The mistake marks that count: detected ones not dismissed, plus the manual ones, in time order.
     var effectiveSnaps: [SnapEvent] {
         let gone = dismissedSnaps ?? []
@@ -128,6 +141,12 @@ final class SoundEventDetector {
     private var speechStart = 0.0
     private var lastSpeechFrameEnd = 0.0
 
+    /// A snap candidate waits here until the half second after it is known: a click your tongue makes as you open
+    /// your mouth sounds just like a snap, but voice follows it right away; after a real snap you pause first.
+    private struct Pending { var event: SnapEvent; var voicedFrames: Int }
+    private var pendingSnaps: [Pending] = []
+    static let clickGuard = (from: 0.12, to: 0.6, voicedFrames: 10)   // seconds after the click; 10 ms frames
+
     init(sampleRate: Double, snapSensitivity: Double = 0.5) {
         self.sampleRate = sampleRate
         self.snapSensitivity = snapSensitivity
@@ -150,6 +169,7 @@ final class SoundEventDetector {
     /// Flush at the end of the take: close any open speech region and check trailing snap candidates.
     func finish() {
         checkSnaps(upTo: blockIndex, final: true)
+        settlePendingSnaps(now: .infinity)
         if inSpeech { speech.append(TimeRange(start: speechStart, end: lastSpeechFrameEnd)); inSpeech = false }
         openSpeechStart = nil
     }
@@ -203,6 +223,16 @@ final class SoundEventDetector {
         let threshold = max(floorDB + 10, -62)
         let isSpeech = db > threshold
         let frame = 0.01
+        if !pendingSnaps.isEmpty {
+            let g = Self.clickGuard
+            if isSpeech {
+                for i in pendingSnaps.indices {
+                    let dt = endTime - pendingSnaps[i].event.time
+                    if dt > g.from && dt <= g.to { pendingSnaps[i].voicedFrames += 1 }
+                }
+            }
+            settlePendingSnaps(now: endTime)
+        }
         if isSpeech {
             speechRun += 1; silenceRun = 0
             if !inSpeech && speechRun >= 2 {
@@ -221,6 +251,15 @@ final class SoundEventDetector {
                 inSpeech = false
                 openSpeechStart = nil
             }
+        }
+    }
+
+    /// Candidates whose guard window has passed become snaps, unless voice followed them (a mouth click).
+    private func settlePendingSnaps(now: Double) {
+        let g = Self.clickGuard
+        while let p = pendingSnaps.first, now == .infinity || now - p.event.time > g.to {
+            pendingSnaps.removeFirst()
+            if p.voicedFrames < g.voicedFrames { snaps.append(p.event) }
         }
     }
 
@@ -261,7 +300,8 @@ final class SoundEventDetector {
             let strength = h - loud
             guard rise >= minRise, decay >= 10, bright >= -6, bright <= -1, conc >= -4, strength >= minStrength else { continue }
             lastSnapBlock = i
-            snaps.append(SnapEvent(time: (Double(i) + 0.5) * Double(blockSize) / sampleRate, strength: rise, level: h))
+            pendingSnaps.append(Pending(event: SnapEvent(time: (Double(i) + 0.5) * Double(blockSize) / sampleRate, strength: rise, level: h),
+                                        voicedFrames: 0))
         }
     }
 }
@@ -306,6 +346,9 @@ enum Segmenter {
 
     /// Splits the take into segments at pauses ≥ `minPause` and at finger snaps, and attaches the words.
     /// Runs in O((W + R + S) log(R + S)) via sorted sweeps so multi-hour takes stay fast.
+    /// Wordless voice activity shorter than this is noise, not a segment.
+    static let minNoiseSegment = 0.4
+
     static func segments(_ d: TakeAnalysisData, openSpeechStart: Double? = nil, now: Double? = nil, minPause: Double) -> [TranscriptSegment] {
         let snaps = d.effectiveSnaps
         var regions = d.speech
@@ -362,6 +405,23 @@ enum Segmenter {
             regions.sort { $0.start < $1.start }
         }
 
+        // A short burst of voice with no words in it (a click, a lip smack, a bump, or talking that has only just
+        // begun) is noise: as a segment of its own it flashes up empty and vanishes, and merged into the next one
+        // it drags that one's start back into the silence.
+        let spans = (words.map { TimeRange(start: $0.start, end: $0.end) }
+                     + d.chunks.filter { $0.words.isEmpty }.map { TimeRange(start: $0.start, end: $0.end) })
+            .filter { $0.start.isFinite && $0.end.isFinite }
+            .sorted { $0.start < $1.start }
+        var spanMaxEnd: [Double] = []   // running max of ends, so "does any span reach back to t" is one lookup
+        spanMaxEnd.reserveCapacity(spans.count)
+        for sp in spans { spanMaxEnd.append(max(spanMaxEnd.last ?? -.infinity, sp.end)) }
+        func hasWords(_ r: TimeRange) -> Bool {
+            var lo = 0, hi = spans.count           // spans starting before r.end + 0.2
+            while lo < hi { let m = (lo + hi) >> 1; if spans[m].start < r.end + 0.2 { lo = m + 1 } else { hi = m } }
+            return lo > 0 && spanMaxEnd[lo - 1] > r.start - 0.2
+        }
+        regions.removeAll { $0.duration < minNoiseSegment && !hasWords($0) }
+
         // Merge regions separated by less than minPause, unless a snap sits in between.
         var merged: [TimeRange] = []
         merged.reserveCapacity(regions.count)
@@ -396,55 +456,60 @@ enum Segmenter {
         guard !merged.isEmpty else { return [] }
 
         let wordless = d.chunks.filter { $0.words.isEmpty }
-        var mids: [Double] = []
-        mids.reserveCapacity(max(0, merged.count - 1))
-        var monotonic = true
-        for i in 0..<(merged.count - 1) {
-            let m = (merged[i].end + merged[i + 1].start) / 2
-            if let prev = mids.last, m < prev { monotonic = false }
-            mids.append(m)
-        }
+        /// Each word (and each chunk without word timings) goes to the region nearest its middle.
+        func assign(_ merged: [TimeRange]) -> ([[TranscriptWord]], [[RecognizedChunk]]) {
+            var mids: [Double] = []
+            mids.reserveCapacity(max(0, merged.count - 1))
+            var monotonic = true
+            for i in 0..<(merged.count - 1) {
+                let m = (merged[i].end + merged[i + 1].start) / 2
+                if let prev = mids.last, m < prev { monotonic = false }
+                mids.append(m)
+            }
 
-        var bucketWords = [[TranscriptWord]](repeating: [], count: merged.count)
-        var bucketWordless = [[RecognizedChunk]](repeating: [], count: merged.count)
-        if monotonic {
-            @inline(__always)
-            func bucket(for mid: Double, cursor: inout Int, prev: inout Double) -> Int {
-                if mid >= prev {
-                    while cursor < mids.count && mids[cursor] <= mid { cursor += 1 }
-                } else {
-                    var lo = 0, hi = mids.count
-                    while lo < hi {
-                        let c = (lo + hi) >> 1
-                        if mids[c] <= mid { lo = c + 1 } else { hi = c }
+            var bucketWords = [[TranscriptWord]](repeating: [], count: merged.count)
+            var bucketWordless = [[RecognizedChunk]](repeating: [], count: merged.count)
+            if monotonic {
+                @inline(__always)
+                func bucket(for mid: Double, cursor: inout Int, prev: inout Double) -> Int {
+                    if mid >= prev {
+                        while cursor < mids.count && mids[cursor] <= mid { cursor += 1 }
+                    } else {
+                        var lo = 0, hi = mids.count
+                        while lo < hi {
+                            let c = (lo + hi) >> 1
+                            if mids[c] <= mid { lo = c + 1 } else { hi = c }
+                        }
+                        cursor = lo
                     }
-                    cursor = lo
+                    prev = mid
+                    return cursor
                 }
-                prev = mid
-                return cursor
-            }
-            var wi = 0, prevW = -Double.infinity
-            for w in words {
-                let m = (w.start + w.end) / 2
-                guard m.isFinite else { continue }
-                bucketWords[bucket(for: m, cursor: &wi, prev: &prevW)].append(w)
-            }
-            var ci = 0, prevC = -Double.infinity
-            for ch in wordless {
-                let m = (ch.start + ch.end) / 2
-                guard m.isFinite else { continue }
-                bucketWordless[bucket(for: m, cursor: &ci, prev: &prevC)].append(ch)
-            }
-        } else {
-            for (i, r) in merged.enumerated() {
-                let lo = i > 0 ? (merged[i - 1].end + r.start) / 2 : -Double.infinity
-                let hi = i + 1 < merged.count ? (r.end + merged[i + 1].start) / 2 : Double.infinity
-                bucketWords[i] = words.filter { let m = ($0.start + $0.end) / 2; return m >= lo && m < hi }
-                if bucketWords[i].isEmpty {
-                    bucketWordless[i] = wordless.filter { let m = ($0.start + $0.end) / 2; return m >= lo && m < hi }
+                var wi = 0, prevW = -Double.infinity
+                for w in words {
+                    let m = (w.start + w.end) / 2
+                    guard m.isFinite else { continue }
+                    bucketWords[bucket(for: m, cursor: &wi, prev: &prevW)].append(w)
+                }
+                var ci = 0, prevC = -Double.infinity
+                for ch in wordless {
+                    let m = (ch.start + ch.end) / 2
+                    guard m.isFinite else { continue }
+                    bucketWordless[bucket(for: m, cursor: &ci, prev: &prevC)].append(ch)
+                }
+            } else {
+                for (i, r) in merged.enumerated() {
+                    let lo = i > 0 ? (merged[i - 1].end + r.start) / 2 : -Double.infinity
+                    let hi = i + 1 < merged.count ? (r.end + merged[i + 1].start) / 2 : Double.infinity
+                    bucketWords[i] = words.filter { let m = ($0.start + $0.end) / 2; return m >= lo && m < hi }
+                    if bucketWords[i].isEmpty {
+                        bucketWordless[i] = wordless.filter { let m = ($0.start + $0.end) / 2; return m >= lo && m < hi }
+                    }
                 }
             }
+            return (bucketWords, bucketWordless)
         }
+        let (bucketWords, bucketWordless) = assign(merged)
 
         var out: [TranscriptSegment] = []
         out.reserveCapacity(merged.count)
@@ -577,7 +642,7 @@ enum TranscriptExport {
                         dismissedSnaps: dismissed.isEmpty ? nil : dismissed, note: data.transcriptionError)
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-        try enc.encode(file).write(to: folder.appendingPathComponent("\(takeID)_transcript.json"))
+        try enc.encode(file).write(to: folder.appendingPathComponent("\(takeID)_transcript.json"), options: .atomic)
         try markdown(file).write(to: folder.appendingPathComponent("\(takeID)_transcript.md"), atomically: true, encoding: .utf8)
         try srt(file).write(to: folder.appendingPathComponent("\(takeID).srt"), atomically: true, encoding: .utf8)
     }

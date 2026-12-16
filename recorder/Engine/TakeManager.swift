@@ -12,6 +12,8 @@ struct Take: Identifiable, Equatable {
     var started = Date()
     var status: Status = .starting
     var detail = ""
+    var expectedFPS: Int?
+    var captureWarning: String?
     var phoneFile: String?
     var phoneStartPhoneHost: Double?   // first frame, phone host clock
     var audio: AudioTakeInfo?
@@ -152,7 +154,10 @@ final class TakeManager: ObservableObject {
                     t.status = .done
                     t.output = out
                     if let d = try? Data(contentsOf: dir.appendingPathComponent("\(id)_sync.json")),
-                       let r = try? JSONDecoder().decode(SyncEngine.Report.self, from: d) { t.detail = r.summary }
+                       let r = try? JSONDecoder().decode(SyncEngine.Report.self, from: d) {
+                        t.captureWarning = r.captureWarning
+                        t.detail = ([r.summary] + r.warnings).joined(separator: " · ")
+                    }
                 } else if fm.fileExists(atPath: dir.appendingPathComponent("\(id)_iphone.mov").path) {
                     t.status = .failed("Not synced yet. Press Re-sync.")
                 } else {
@@ -163,7 +168,7 @@ final class TakeManager: ObservableObject {
         }
         let imported = outputRoot.appendingPathComponent("Imported")
         if let files = try? fm.contentsOfDirectory(at: imported, includingPropertiesForKeys: [.creationDateKey]) {
-            for f in files where f.pathExtension.lowercased() == "mov" {
+            for f in files where f.pathExtension.lowercased() == "mov" && !f.lastPathComponent.hasSuffix("_iphone_blurred.mov") && !f.lastPathComponent.hasPrefix(".") {
                 let id = f.deletingPathExtension().lastPathComponent
                 guard !takes.contains(where: { $0.id == id }) else { continue }
                 var t = Take(id: id, folder: imported)
@@ -199,9 +204,15 @@ final class TakeManager: ObservableObject {
     }
 
     func start() {
-        guard link.status == .connected, activeTake == nil, !(link.state?.isRecording ?? false) else { return }
+        guard link.status == .connected, activeTake == nil, let phone = link.state,
+              phone.sessionRunning, !phone.isRecording else { return }
         let id = "TAKE_" + Self.stamp()
         var take = Take(id: id, folder: outputRoot.appendingPathComponent(id))
+        take.expectedFPS = phone.settings.fps
+        guard !takes.contains(where: { $0.id == id }), !FileManager.default.fileExists(atPath: take.folder.path) else {
+            link.lastMessage = "Take already exists. Try again in a second."
+            return
+        }
         do {
             try FileManager.default.createDirectory(at: take.folder, withIntermediateDirectories: true)
         } catch {
@@ -225,7 +236,7 @@ final class TakeManager: ObservableObject {
             self.stopCheckpointTimer()
             self.audio.stop { _ in self.audio.applyRunning() }
             self.audio.setTap(nil)
-            Task { _ = await self.transcripts.end() }
+            if self.transcripts.takeID == id { _ = self.transcripts.finishTake() }
             self.update(id) { $0.status = .failed("iPhone didn't start recording") }
             self.updateActivity()
         }
@@ -249,12 +260,16 @@ final class TakeManager: ObservableObject {
         audio.stop { info in
             if let info { self.update(id) { $0.audio = info } }
             self.audio.setTap(nil)
-            if info != nil && self.transcripts.takeID == id {
-                let center = self.transcripts
+            // Always end the live transcript (with no audio it stayed "live" for good, and no take's transcript
+            // could be shown until a restart); only a take with audio has one to save.
+            if self.transcripts.takeID == id && (info != nil || self.transcripts.isLive) {
+                let finished = self.transcripts.finishTake()
+                let hasAudio = info != nil
                 self.analysis[id] = Task { @MainActor in
-                    let data = await center.end()
+                    let data = await finished.value
+                    guard hasAudio else { return data }
                     Self.saveAnalysis(data, folder: folder, id: id)
-                    return data
+                    return await self.repairTranscript(data, folder: folder, id: id)
                 }
             }
             self.update(id) { $0.status = .failed("\(reason). The video is still on the iPhone.") }
@@ -283,24 +298,30 @@ final class TakeManager: ObservableObject {
         }
     }
 
-    /// Import a file that was recorded on the phone without the Mac (no external audio).
+    /// Reuse a failed take's Mac audio and marks. New imports follow the same
+    /// path as direct recordings so the editor can discover them after restart.
     func importPhoneFile(_ file: RemoteFile) {
         let id = (file.name as NSString).deletingPathExtension
-        let folder = outputRoot.appendingPathComponent("Imported")
-        var take = Take(id: id, folder: folder)
-        take.status = .downloading
-        take.phoneFile = file.name
-        take.detail = "Importing from iPhone…"
-        takes.insert(take, at: 0)
-        let dest = folder.appendingPathComponent(file.name)
-        link.download(file.name, to: dest) { [weak self] result in
-            switch result {
-            case .success(let url):
-                self?.update(id) { $0.status = .done; $0.output = url; $0.detail = "Imported (iPhone audio only)" }
-            case .failure(let e):
-                self?.update(id) { $0.status = .failed(e.localizedDescription) }
-            }
+        guard id.hasPrefix("TAKE_"), file.name == "\(id).mov", !id.contains("/"), file.size > 0 else {
+            link.lastMessage = "Invalid or empty iPhone recording."
+            return
         }
+        let folder = outputRoot.appendingPathComponent(id)
+        if let prior = takes.first(where: { $0.id == id }) {
+            guard isInProject(prior), prior.status.isFailed,
+                  prior.folder.standardizedFileURL.path == folder.standardizedFileURL.path else {
+                link.lastMessage = "This take is already in the list. Check its status in Takes."
+                return
+            }
+        } else {
+            takes.insert(Take(id: id, folder: folder), at: 0)
+        }
+        if FileManager.default.fileExists(atPath: folder.appendingPathComponent("\(id)_iphone.mov").path) {
+            runSync(id)
+            return
+        }
+        update(id) { $0.phoneFile = file.name; $0.detail = "Importing from iPhone…" }
+        downloadAndSync(id, expectedSize: file.size, allowRemoval: false)
     }
 
     // MARK: - Events from the phone
@@ -389,12 +410,16 @@ final class TakeManager: ObservableObject {
                 self.audio.setTap(nil)
                 let folder = t.folder
                 self.audio.applyRunning()
-                if info != nil && self.transcripts.takeID == takeId {
-                    let center = self.transcripts
+                // Always end the live transcript (with no audio it stayed "live" for good, and no take's transcript
+                // could be shown until a restart); only a take with audio has one to save.
+                if self.transcripts.takeID == takeId && (info != nil || self.transcripts.isLive) {
+                    let finished = self.transcripts.finishTake()
+                    let hasAudio = info != nil
                     self.analysis[takeId] = Task { @MainActor in
-                        let data = await center.end()
+                        let data = await finished.value
+                        guard hasAudio else { return data }
                         Self.saveAnalysis(data, folder: folder, id: takeId)
-                        return data
+                        return await self.repairTranscript(data, folder: folder, id: takeId)
                     }
                 }
                 if file.isEmpty {
@@ -402,22 +427,22 @@ final class TakeManager: ObservableObject {
                     self.updateActivity()
                     return
                 }
-                if let error { self.update(takeId) { $0.detail = error } }
-                self.downloadAndSync(takeId)
+                if let error { self.update(takeId) { $0.detail = error; $0.captureWarning = error } }
+                self.downloadAndSync(takeId, expectedSize: size > 0 ? size : nil, allowRemoval: size > 0 && error == nil)
             }
         }
     }
 
-    private func downloadAndSync(_ id: String) {
+    private func downloadAndSync(_ id: String, expectedSize: Int64?, allowRemoval: Bool) {
         guard let t = takes.first(where: { $0.id == id }), let file = t.phoneFile else { return }
         update(id) { $0.status = .downloading }
+        updateActivity()
         let dest = t.folder.appendingPathComponent("\(id)_iphone.mov")
-        link.download(file, to: dest) { [weak self] result in
+        link.download(file, to: dest, expectedSize: expectedSize) { [weak self] result in
             guard let self else { return }
             switch result {
             case .success:
-                if self.deleteFromPhone { self.link.send(.deleteFile(name: file)) }
-                self.runSync(id)
+                self.runSync(id, removeAfterVerification: allowRemoval && self.deleteFromPhone ? file : nil)
             case .failure(let e):
                 self.update(id) {
                     $0.status = .failed("Download failed: \(e.localizedDescription). The file is still on the iPhone.")
@@ -427,7 +452,7 @@ final class TakeManager: ObservableObject {
         }
     }
 
-    private func runSync(_ id: String) {
+    private func runSync(_ id: String, removeAfterVerification: String? = nil) {
         guard let t = takes.first(where: { $0.id == id }) else { return }
         let video = t.folder.appendingPathComponent("\(id)_iphone.mov")
         let output = t.folder.appendingPathComponent("\(id).mov")
@@ -449,30 +474,43 @@ final class TakeManager: ObservableObject {
         updateActivity()
         Task.detached(priority: .userInitiated) {
             do {
-                let report = try await SyncEngine.process(
-                    videoURL: video, audioURL: audioURL, timestampOffset: hint, keepScratch: keep,
+                let cadence = try? await SyncEngine.cadence(video, expectedFPS: t.expectedFPS)
+                let cadenceWarning = cadence == nil ? "⚠︎ Frame timing could not be verified" : cadence?.warning
+                // Cinematic takes: render the background blur first; sync then works on the rendered file.
+                // This never fails the take: without a render it syncs the sharp original.
+                let cine = await Self.renderCinematicIfNeeded(video, folder: t.folder, id: id) { msg in
+                    DispatchQueue.main.async { self.update(id) { $0.detail = [cadenceWarning, msg].compactMap { $0 }.joined(separator: " · ") } }
+                }
+                var report = try await SyncEngine.process(
+                    videoURL: cine.url ?? video, audioURL: audioURL, timestampOffset: hint, keepScratch: keep,
                     outputURL: output, alignedAudioURL: aligned,
                     progress: { msg in DispatchQueue.main.async { self.update(id) { $0.detail = msg } } })
+                report.cadence = cadence
+                report.captureWarning = t.captureWarning
+                if let warning = t.captureWarning { report.warnings.append(warning) }
+                if cine.url == nil, let note = cine.note { report.warnings.append(note) }
+                if let cadenceWarning { report.warnings.insert(cadenceWarning, at: 0) }
                 var detail = report.summary
+                if cine.url != nil, let note = cine.note { detail += " · " + note }
                 if adopted && audioURL == nil {
                     detail += " · reconnected mid-take (Mac audio missing)"
                 }
                 if let gaps = t.audio?.gapCount, gaps > 0 {
-                    detail += String(format: " · ⚠︎ %d audio dropout(s) on Mac, %.2f s filled with silence",
-                                     gaps, t.audio?.gapSeconds ?? 0)
+                    report.warnings.append(String(format: "⚠︎ %d audio dropout(s) on Mac, %.2f s filled with silence",
+                                     gaps, t.audio?.gapSeconds ?? 0))
                 }
                 if let errs = t.audio?.writeErrors, errs > 0 {
-                    detail += " · ⚠︎ \(errs) Mac audio write error(s)"
-                }
-                if !report.warnings.isEmpty { detail += " · " + report.warnings.joined(separator: " ") }
-                if let data = try? JSONEncoder().encode(report) {
-                    try? data.write(to: t.folder.appendingPathComponent("\(id)_sync.json"))
+                    report.warnings.append("⚠︎ \(errs) Mac audio write error(s)")
                 }
                 // Transcript + markers, mapped from the Mac-audio timeline onto the final video.
                 // The saved file wins: marks changed by hand after the take ended are saved there.
                 let pending = await MainActor.run { self.analysis[id] }
                 let fromRecording = await pending?.value
-                let analysisData = Self.loadAnalysis(folder: t.folder, id: id) ?? fromRecording
+                var analysisData = Self.loadAnalysis(folder: t.folder, id: id) ?? fromRecording
+                if let a = analysisData, a.needsTranscriptRepair {
+                    // A take from before the safety net (or one whose repair failed): try again on Re-sync.
+                    analysisData = await self.repairTranscript(a, folder: t.folder, id: id)
+                }
                 if let a = analysisData, report.method != "none" {
                     let mapping = TranscriptMapping(offset: report.offsetSeconds, drift: report.driftPPM / 1e6,
                                                     videoDuration: report.videoDuration)
@@ -484,11 +522,23 @@ final class TakeManager: ObservableObject {
                         let marks = a.effectiveSnaps.count
                         detail += " · transcript: \(words) words, \(marks) mistake\(marks == 1 ? "" : "s") marked"
                     } catch {
-                        detail += " · transcript not written: \(error.localizedDescription)"
+                        report.warnings.append("Transcript not written: \(error.localizedDescription)")
                     }
                 }
+                if let failure = analysisData?.transcriptionError { report.warnings.append(failure) }
+                do {
+                    try JSONEncoder().encode(report).write(to: t.folder.appendingPathComponent("\(id)_sync.json"), options: .atomic)
+                } catch {
+                    report.warnings.append("Could not save sync report: \(error.localizedDescription)")
+                }
+                if !report.warnings.isEmpty { detail += " · " + report.warnings.joined(separator: " ") }
+                let doneDetail = detail
+                let verified = cadence?.gaps == 0 && report.warnings.isEmpty
                 await MainActor.run {
-                    self.update(id) { $0.status = .done; $0.output = output; $0.detail = detail }
+                    if let file = removeAfterVerification, verified, self.deleteFromPhone, FileManager.default.fileExists(atPath: output.path) {
+                        self.link.send(.deleteFile(name: file))
+                    }
+                    self.update(id) { $0.status = .done; $0.output = output; $0.detail = doneDetail }
                     self.updateActivity()
                 }
             } catch {
@@ -501,6 +551,46 @@ final class TakeManager: ObservableObject {
     }
 
     // MARK: - Helpers
+
+    struct CinematicResult {
+        /// The rendered file, nil for a normal take or when rendering didn't work out.
+        var url: URL?
+        /// For the take's detail line.
+        var note: String?
+    }
+
+    /// For a Cinematic-mode file, renders the blur into `<id>_iphone_blurred.mov` (reused if already rendered).
+    /// Never throws and never blocks the take: on any problem it says so and the caller uses the sharp original,
+    /// which always stays in the take folder with its depth data. A render that took the recorder down (a marker
+    /// file is left behind) is skipped once, so a bad file can't crash-loop the sync; Re-sync tries again.
+    static func renderCinematicIfNeeded(_ source: URL, folder: URL, id: String,
+                                        progress: @escaping @Sendable (String) -> Void) async -> CinematicResult {
+        guard await CinematicBake.isCinematic(source) else { return CinematicResult() }
+        let fm = FileManager.default
+        let out = folder.appendingPathComponent("\(id)_iphone_blurred.mov")
+        let marker = folder.appendingPathComponent(".\(id).cinematic-rendering")
+        if fm.fileExists(atPath: marker.path) {
+            try? fm.removeItem(at: marker)
+            return CinematicResult(note: "⚠︎ Cinematic blur skipped (the last render attempt stopped the recorder); synced sharp, Re-sync to try again")
+        }
+        fm.createFile(atPath: marker.path, contents: Data())
+        defer { try? fm.removeItem(at: marker) }
+        final class Last: @unchecked Sendable { var pct = -1 }
+        let last = Last()
+        progress("Rendering Cinematic blur…")
+        do {
+            try await CinematicBake.ensureRendered(source: source, rendered: out) { f in
+                let pct = Int(f * 100)
+                guard pct != last.pct else { return }
+                last.pct = pct
+                progress("Rendering Cinematic blur… \(pct)%")
+            }
+            return CinematicResult(url: out, note: "Cinematic blur rendered")
+        } catch {
+            rlog("cinematic render failed for \(id): \(error.localizedDescription)")
+            return CinematicResult(note: "⚠︎ Cinematic blur failed (\(error.localizedDescription)); synced sharp, Re-sync to try again")
+        }
+    }
 
     private func startCheckpointTimer() {
         stopCheckpointTimer()
@@ -531,6 +621,38 @@ final class TakeManager: ObservableObject {
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
         try? enc.encode(data).write(to: folder.appendingPathComponent("\(id)_analysis.json"), options: .atomic)
+    }
+
+    /// The safety net for live transcription: if it went wrong during the take, transcribe the saved Mac audio
+    /// file instead (seconds, on the same timeline). Keeps marks made meanwhile; never throws, never hangs.
+    @MainActor
+    func repairTranscript(_ data: TakeAnalysisData, folder: URL, id: String) async -> TakeAnalysisData {
+        guard data.needsTranscriptRepair else { return data }
+        let audio = folder.appendingPathComponent("\(id)_audio.caf")
+        guard FileManager.default.fileExists(atPath: audio.path) else { return data }
+        let lang = data.language.isEmpty ? transcripts.languageID : data.language
+        let limit = Duration.seconds(max(120, data.duration * 2))
+        let result: Result<LiveTranscriber.FileResult, Error>
+        do { result = .success(try await LiveTranscriber.transcribeFile(audio, locale: Locale(identifier: lang), limit: limit)) }
+        catch { result = .failure(error) }
+        // Marks may have changed while this ran: build on what's shown/saved now, replace only the words.
+        var latest = (transcripts.takeID == id && !transcripts.isLive) ? transcripts.data
+            : (Self.loadAnalysis(folder: folder, id: id) ?? data)
+        switch result {
+        case .success(let r):
+            rlog("transcript: \(id) re-transcribed from the audio file (\(r.chunks.count) segments; live: \(data.transcriptionError ?? "no words"))")
+            latest.chunks = r.chunks
+            latest.engine = r.engine.rawValue
+            latest.language = r.locale.identifier
+            latest.transcriptionError = nil
+        case .failure(let e):
+            rlog("transcript: \(id) re-transcribing the audio file failed: \(e.localizedDescription)")
+            let live = latest.transcriptionError ?? "Live transcription heard no words."
+            latest.transcriptionError = "\(live) Transcribing the saved audio failed too (\(e.localizedDescription)); Re-sync to try again."
+        }
+        Self.saveAnalysis(latest, folder: folder, id: id)
+        if transcripts.takeID == id && !transcripts.isLive { transcripts.show(id, latest) }
+        return latest
     }
 
     static func saveAnalysis(_ data: TakeAnalysisData, folder: URL, id: String) {

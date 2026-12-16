@@ -1,0 +1,76 @@
+<!doctype html>
+<!-- Word roll: the *accent* words roll through `options` like a slot machine (about 0.11 s a roll) and land on the
+     real value at `landAt`, in orange. For "it took *3 months*" or "*9 €* a month". Keep the accent at the end of
+     the line, and options no longer than the final value.
+     GSAP block (HyperFrames' slot-machine-roll idea, in the brand). Exit anchored to the end.
+     props: { text: "it took *3 months*", options: ["3 hours", "3 days", "3 weeks"], landAt: 1.3, size: 104 } -->
+<html>
+<head>
+<meta charset="utf-8">
+<script type="application/json" id="cd-meta">{"duration": 3.6, "layer": "full", "label": "word roll", "defaults": {"text": "it took *3 months*", "options": ["3 hours", "3 days", "3 weeks"], "landAt": 1.3, "size": 104}}</script>
+<style>
+  body {
+    background: radial-gradient(circle at 82% 16%, rgba(255, 122, 60, 0.16), transparent 52%), var(--ink);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  #line {
+    max-width: 1600px;
+    font-weight: 800;
+    letter-spacing: -0.035em;
+    line-height: 1.12;
+    color: var(--cream);
+    white-space: nowrap;
+  }
+  .slot {
+    position: relative; display: inline-block; vertical-align: bottom;
+    /* clip vertically only: rolling words may be wider than the final one */
+    clip-path: inset(0 -2000px);
+  }
+  .slot .it { display: inline-block; }
+  .slot .roll { position: absolute; left: 0; top: 0; white-space: nowrap; color: rgba(239, 233, 225, 0.55); }
+  .slot .final { color: var(--orange); }
+
+  body{background:radial-gradient(ellipse at 75% -30%,#3b342e,transparent 65%),linear-gradient(150deg,#111417,#151618 55%,#0b0d0f)}
+.slot{border-bottom:5px solid #ff864f}.slot .final{font-family:Georgia,serif;font-weight:400;font-style:italic;letter-spacing:-.045em}#line{letter-spacing:-.045em}
+</style>
+</head>
+<body>
+  <div id="line"></div>
+  <script>
+    const p = window.__cdProps || {};
+    const D = window.__cdMeta.duration;
+    const landAt = Number(p.landAt ?? 1.3);
+    const options = (Array.isArray(p.options) ? p.options : []).map(String).filter(Boolean);
+    const line = document.getElementById('line');
+    line.style.fontSize = `${Number(p.size) || 104}px`;
+    const esc = (s) => s.replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+    let finalText = '';
+    line.innerHTML = esc(String(p.text || '')).replace(/\*([^*]+)\*/, (m, a) => {
+      finalText = a;
+      return `<span class="slot">${options.map((o) => `<span class="it roll">${esc(o)}</span>`).join('')}<span class="it final">${a}</span></span>`;
+    });
+    const rolls = [...line.querySelectorAll('.roll')];
+    const fin = line.querySelector('.final');
+    const lead = [...line.childNodes].filter((x) => !(x.classList && x.classList.contains('slot')));
+
+    const tl = gsap.timeline({ paused: true });
+    // The line blurs in; the slot starts empty.
+    tl.fromTo(line, { opacity: 0, filter: 'blur(8px)' }, { opacity: 1, filter: 'blur(0px)', duration: 0.3, ease: 'power3.out' }, 0.15);
+    const step = 0.11;
+    const start = Math.max(0.45, landAt - step * rolls.length);
+    rolls.forEach((el, k) => {
+      const t = start + k * step;
+      tl.fromTo(el, { yPercent: 100, filter: 'blur(3px)' }, { yPercent: 0, duration: step, ease: 'none' }, t);
+      tl.to(el, { yPercent: -100, duration: step, ease: 'none' }, t + step);
+      tl.set(el, { opacity: 0 }, t + 2 * step);
+    });
+    if (fin) {
+      tl.fromTo(fin, { yPercent: 100 }, { yPercent: 0, duration: 0.38, ease: 'power4.out' }, rolls.length ? start + rolls.length * step : landAt);
+    }
+    tl.to(line, { opacity: 0, filter: 'blur(8px)', duration: 0.22, ease: 'power2.out' }, Math.max(landAt + 1.2, D - 0.27));
+    window.__timelines = { main: tl };
+  </script>
+</body>
+</html>

@@ -11,11 +11,15 @@ export default function render(ctx, t, api, p) {
   api.background(ctx, t);
   const out = api.out(t, 0.5);
   ctx.save(); ctx.globalAlpha = out;
-  const cx = api.W / 2, cy = api.H / 2;
-  const nk = api.anim(t, 0.15, 1.0, api.Ease.outBack);
-  if (p.icon) api.node(ctx, cx, cy - 150, 64, nk, { icon: p.icon, focus: api.anim(t, 0.6, 1.4) });
-  else if (p.index != null) api.text(ctx, String(p.index).padStart(2, '0'), cx, cy - 90, { size: 120, weight: 700, color: api.C.orange, align: 'center', alpha: Math.min(1, nk * 1.4) });
-  const r = api.rise(t, 0.45);
-  api.text(ctx, p.text, cx, cy + 70 + r.dy, { size: 84, align: 'center', alpha: r.alpha });
+  const k = api.anim(t, 0.06, 0.84);
+  const title = api.rise(t, 0.32, { dist: 82, dur: 0.78 });
+  ctx.fillStyle = api.C.orange;
+  ctx.fillRect(164, 310, 1592 * k, 4);
+  ctx.beginPath(); ctx.rect(150,314,1620,450); ctx.clip();
+  if (p.icon) api.node(ctx, 360, 540, 102, k, { icon:p.icon });
+  else api.text(ctx, String(p.index ?? 1).padStart(2,'0'), 158, 654 + 290*(1-k),
+    { size: 306, weight: 500, tracking:-0.07, color:api.C.orange, maxWidth:465 });
+  api.text(ctx, p.text, 686, 585 + title.dy, { size:100, weight:600, tracking:-0.045,
+    alpha:title.alpha, maxWidth:1050, wrap:true, maxLines:2 });
   ctx.restore();
 }

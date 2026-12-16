@@ -1,4 +1,6 @@
 import Foundation
+import VideoToolbox
+import CoreImage
 
 enum LinkStatus: Equatable {
     case noDevice        // no iPhone on USB
@@ -23,8 +25,12 @@ final class PhoneLink: ObservableObject {
     @Published private(set) var motion: Motion?
 
     let preview = PreviewSink()
+    private let monitor = MonitorDecoder()
+    private var previewTransport: String?
     /// Recording events and errors, delivered on the main thread.
     var onEvent: ((ToMac) -> Void)?
+    /// Cinematic's detected subjects, on the link queue (~15 Hz while Cinematic is on).
+    var onSubjects: (([Subject]) -> Void)?
 
     struct DownloadProgress: Equatable {
         var name: String
@@ -36,6 +42,7 @@ final class PhoneLink: ObservableObject {
     private struct DownloadJob {
         let name: String
         let dest: URL
+        let expectedSize: Int64?
         let completion: (Result<URL, Error>) -> Void
     }
 
@@ -57,6 +64,13 @@ final class PhoneLink: ObservableObject {
     private var usbDevices: [Int: String] = [:]
     private var conn: FramedConnection?
     private var connecting = false
+    private var visible = false
+    func setVisible(_ on: Bool) {
+        queue.async {
+            self.visible = on
+            self.conn?.sendMessage(ToPhone.setPreview(enabled: on, maxWidth: 960, fps: 15))
+        }
+    }
     private var timer: DispatchSourceTimer?
     private var pingSamples: [(rtt: Double, offset: Double)] = []
     private var pending: [DownloadJob] = []
@@ -100,9 +114,9 @@ final class PhoneLink: ObservableObject {
         return t - off
     }
 
-    func download(_ name: String, to dest: URL, completion: @escaping (Result<URL, Error>) -> Void) {
+    func download(_ name: String, to dest: URL, expectedSize: Int64? = nil, completion: @escaping (Result<URL, Error>) -> Void) {
         queue.async {
-            self.pending.append(DownloadJob(name: name, dest: dest, completion: { r in
+            self.pending.append(DownloadJob(name: name, dest: dest, expectedSize: expectedSize, completion: { r in
                 DispatchQueue.main.async { completion(r) }
             }))
             self.startNextDownload()
@@ -142,7 +156,9 @@ final class PhoneLink: ObservableObject {
         c.start()
         pingSamples = []
         c.sendMessage(ToPhone.hello(version: TetherProtocol.version))
-        c.sendMessage(ToPhone.setPreview(enabled: true, maxWidth: 1280, fps: 24))
+        c.sendMessage(ToPhone.useHardwarePreview)
+        c.sendMessage(ToPhone.useUSBPreview)
+        c.sendMessage(ToPhone.setPreview(enabled: visible, maxWidth: 960, fps: 15))
         for _ in 0..<5 { c.sendMessage(ToPhone.ping(macTime: TetherProtocol.hostTime)) }
 
         if let a = active {
@@ -154,9 +170,11 @@ final class PhoneLink: ObservableObject {
     }
 
     private func connectionClosed() {
+        previewTransport = nil
         conn = nil
         try? active?.handle?.close()
         active?.handle = nil
+        onSubjects?([])
         DispatchQueue.main.async {
             self.state = nil
             self.motion = nil
@@ -178,7 +196,14 @@ final class PhoneLink: ObservableObject {
 
     private func handle(_ type: FrameType, _ data: Data) {
         switch type {
+        case .nv12Preview:
+            previewTransport = "NV12"
+            monitor.decode(data, raw: true) { [weak self] jpeg in self?.preview.enqueue(jpeg) }
+        case .h264Preview:
+            previewTransport = "H264"
+            monitor.decode(data) { [weak self] jpeg in self?.preview.enqueue(jpeg) }
         case .preview:
+            previewTransport = "JPEG"
             preview.enqueue(data)
         case .fileChunk:
             receiveChunk(data)
@@ -206,8 +231,11 @@ final class PhoneLink: ObservableObject {
             DispatchQueue.main.async { self.phoneName = device }
         case .motion(let m):
             DispatchQueue.main.async { self.motion = m }
-        case .state(let s):
-            DispatchQueue.main.async { if self.state != s { self.state = s } }
+        case .subjects(let list):
+            onSubjects?(list)
+        case .state(var s):
+            s.previewTransport = previewTransport
+            DispatchQueue.main.async { [s] in if self.state != s { self.state = s } }
         case .files(let f):
             DispatchQueue.main.async { self.files = f }
         case let .fileBegin(name, offset, size):
@@ -241,13 +269,18 @@ final class PhoneLink: ObservableObject {
         try? fm.createDirectory(at: a.partURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         if !fm.fileExists(atPath: a.partURL.path) { fm.createFile(atPath: a.partURL.path, contents: nil) }
         let existing = (try? fm.attributesOfItem(atPath: a.partURL.path)[.size] as? NSNumber)?.int64Value ?? 0
-        c.sendMessage(ToPhone.getFile(name: a.job.name, offset: existing))
+        // Only a prefix written by this live job can be resumed. A file left
+        // by a different take or previous process has no proven identity.
+        if existing != a.received { a.received = 0 }
+        c.sendMessage(ToPhone.getFile(name: a.job.name, offset: a.received))
     }
 
     private func beginFile(name: String, offset: Int64, size: Int64) {
         guard let a = active, a.job.name == name else { return }
         do {
-            guard offset >= 0, size >= 0, offset <= size else {
+            guard a.handle == nil, offset == a.received, size > 0, offset <= size,
+                  a.expected < 0 || a.expected == size,
+                  a.job.expectedSize == nil || a.job.expectedSize == size else {
                 throw NSError(domain: "Tether", code: 3, userInfo: [NSLocalizedDescriptionKey:
                     "Invalid transfer range (offset \(offset), size \(size))"])
             }
@@ -267,6 +300,7 @@ final class PhoneLink: ObservableObject {
     private func receiveChunk(_ data: Data) {
         guard let a = active, let h = a.handle else { return }
         do {
+            guard Int64(data.count) <= a.expected - a.received else { throw POSIXError(.EFBIG) }
             try h.write(contentsOf: data)
             a.received += Int64(data.count)
             if Date().timeIntervalSince(a.lastPublish) > 0.2 {
@@ -281,16 +315,20 @@ final class PhoneLink: ObservableObject {
     private func endFile(name: String, size: Int64) {
         guard let a = active, a.job.name == name else { return }
         do {
-            try a.handle?.synchronize()
+            guard let handle = a.handle, try handle.seekToEnd() == UInt64(a.received) else {
+                throw POSIXError(.EIO)
+            }
+            try handle.synchronize()
             try a.handle?.close()
             a.handle = nil
             guard a.received == size, size == a.expected else {
                 throw NSError(domain: "Tether", code: 2, userInfo: [NSLocalizedDescriptionKey:
                     "Transfer size mismatch (\(a.received) of \(a.expected) bytes)"])
             }
-            let fm = FileManager.default
-            try? fm.removeItem(at: a.job.dest)
-            try fm.moveItem(at: a.partURL, to: a.job.dest)
+            // The partial file is a sibling. One rename publishes it atomically.
+            guard rename(a.partURL.path, a.job.dest.path) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
             active = nil
             publishDownload(nil)
             a.job.completion(.success(a.job.dest))
@@ -324,4 +362,106 @@ final class PreviewSink {
 
     func enqueue(_ jpeg: Data) { onFrame?(jpeg) }
     func clear() { onClear?() }
+}
+
+// Keep decoding and conversion for the existing WebView off the USB control queue.
+private final class MonitorDecoder {
+    private let queue = DispatchQueue(label: "tether.monitor", qos: .userInitiated)
+    private let slot = DispatchSemaphore(value: 1)
+    private let context = CIContext(options: [.cacheIntermediates: false])
+    private var decoder: VTDecompressionSession?
+    private var format: CMVideoFormatDescription?
+
+    func decode(_ data: Data, raw: Bool = false, deliver: @escaping (Data) -> Void) {
+        guard slot.wait(timeout: .now()) == .success else { return }
+        queue.async {
+            defer { self.slot.signal() }
+            autoreleasepool {
+                if let jpeg = raw ? self.usbImage(data) : self.image(data) { deliver(jpeg) }
+            }
+        }
+    }
+
+    private func usbImage(_ data: Data) -> Data? {
+        guard let buffer = USBMonitor.buffer(data), let rgb = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+        return context.jpegRepresentation(of: CIImage(cvPixelBuffer: buffer), colorSpace: rgb)
+    }
+
+    private func image(_ data: Data) -> Data? {
+        var offset = 0
+        var desc: CMVideoFormatDescription?
+        let valid = data.withUnsafeBytes { raw -> Bool in
+            var pointers = [UnsafePointer<UInt8>]()
+            var lengths = [Int]()
+            for _ in 0...1 {
+                guard offset + 2 <= raw.count else { return false }
+                let length = Int(UInt16(bigEndian: raw.loadUnaligned(fromByteOffset: offset, as: UInt16.self)))
+                offset += 2
+                guard length > 0, offset + length < raw.count, let base = raw.baseAddress else { return false }
+                pointers.append(base.advanced(by: offset).assumingMemoryBound(to: UInt8.self))
+                lengths.append(length)
+                offset += length
+            }
+            return CMVideoFormatDescriptionCreateFromH264ParameterSets(allocator: nil, parameterSetCount: 2,
+                parameterSetPointers: &pointers, parameterSetSizes: &lengths, nalUnitHeaderLength: 4,
+                formatDescriptionOut: &desc) == noErr
+        }
+        guard valid, let desc else { return nil }
+        if format != desc || decoder == nil {
+            if let decoder { VTDecompressionSessionInvalidate(decoder) }
+            decoder = nil
+            guard VTDecompressionSessionCreate(allocator: nil, formatDescription: desc, decoderSpecification: nil,
+                imageBufferAttributes: nil, outputCallback: nil, decompressionSessionOut: &decoder) == noErr else { return nil }
+            format = desc
+        }
+        guard let decoder else { return nil }
+        let length = data.count - offset
+        var block: CMBlockBuffer?
+        var sample: CMSampleBuffer?
+        guard CMBlockBufferCreateWithMemoryBlock(allocator: nil, memoryBlock: nil, blockLength: length,
+            blockAllocator: nil, customBlockSource: nil, offsetToData: 0, dataLength: length, flags: 0,
+            blockBufferOut: &block) == noErr, let block,
+            data.withUnsafeBytes({ CMBlockBufferReplaceDataBytes(with: $0.baseAddress!.advanced(by: offset),
+                blockBuffer: block, offsetIntoDestination: 0, dataLength: length) }) == noErr,
+            CMSampleBufferCreateReady(allocator: nil, dataBuffer: block, formatDescription: desc,
+                sampleCount: 1, sampleTimingEntryCount: 0, sampleTimingArray: nil, sampleSizeEntryCount: 1,
+                sampleSizeArray: [length], sampleBufferOut: &sample) == noErr, let sample else { return nil }
+        var result: Data?
+        // Empty flags request synchronous delivery.
+        let status = VTDecompressionSessionDecodeFrame(decoder, sampleBuffer: sample, flags: [], infoFlagsOut: nil) {
+            [context] status, _, buffer, _, _ in
+            guard status == noErr, let buffer, let rgb = CGColorSpace(name: CGColorSpace.sRGB) else { return }
+            result = context.jpegRepresentation(of: CIImage(cvPixelBuffer: buffer), colorSpace: rgb)
+        }
+        return status == noErr ? result : nil
+    }
+}
+
+// Wire rows have no padding. Core Video surfaces on the Mac can have a different stride.
+enum USBMonitor {
+    static func buffer(_ packet: Data) -> CVPixelBuffer? {
+        packet.withUnsafeBytes { bytes in
+            guard bytes.count >= 8, let base = bytes.baseAddress else { return nil }
+            let w = Int(UInt16(bigEndian: bytes.loadUnaligned(as: UInt16.self)))
+            let h = Int(UInt16(bigEndian: bytes.loadUnaligned(fromByteOffset: 2, as: UInt16.self)))
+            let format = UInt32(bigEndian: bytes.loadUnaligned(fromByteOffset: 4, as: UInt32.self))
+            guard (2...1920).contains(w), (2...1920).contains(h), w % 2 == 0, h % 2 == 0,
+                  bytes.count == 8 + w * h * 3 / 2,
+                  format == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+                  format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange else { return nil }
+            var pb: CVPixelBuffer?
+            guard CVPixelBufferCreate(nil, w, h, format, nil, &pb) == kCVReturnSuccess, let pb,
+                  CVPixelBufferLockBaseAddress(pb, []) == kCVReturnSuccess else { return nil }
+            defer { CVPixelBufferUnlockBaseAddress(pb, []) }
+            for i in 0...1 {
+                guard let dest = CVPixelBufferGetBaseAddressOfPlane(pb, i) else { return nil }
+                let stride = CVPixelBufferGetBytesPerRowOfPlane(pb, i)
+                let src = base.advanced(by: 8 + i * w * h)
+                for row in 0..<(h >> i) {
+                    memcpy(dest.advanced(by: row * stride), src.advanced(by: row * w), w)
+                }
+            }
+            return pb
+        }
+    }
 }

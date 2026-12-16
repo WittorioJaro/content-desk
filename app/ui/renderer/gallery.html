@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'; media-src cdmedia: http://127.0.0.1:*; img-src cdmedia: http://127.0.0.1:*; connect-src ipc: http://ipc.localhost">
+<title>Motion Gallery</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f6f4f0;color:#282622;font:14px -apple-system,BlinkMacSystemFont,sans-serif;display:grid;grid-template-rows:auto 1fr;height:100vh;overflow:hidden}
+header,nav,.line,.actions{display:flex;align-items:center;gap:12px}header{padding:24px 28px 20px;justify-content:space-between}h1{font-size:27px;font-weight:640;letter-spacing:-1px;margin:0}h1 span{color:#aa4b22;font-size:13px;font-weight:550;letter-spacing:0;margin-left:8px}input,button,select,textarea{font:inherit;color:inherit}input,select,textarea{border:1px solid #d5d2cd;background:#fff;border-radius:9px;padding:9px 12px;min-width:0}input{width:218px}button{border:0;cursor:pointer;background:none;padding:0;text-align:left}button:disabled{opacity:.42;cursor:default}button:focus-visible,input:focus-visible,textarea:focus-visible{outline:2px solid #cc562a;outline-offset:3px}
+nav{flex-wrap:wrap;padding:0 28px 18px;gap:4px;border-bottom:1px solid #ddd9d2}nav button,.actions button{padding:7px 12px;border-radius:20px;font-size:13px}nav button[aria-pressed=true]{color:white;background:#2c2a26}main{display:grid;grid-template-columns:1.55fr 1fr;min-height:0}#grid{align-content:start;display:grid;grid-template-columns:repeat(auto-fill,minmax(182px,1fr));gap:22px 14px;padding:22px 26px;overflow:auto}article{min-width:0;overflow:auto;padding:26px 26px;background:#ebe8e2;border-left:1px solid #ddd9d2}video,.poster{width:100%;aspect-ratio:16/9;display:block;border-radius:10px;background:#1a1b1e;overflow:hidden}img{width:100%;display:block}.poster{position:relative}.poster:after{content:'▶';display:grid;place-items:center;position:absolute;bottom:8px;right:9px;background:#09090999;color:white;width:25px;height:25px;border-radius:50%;font-size:10px;opacity:0}.tile[aria-current=true] .poster{outline:3px solid #d76032;outline-offset:3px}.tile[aria-current=true] .poster:after{opacity:1}.line{margin:10px 0 0;justify-content:space-between;font-size:13px;font-weight:550}.line small,.meta{font-size:12px;color:#6b675e;font-weight:400}.meta{margin:10px 0 18px}h2{font-size:23px;margin:20px 0 0;letter-spacing:-.6px}.actions{margin-top:16px;justify-content:space-between}.actions button{background:#fff;font-weight:550;padding:11px 16px}.actions #add{background:#b3481d;color:white}textarea{width:100%;font:12px/1.6 ui-monospace,monospace;resize:vertical;margin-top:12px}summary{cursor:pointer;color:#5a554c;font-weight:500}#status{font-size:13px;line-height:1.5;overflow-wrap:anywhere}#project{max-width:28vw;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;color:#67635c;margin-right:auto}
+@media(hover:hover){nav button:hover{background:#e5e1da}.tile:hover .poster:after{opacity:1}}
+@media(prefers-reduced-motion:no-preference) and (hover:hover){.poster img{transition:transform 220ms cubic-bezier(.23,1,.32,1)}.tile:hover img{transform:scale(1.035)}}
+.transport{display:flex;align-items:center;margin-top:12px;gap:12px}
+#play{width:24px;text-align:center}#scrub{flex:1;padding:0;accent-color:#ba5529;height:16px}output{font-size:12px;font-variant-numeric:tabular-nums}
+video{cursor:pointer}form{margin-top:12px;display:grid;gap:8px}label{display:grid;grid-template-columns: minmax(80px,1fr) 2fr;align-items:center;font-size:12px;gap:10px}label input,label select{width:100%;padding:7px 9px}
+@media(prefers-color-scheme:dark){
+ body{background:#171717;color:#f4f1eb}article{background:#202020;border-color:#393836}nav{border-color:#373634}input,select,textarea,.actions button{background:#323230;border-color:#484744;color:#eee}
+ .meta,.line small,#project,summary,output{color:#bab6ad}nav button[aria-pressed=true]{background:#eee9e1;color:#181715}
+ nav button:hover{background:#383633}h1 span{color:#ff935a}.actions #add{background:#ff8951;color:#25170b}
+}
+</style></head>
+<body><div><header><h1>Motion Gallery <span id="count"></span></h1><span id="project"></span><input id="query" type="search" placeholder="Search motion…" aria-label="Search motion"></header><nav></nav></div>
+<main><section id="grid" aria-label="Templates">Loading designs…</section>
+<article><video playsinline muted preload="none"></video>
+<div class="transport"><button id="play" aria-label="Play or pause">▶</button><input id="scrub" aria-label="Preview position" type="range" min="0" max="1" step="0.001" value="0"><output>0.0 s</output></div><h2>Choose a design</h2><div class="meta">Click any thumbnail to play it here.</div>
+<details hidden><summary>Customize values</summary><form></form></details>
+<div class="actions"><button id="replay" disabled>↻ Replay</button><button id="add" disabled>＋ Add at playhead</button></div><p role="status" id="status"></p></article></main>
+<script type="module" src="gallery.js"></script></body></html>

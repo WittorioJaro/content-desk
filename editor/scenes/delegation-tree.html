@@ -1,0 +1,156 @@
+<!doctype html>
+<!-- Delegation tree: one orange focal root node branching down via crisp orthogonal SVG links to 2-4 worker nodes.
+     For multi-agent orchestration, parallelization, org hierarchies or architecture breakdowns.
+     GSAP block (pure timeline, exit anchored to duration).
+     props: { root: "orchestrator", branches: ["research", "design", "render", "qa"], branchAt?: 0.85 } -->
+<html>
+<head>
+<meta charset="utf-8">
+<script type="application/json" id="cd-meta">{
+  "duration": 5.2,
+  "layer": "full",
+  "kind": "graphic",
+  "label": "delegation tree",
+  "category": "system",
+  "family": "hierarchy-tree",
+  "motion": "tree-branch",
+  "tags": ["delegation", "tree", "hierarchy", "agents", "parallel", "orchestrator", "branches", "architecture", "system"],
+  "intents": ["delegating tasks in parallel", "orchestrator fanning out to sub-agents", "top-down hierarchy or tree breakdown"],
+  "defaults": {
+    "root": "orchestrator",
+    "branches": ["research", "design", "render", "qa"],
+    "branchAt": 0.85
+  },
+  "propsSchema": {
+    "root": { "type": "string", "description": "root hub label (1-3 words)" },
+    "branches": { "type": "array", "description": "2-4 child branch labels" },
+    "branchAt": { "type": "number", "description": "seconds when links draw out to branches" }
+  }
+}</script>
+<style>
+  body {
+    background:
+      radial-gradient(ellipse 60% 70% at 85% 0%, rgba(255, 122, 60, 0.21), transparent 70%),
+      radial-gradient(ellipse 120% 100% at 50% 50%, transparent 40%, rgba(11, 10, 9, 0.85) 100%),
+      var(--ink);
+    position: relative;
+  }
+  #stage { position: absolute; inset: 0; }
+  svg { position: absolute; inset: 0; width: 1920px; height: 1080px; }
+  .node {
+    position: absolute;
+    border-radius: 22px;
+    border: 1px solid rgba(239, 233, 225, 0.12);
+    background: linear-gradient(135deg, rgba(255, 255, 255, 0.04), rgba(255, 255, 255, 0.01)), rgba(15, 15, 15, 0.88);
+    box-shadow: 0 20px 56px rgba(0, 0, 0, 0.52);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 16px;
+    padding: 0 32px;
+    transform: translate(-50%, -50%);
+  }
+  .node.root {
+    min-width: 440px;
+    height: 126px;
+    border-color: rgba(255, 122, 60, 0.54);
+    box-shadow: 0 22px 60px rgba(0, 0, 0, 0.56), 0 0 80px rgba(255, 122, 60, 0.28);
+    font-size: 46px;
+    font-weight: 700;
+    letter-spacing: -0.03em;
+    color: var(--cream);
+  }
+  .node.child {
+    height: 112px;
+    font-size: 36px;
+    font-weight: 600;
+    letter-spacing: -0.025em;
+    color: var(--cream);
+  }
+  .dot {
+    width: 12px;
+    height: 12px;
+    border-radius: 999px;
+    background: var(--orange);
+    box-shadow: 0 0 14px rgba(255, 122, 60, 0.8);
+    flex-shrink: 0;
+  }
+  .dot.ok {
+    background: #4ade80;
+    box-shadow: 0 0 12px rgba(74, 222, 128, 0.65);
+  }
+
+  body{background:radial-gradient(ellipse at 75% -30%,#3b342e,transparent 65%),linear-gradient(150deg,#111417,#151618 55%,#0b0d0f)}
+.node{border-radius:8px;box-shadow:none;border:1px solid #ffffff42;letter-spacing:-.025em}.node.root{background:#ffe5cb;color:#261c18;box-shadow:none}.node.child{border-bottom:5px solid #ff8b51;background:#202529}.dot{box-shadow:none}
+</style>
+</head>
+<body>
+  <div id="stage">
+    <svg id="links" viewBox="0 0 1920 1080"></svg>
+  </div>
+  <script>
+    const p = window.__cdProps || {};
+    const D = window.__cdMeta.duration;
+    const rootLabel = String(p.root || 'orchestrator');
+    const branches = (Array.isArray(p.branches) && p.branches.length >= 2 ? p.branches : ['research', 'design', 'render', 'qa']).slice(0, 4).map(String);
+
+    const stage = document.getElementById('stage');
+    const svg = document.getElementById('links');
+    const rx = 960, ry = 300;
+    const rootEl = document.createElement('div');
+    rootEl.className = 'node root';
+    rootEl.style.left = `${rx}px`;
+    rootEl.style.top = `${ry}px`;
+    rootEl.innerHTML = `<span class="dot"></span><span></span>`;
+    rootEl.lastChild.textContent = rootLabel;
+    stage.append(rootEl);
+
+    const n = branches.length;
+    const spanW = n === 2 ? 780 : n === 3 ? 1140 : 1360;
+    const childW = n === 2 ? 380 : n === 3 ? 340 : 300;
+    const cy = 720, midY = 510;
+    const childEls = [];
+    const pathEls = [];
+
+    branches.forEach((b, i) => {
+      const cx = rx - spanW / 2 + (spanW * i) / (n - 1);
+      const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+      const d = `M ${rx} ${ry + 64} L ${rx} ${midY} L ${cx.toFixed(1)} ${midY} L ${cx.toFixed(1)} ${cy - 56}`;
+      path.setAttribute('d', d);
+      path.setAttribute('fill', 'none');
+      path.setAttribute('stroke', 'rgba(255,122,60,0.45)');
+      path.setAttribute('stroke-width', '2.5');
+      path.setAttribute('stroke-linecap', 'round');
+      path.setAttribute('stroke-linejoin', 'round');
+      svg.append(path);
+      const len = path.getTotalLength();
+      path.style.strokeDasharray = `${len}`;
+      path.style.strokeDashoffset = `${len}`;
+      pathEls.push(path);
+
+      const el = document.createElement('div');
+      el.className = 'node child';
+      el.style.width = `${childW}px`;
+      el.style.left = `${cx}px`;
+      el.style.top = `${cy}px`;
+      el.innerHTML = `<span class="dot ok"></span><span></span>`;
+      el.lastChild.textContent = b;
+      stage.append(el);
+      childEls.push(el);
+    });
+
+    const branchAt = Math.min(Math.max(0.55, Number(p.branchAt ?? 0.85)), Math.max(0.9, D - 2.2));
+    const tl = gsap.timeline({ paused: true });
+    tl.fromTo(rootEl, { opacity: 0, y: 34, scale: 0.94 }, { opacity: 1, y: 0, scale: 1, duration: 0.65, ease: 'power4.out' }, 0.16);
+    pathEls.forEach((path, i) => {
+      tl.to(path, { strokeDashoffset: 0, duration: 0.72, ease: 'power3.inOut' }, branchAt + i * 0.08);
+    });
+    childEls.forEach((el, i) => {
+      tl.fromTo(el, { opacity: 0, y: 30, scale: 0.94 }, { opacity: 1, y: 0, scale: 1, duration: 0.6, ease: 'power4.out' }, branchAt + 0.44 + i * 0.1);
+    });
+    const settled = branchAt + 0.44 + childEls.length * 0.1 + 0.6;
+    tl.to(stage, { opacity: 0, duration: 0.28, ease: 'power2.out' }, Math.min(Math.max(settled + 1.2, D - 0.32), D - 0.28));
+    window.__timelines = { main: tl };
+  </script>
+</body>
+</html>

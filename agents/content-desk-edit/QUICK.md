@@ -20,19 +20,23 @@ Everything goes through **`cdedit`** (on the PATH, project folder = working dire
 2. Make the change with one or two commands:
    - **Zoom in / push in:** `cdedit zoom --at A1@243.1 --dur 3 --to 1.15` (punch: `--style punch --to 1.25`,
      a slow push: `--dur 4 --to 1.1`). Leave the id out for anything new: a free one is picked.
+   - For a request to include project media across the video, inspect `cdedit assets` and its sheets,
+     match the files to `cdedit script`, and sync simultaneous recordings. Preserve every existing cut.
+     Report each file you skipped and why.
    - **B-roll:** `cdedit broll search "what's said"` then `cdedit place --kind broll --file <path> --at … --dur 3`.
      Files they put in the project folder come first: `cdedit assets --no-sheets` lists them.
    - **Their screen recording / an image / a screenshot:** `cdedit place --file <rel path> --at … --dur …`
      (`--sync --style pip|full` for a recording made with the A-roll; `--kind image` for stills).
+   - **Products** Use `--template products --props '{"items":["OpenBot","T3 Code"]}'` with verified names or local logo images.
    - **Title, text, a number, a lower third:** `cdedit graphic new <new id> --template title|text|lower-third|callout|number|chapter --props '{"text":"…"}' --dur 3`,
-     `cdedit place <id> --at …` (it finds the graphic by its id), then `cdedit graphic render <id>`.
+     `cdedit place <id> --at …` (it finds the graphic by its id), after `cdedit graphic render <id>`.
    - **A chart, diagram or any animation no template draws** (views growing, a price comparison, how something
      works): make it a custom graphic. Read the **5. graphics** section of `SKILL.md` first (brand rules, the
      scene API). Start from the closest template (`cdedit graphic templates`; `number` has bars, `list` has
-     cards), then rewrite `Edit/graphics/<id>/scene.mjs`: a canvas `render(ctx, t, api, props)` built from the
-     brand primitives (`api.bar`, `api.number`, `api.text`, `api.card`, …), every frame a function of `t`, the
-     data and labels in `props`. Look at it (`cdedit graphic still <id> --t …`, open the PNG) and fix it until it
-     reads with the sound off, then `place` and `graphic render`. This takes longer than other notes; that's fine.
+     cards; `kinetic-title`, `marker`, `word-roll` and `mask-reveal` are GSAP HTML blocks) or use `cdedit graphic new <id> --html` for complex CSS/SVG layouts, then edit `scene.mjs` or
+     `scene.html`. Pass `maxWidth` / `safeMargin` on text so nothing clips, look at it (`cdedit graphic still <id> --t …`,
+     open the PNG, and check `sheet.jpg` + QA warnings after `cdedit graphic render <id>`), and fix until it reads
+     cleanly with the sound off. This takes longer than other notes; that's fine.
    - **Longer, shorter, later, earlier, remove:** `place <id> … --move` (or `zoom <id> … --move`) with the id
      that's there, or `cdedit remove <id>`. Never re-use a taken id for something new: that moves what's there.
    - **Cut something out:** `cdedit clip remove --from 2:10 --to 2:14` (output times) or `cdedit clip trim <id>`.

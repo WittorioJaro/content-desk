@@ -49,7 +49,7 @@ order intended. Work out the **style** from the brief:
 | Style | Cuts | Zooms | Graphics, titles | B-roll | Screen recordings |
 | --- | --- | --- | --- | --- | --- |
 | **raw** ("less edited", "keep it natural") | pace `natural`, only clear mistakes | none or 1-2 | none (maybe one lower third) | none | none |
-| **standard** (default) | pace `tight` | a push or punch every 30-60 s, punch-ins on jump cuts | one every 45-90 s where a picture beats words | where it fits, 2-5 s each | when a website or product is shown or named |
+| **standard** (default) | pace `standard`, keep continuous speech and pauses up to 2.5 s | optional emphasis only, at least 45 s apart, no automatic punches | one every 45-90 s where a picture beats words | where it fits, 2-5 s each | when a website or product is shown or named |
 | **full** ("heavily edited", "lots of visuals") | pace `tight` | every 15-30 s | every 20-40 s | generous | yes |
 
 "No B-roll" / "no animations" / "no zooms" in the brief turn that column off completely. "No screen recordings" means
@@ -68,11 +68,11 @@ Read **all** of `Edit/cuts.md`. Pauses are handled for you by the pace. Your job
 
 ```json
 {
-  "pace": "tight",
+  "pace": "standard",
   "drop": [1, 2, "4-7", 13],
   "keep":   { "50": "well the whole editor I had to rewrite basically" },
   "remove": { "51": ["but yeah I"] },
-  "punchIns": true,
+  "punchIns": false,
   "keepSnaps": []
 }
 ```
@@ -80,7 +80,7 @@ Read **all** of `Edit/cuts.md`. Pauses are handled for you by the pace. Your job
 - `drop`: phrase numbers to cut whole.
 - `keep`: keep only those words of a phrase (copy them exactly).
 - `remove`: cut those words out of a phrase.
-- `punchIns`: alternate a 1.1x punch-in on jump cuts, which hides them. Use it for standard and full, not for raw.
+- `punchIns`: alternate a 1.1x punch-in on jump cuts, which hides them. Only enable this for full. Standard keeps the camera stable.
 - `keepSnaps`: snaps you leave in the cut on purpose (rare: see below).
 
 Rules (bad takes left in are the worst mistake; good takes left out the second worst):
@@ -88,15 +88,12 @@ Rules (bad takes left in are the worst mistake; good takes left out the second w
   more than once, keep the **last** whole version, even if an earlier one is complete too. Only a last take that
   is broken (trails off, a ✂ after it) loses to an earlier one. A phrase flagged `↺ restarted in #n` is the false
   start: drop it and keep #n.
-- **A `✂ snap` means the attempt that ended there failed.** Drop the phrase before it, and go back to where that
-  attempt began (after the previous snap, restart or long pause): everything said again after the snap goes.
+- **A `✂ snap` means the attempt that ended there failed.** `cuts.md` also prints the candidate start phrase (`attempt likely from #n`). Drop the phrase before the snap and go back to where that attempt began (after the previous snap, restart or long pause): everything said again after the snap goes.
   The speaker often snaps and talks again right away; a snap always ends a phrase, so the next phrase is the retake.
-  `✂? click` is a quick snap when the words before it come again after it, and a mouse click (keep) when the
-  sentence just flows on.
-- **The same point twice is a retake too.** When a whole passage is redone, it's rephrased, so the openings don't
-  match and nothing is flagged. Snaps and long pauses (5 s+) before a passage are the sign. Keep only the last
-  version of a point made twice within a couple of minutes.
-- Drop meta talk and filler on its own: "okay", "wait", "let me try that again", "yeah", trailing "so…", and
+  `✂? click` is auto-scored: when flagged `(words repeat after: likely quick snap)`, treat it like a snap and drop the first try; a click in a flowing demo sentence is usually a mouse click (keep).
+- **The same point twice is a retake too.** `cuts.md` flags likely rephrased retakes (`↺? rephrased in #n`) after snaps or pauses, and flags untranscribed sound inside pauses (`⚠ speech-level sound in pause`) so dropped false starts don't slip through. Keep only the last version of a point made twice within a couple of minutes.
+- Standard keeps conversational fillers, breaths and hesitations inside a take. Only cut clear mistakes, restarts, setup and marked retakes. Phrase breaks are not edit points.
+- For full, drop meta talk and filler on its own: "okay", "wait", "let me try that again", "yeah", trailing "so…", and
   mumbles flagged `?` that aren't real words.
 - Drop the setting-up at the start and the "is it recording" at the end.
 - A thought that trails off and gets restarted inside one phrase: use `keep` or `remove`, so it doesn't play twice.
@@ -113,15 +110,14 @@ cdedit script           # read the cut back on the output clock: does it flow? f
 
 `cut apply` refuses while a ✂ snap would still play in the cut: drop the failed attempt before it. Only when one
 really isn't a mistake marker (a snap for emphasis, a clap in a demo) list it in the plan: `"keepSnaps": ["A1@395.27"]`.
-It also names any ✂? click left in: fine in a demo, a snap if the words before it come again after it.
-In `cdedit script`, look for a line or point that comes twice: keep the last.
+It also runs a post-cut acoustic & verbatim audit: fix any clipped cut edges, `< 0.75 s` stutter clips, surviving
+repeated phrases, or ✂? clicks before moving on. In `cdedit script`, look for a line or point that comes twice: keep the last.
 
 A typical raw take loses 25-40%.
 
 ## 4. plan
 
-Read the brand kit before designing anything: `README.md` and `01-principles.md` at least, plus
-`02`-`05` the first time in a session. The path is in `cdedit brief`. Its rule beats everything:
+Read the brand kit’s `README.md` and any available design guides before designing graphics. The path is in `cdedit brief`. Its rule beats everything:
 **show it, don't write it.**
 
 Then read `cdedit script` and write `Edit/plan.md`: one line per beat you'll treat, with the output time, the
@@ -135,8 +131,8 @@ URL, title, lower third), plus why. Guidelines:
   systems and how things connect, lists of steps or tools, before/after, comparisons, chapter changes in videos
   over ~6 min. Not for things that are just said.
 - **Titles and lower thirds** are text, so use them sparingly: a lower third for the speaker's name once (if they
-  introduce themselves) or a product or tool the first time it's named; a title for a key line at most every few
-  minutes. Never captions of what's being said.
+  introduce themselves) or a verified app icon with its name on first mention; a title for a key line at most every few
+  minutes. Never captions of what's being said, unless the person asked for them (see "Captions" in §5).
 - **Zooms**: `push` (slow, 2-4 s) into an important sentence or a punchline; `punch` (fast in, hold, fast out,
   1-2 s) on a single emphasized word. They aim at the speaker's face (found by `init`; `cdedit face` shows it),
   so leave out `--focus` unless you want something else. End push zooms on a cut.
@@ -167,19 +163,61 @@ cdedit place s1 --file "Screen Recording 2024-12-12 at 21.31.38.mov" --sync --st
 
 ## 5. graphics
 
+For each product in the plan, identify it from context, including transcription errors. Check the brief,
+local app names and project assets. Search the web for the official site or press kit if needed. Verify
+the product and publisher before using a mark. Show the real interface for a demo, the actual icon for
+an introduction, and the logos together for a comparison. Check for private text in screen captures.
+If there is no verified asset, stay on the speaker and mention the gap in the summary.
+Use `products` for one to four logos. A single item makes an overlay. Supply an image path relative to
+the project for an unrecognized brand. For example, when the speaker lists their subscriptions, use
+
 ```sh
-cdedit graphic templates                                   # title, lower-third, callout, number, system, list, chapter, screen, before-after
+cdedit graphic new subscriptions --template products --props '{"items":[{"label":"ChatGPT","detail":"Astra"},{"label":"Gemini","detail":"Neon"},"Claude"]}'
+```
+
+Run `graphic plan` on your proposed beats in output seconds before creating graphics. Check each suggestion against the meaning of the sentence. Use `product-handoff` with two logo items for a real connection between apps. Check the preceding two graphics and vary the layout
+and motion. Omit an insert if it would simply repeat the spoken words.
+
+```sh
+cdedit graphic plan --beats '[{"at":40,"query":"monthly cost comparison"},{"at":120,"query":"agent delegation tree"}]'
+cdedit graphic search "one app starts a thread in another"   # ranked by meaning and prior use
+cdedit graphic templates                                   # complete index and props
 cdedit graphic new g1 --template number --props '{"value":70,"unit":"views"}' --dur 4
 cdedit graphic still g1 --t 3                              # PNG, open it and look
 cdedit graphic render g1                                   # final + preview + sheet.jpg
 cdedit place g1 --say "it got like 70 views"               # anchor to the words (or --at out@83.5 / --at A1@175.2)
 ```
 
+- When no indexed design explains a beat, invent a visualization for its mechanism. For instance, show
+  sequential work becoming parallel by moving the same tasks into concurrent lanes. Choose the most
+  informative final frame first. Stage a single change at a time, keep labels steady while data moves,
+  and give the result time to read. Use `api.Ease.settle` for entrances, `api.Ease.travel` for movement
+  between positions, and linear motion only for clocks or constant rates. Use shorter exits.
+- For an original reusable visualization, run `cdedit graphic new g1 --save descriptive-name` (add
+  `--html` for GSAP). Include a short opening description, a descriptive label, category, family, tags,
+  and neutral sample values in `export const defaults` or the HTML `cd-meta` JSON defaults. Keep project
+  data in scene.json props. Use self-contained code and portable sample values. A clean final render
+  automatically saves it in Motion Gallery. Inspect the new preview with `cdedit gallery descriptive-name`.
 - Start from a template and set `props`. Edit `graphics/<id>/scene.mjs` when the idea needs its own picture:
   it's a canvas `render(ctx, t, api, props)` with the brand primitives (`api.background`, `api.text` with
-  `*accent*`, `api.card`, `api.node`, `api.icon`, `api.link`, `api.pulse`, `api.number`, `api.bar`, `api.check`,
-  `api.screen`, eases `api.anim/api.rise/api.out`). See `editor/lib/scene/runtime.mjs`. Make every frame a pure
-  function of `t`, with exits on `api.out(t)` so the scene works at any length.
+  `*accent*`, `maxWidth`, `wrap` and `safeMargin`, `api.card`, `api.node`, `api.icon`, `api.link`, `api.pulse`,
+  `api.number`, `api.bar`, `api.check`, `api.screen`, `api.faceBox()`, `api.clearSide()`, eases `api.anim/api.rise/api.out`).
+  For complex multi-element layouts, tables, or SVG charts where CSS Flexbox/Grid prevents misplacement, use
+  `cdedit graphic new <id> --html` and implement `window.cdSeek(t, duration, props)` in `scene.html`.
+  See `editor/lib/scene/runtime.mjs`. Make every frame a pure function of `t`, with exits on `api.out(t)` so the
+  scene works at any length.
+- **HTML scenes can use GSAP** (it's preloaded as `gsap`): build ONE paused timeline, put every tween on it at a
+  position, and register it: `window.__timelines = { main: tl }`. Read props from `window.__cdProps` and the length
+  from `window.__cdMeta.duration`; place exits relative to it. The GSAP blocks (`kinetic-title`, `marker`,
+  `word-roll`, `mask-reveal`) are the reference. A HyperFrames registry block or component can be adapted the
+  same way: copy its HTML into `scene.html`, swap its fonts and colours for the brand's (`var(--cream)`,
+  `var(--orange)`, `"Rubik"`), and anchor its exit to the duration. Its CDN `<script src>` for GSAP is served
+  from the local copy.
+- The render enforces determinism: the clock is virtual, `Math.random` is seeded, rAF and timers never fire, and
+  it fails on any network request (`NETWORK`), on GSAP tweens outside the registered timeline (`LOOSE_TWEEN`), and
+  on a scene whose frame differs when seeked to directly (`NOT_PURE`). Fix the scene; don't `--force` past these.
+  Motion that reads as made, not generated: arrivals on long ease-outs (`expo.out`, `power3.out`), exits 40-50%
+  shorter and accelerating, words 60-120 ms apart, a landed title held dead still (no floating or breathing).
 - **Time sub-beats to the words.** `cdedit script --words --from 1:20 --to 1:30` gives word times on the output
   clock. Pass item times relative to the graphic's start as `beats` (list and system templates).
 - **Name every timed beat** in props `…At` (seconds from the start) or `beats`, also in your own scenes: the app
@@ -189,14 +227,33 @@ cdedit place g1 --say "it got like 70 views"               # anchor to the words
   other field. Never edit `edit.json` with a script, since that skips the checks.
 - Placing: start the graphic on the word it illustrates, or 0.2-0.4 s before it. Lengths: titles 2.5-4 s, lower
   thirds 3-5 s, full graphics as long as the passage they explain (4-8 s).
-- **Look at every graphic.** Open `graphics/<id>/sheet.jpg` and check it against the kit's `05-qa-checklist.md`:
-  one text element at most and ≤ 6 words, one orange focal point, ≥ 40% empty background, no eyebrows or
-  subtitles. Fix and re-render anything that fails.
+- **Look at every graphic and honor QA warnings.** `cdedit graphic render` runs a deterministic pixel & motion QA gate
+  (blocking blank scenes, frozen animations, broken fonts/images, and blurry upscaled rasters; warning on edge
+  clipping, face/PiP overlap, and border slivers) and generates a beat-aware `graphics/<id>/sheet.jpg` (composited
+  over the actual A-roll frame for `"over"` graphics). Open `sheet.jpg` and check it against `05-qa-checklist.md`:
+  one text element at most and ≤ 6 words, one orange focal point, ≥ 40% empty background, no eyebrows or subtitles.
+  Fix and re-render anything that fails or warns.
 - **Would it read as a glitch?** Watch for frames that look broken out of context: the hero element dimmed or
   greyed out (it reads as disabled), a lone short bar that looks like a stuck progress bar, a comparison where
   only one side is drawn, things half-faded for long. Every graphic must make its point with the sound off; if
   the idea needs two labels, it isn't a one-text-element graphic: pick a different picture.
 - Graphics are in the video's language (same as the speech).
+
+### Captions (only when asked)
+
+Burned-in captions are off by default, as the house style wants. Turn them on only when the person asks (short-form
+cuts, a video meant to play muted):
+
+```sh
+cdedit captions on --style pop        # 2-3 words at a time, the word being said in orange (short-form)
+cdedit captions on --style karaoke    # a line on a dark pill, words light up as they're said
+cdedit captions                       # the groups, to check them; cdedit frame --t S to look at one
+cdedit captions off
+```
+
+They come from the transcript through the cut, so they follow every edit; nothing to place or re-render. They
+stay off while a graphic, title or lower third is up. If a group reads wrong, the transcript word is wrong: fix
+the word in `Edit/transcripts/<src>.json`, not the captions.
 
 ## 6. broll
 
@@ -229,25 +286,24 @@ a captcha or a broken layout, don't use it. Native apps (`cdedit screen native`)
 
 ## 8. look: color and sound
 
-- The grade defaults to the house `warm-cinema` look. `cdedit frame --t <s>` renders the real output frame.
-  Look at 2-3 of them (a wide moment, a close one). Skin must look natural.
-- If the take is dark or the white balance is off, correct the source in small steps:
-  `cdedit set sources.A1.correct.exposure=0.25 sources.A1.correct.temp=-0.1` (exposure in stops, temp -1 cool … +1 warm).
-- `grade.strength` 0-1 sets how strong the look is (`0.5` for subtle, raw-style videos). Use
-  `grade.look=clean` for neutral, `none` to switch it off.
-- Sound: `audio.preset` is `dji-mic-2` (the default: EQ for the DJI Mic 2, de-ess, gentle compression),
-  `neutral` or `none`. Loudness is set to -14 LUFS / -1 dBTP (YouTube) at export. Change it only if the brief asks.
+- Look and sound are locked to the versioned **house style** (`warm-cinema` at `0.5`, `dji-mic-2` voice preset, `-14 LUFS / -1 dBTP`, zero per-source color corrections) so every video looks and sounds consistent.
+- **Do not change** `grade.*`, `audio.*`, or `sources.*.correct.*` on your own — even for `raw`-style briefs. `cdedit frame --t <s>` renders the real output frame so you can verify framing and graphics.
+- Only change a house-style setting when the brief **explicitly** asks for a different look, exposure/white-balance fix, or mic/loudness preset. `cdedit set` refuses style changes unless you pass `--override --reason "<why>"` (which records the deviation in `edit.json` and surfaces it in the app and `cdedit check`).
+- Check compliance at any time with `cdedit style` (or revert with `cdedit style reset`).
 
 ## 9. review
 
 ```sh
+cdedit review --strips  # checks + continuity + acoustic join audit + 6-frame transition strips per overlay
 cdedit check            # must pass: no errors
 cdedit timeline         # everything placed, in order
-cdedit frame --t <s>    # look at the middle of every overlay and zoom
 ```
 
-Fix anything that looks wrong: text over a face, a B-roll that contradicts the words, a graphic covering
-the hook. For a real playback check of a tricky part: `cdedit render --draft --from 60 --to 75`.
+Open `Edit/work/review/review.md` and every transition strip (`*-transitions.jpg`) and flagged join waveform
+(`join-*.png`) it produces. Fix anything that looks or sounds wrong: clipped words at a cut edge, a push zoom
+ending mid-clip, text over a face or PiP circle, a graphic ending right before a cut, a B-roll that contradicts
+the words, or a graphic covering the hook. For a real playback check of a tricky part:
+`cdedit render --draft --from 60 --to 75`.
 
 ## 10. finish
 

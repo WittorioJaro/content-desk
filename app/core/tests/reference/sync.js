@@ -1,5 +1,5 @@
 'use strict';
-// Merge rules — a faithful port of WritingDeskCore/Sync.swift, so this app and the Swift sync
+// Merge rules — a faithful port of ContentDeskCore/Sync.swift, so this app and the Swift sync
 // server on the Mac mini agree exactly. Fingerprints are UInt64 values carried as decimal strings
 // (they exceed JS's safe-integer range) and written to JSON as raw number literals.
 

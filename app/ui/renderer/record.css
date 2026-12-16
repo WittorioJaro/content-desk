@@ -78,6 +78,7 @@ body.booting #record-view { opacity: 0; }
 .rv-chipsel.disabled { opacity: .45; }
 .rv-chipbtn { padding: 0 8px; color: var(--rv-t3); }
 .rv-chipbtn.on { color: var(--rv-amber); }
+.rv-chipbtn:disabled { opacity: .45; }
 .ic { display: inline-grid; place-items: center; width: 15px; height: 15px; flex-shrink: 0; }
 .ic svg { width: 100%; height: 100%; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
 .rv-vital { display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 9px; border-radius: 13px; font: 500 11.5px var(--rv-mono);
@@ -193,7 +194,7 @@ body.booting #record-view { opacity: 0; }
 .rv-meter-bars { display: grid; gap: 4px; width: 140px; }
 .rv-meter-bars .mb { height: 5px; border-radius: 3px; background: rgba(255,255,255,.07); overflow: hidden; }
 .rv-meter-bars .mb i, .rv-meter-track i { display: block; height: 100%; width: 100%; transform-origin: left; transform: scaleX(0); border-radius: 3px;
-  background: linear-gradient(90deg, var(--rv-green) 0 70%, var(--rv-amber) 70% 90%, var(--rv-red) 90%); background-size: 140px 100%; transition: transform .06s linear; }
+  background: linear-gradient(90deg, var(--rv-green) 0 70%, var(--rv-amber) 70% 90%, var(--rv-red) 90%); background-size: 140px 100%; }
 .rv-meter-name { font: 600 10px var(--sans); letter-spacing: .1em; text-transform: uppercase; color: var(--rv-t3); white-space: nowrap; max-width: 120px; overflow: hidden; text-overflow: ellipsis; }
 .rv-meter-name.warn { color: var(--rv-amber); }
 
@@ -208,6 +209,8 @@ body.booting #record-view { opacity: 0; }
 .rv-seg button { height: 28px; border-radius: 8px; font-size: 12.5px; font-weight: 500; color: var(--rv-t2); transition: background .2s, color .2s; }
 .rv-seg button:hover { color: var(--rv-t1); }
 .rv-seg button.on { background: var(--rv-3); color: var(--rv-t1); box-shadow: 0 1px 4px rgba(0,0,0,.4); }
+.rv-seg button.unavail { color: var(--rv-t3); }
+.rv-seg button.unavail.on { color: var(--rv-amber); }
 .rv-slider { display: grid; gap: 8px; }
 .rv-slider-head { display: flex; justify-content: space-between; font-size: 12.5px; color: var(--rv-t2); }
 .rv-slider-head b { font: 500 12.5px var(--rv-mono); color: var(--rv-t1); }
@@ -273,14 +276,18 @@ body.booting #record-view { opacity: 0; }
 .rv-tr-stats .red, .rv-tag.red { color: #FF6A61; }
 .rv-tr-stats .amber, .rv-tag.amber { color: var(--rv-amber); }
 .rv-live { display: inline-flex; align-items: center; gap: 7px; color: var(--rv-t3); }
-.rv-live i { width: 7px; height: 7px; border-radius: 50%; background: var(--rv-t3); }
-.rv-live.speaking i { background: var(--rv-green); box-shadow: 0 0 8px rgba(61,214,140,.8); }
+.rv-live { transition: color .4s; font-variant-numeric: tabular-nums; }
+.rv-live i { width: 7px; height: 7px; border-radius: 50%; background: var(--rv-t3); box-shadow: 0 0 0 rgba(61,214,140,0); transition: background-color .35s, box-shadow .35s; }
+.rv-live.speaking i { background: var(--rv-green); box-shadow: 0 0 6px rgba(61,214,140,.45); }
 .rv-live.split { color: var(--rv-amber); }
 .rv-tr-list { overflow-y: auto; padding: 6px 0 30px; -webkit-mask-image: linear-gradient(to bottom, transparent, #000 12px, #000 calc(100% - 24px), transparent); }
 .rv-seg-row { display: grid; grid-template-columns: 62px minmax(0, 1fr) auto; gap: 10px; padding: 7px 0; align-items: baseline; }
 .rv-seg-tc, .rv-seg-id { font: 500 10.5px var(--rv-mono); color: var(--rv-t3); }
 .rv-seg-text { margin: 0; font: 400 14px/1.5 var(--serif); color: var(--rv-t1); user-select: text; }
-.rv-seg-row.last .rv-seg-text { font-size: 16px; }
+.rv-seg-row .rv-seg-text .rv-new { animation: rv-words-in .5s ease-out; }
+@keyframes rv-words-in { from { opacity: .35; } }
+.rv-fade-in { animation: cd-fade .3s ease-out; }
+.rv-seg-row .volatile { transition: color .3s; }
 .rv-seg-row.snapped { background: rgba(255,61,51,.09); box-shadow: inset 2px 0 0 #FF3D33; border-radius: 0 6px 6px 0; margin-left: -8px; padding-left: 8px; }
 .rv-seg-row.snapped .rv-seg-text { color: #FF8A82; text-decoration: line-through; text-decoration-color: rgba(255,61,51,.6); }
 .rv-seg-row.snapped .rv-seg-tc { color: #FF6A61; }
@@ -458,6 +465,7 @@ body.home .a-meta { row-gap: 8px; }
 .rv-chipbtn { padding: 0 9px; color: var(--rv-t3); }
 .rv-chipbtn:first-of-type { margin-left: 6px; }
 .rv-chipbtn.on { color: var(--rv-amber); }
+.rv-chipbtn:disabled { opacity: .45; }
 .rv-chipsel.set-straight { color: var(--rv-amber); font-family: var(--sans); font-weight: 600; font-size: 11.5px; letter-spacing: .04em; }
 .rv-chipsel.set-straight::before { display: none; }
 .rv-vital { background: none !important; padding: 0 0 0 14px; height: 30px; border-radius: 0; }
@@ -562,3 +570,23 @@ body.home #drawer-articles, #record-view, #edit-view, .ev-card, body.home .list.
 body.home .list.lib li.active .a-thumb, body.selecting .list.lib li.active:not(.selected) .a-thumb { box-shadow: 0 0 0 1px var(--line), 0 14px 30px -18px rgba(0,0,0,.45); }
 body.home .list.lib li:hover .a-thumb { transform: none; box-shadow: 0 0 0 1px var(--line-2), 0 14px 30px -18px rgba(0,0,0,.45); }
 body.home .list.lib li .a-thumb { transition: box-shadow .15s; }
+
+/* Cinematic subjects over the live preview, like the Camera app: white = detected, amber = in focus,
+   double amber ring + label = locked by a click */
+.rv-subjects { position: absolute; inset: 0; pointer-events: none; overflow: hidden; }
+.rv-subject { position: absolute; left: 0; top: 0; border: 1px solid rgba(255,255,255,.55); border-radius: 5px;
+  transition: transform .12s ease-out, width .12s ease-out, height .12s ease-out, border-color .2s;
+  animation: rv-subject-in .25s ease-out; }
+.rv-subject.focus { border: 1.5px solid var(--rv-amber); }
+.rv-subject.locked { outline: 1.5px solid var(--rv-amber); outline-offset: 3px; }
+.rv-subject-label { position: absolute; left: 50%; bottom: calc(100% + 9px); transform: translateX(-50%); white-space: nowrap;
+  padding: 2px 5px; border-radius: 3px; background: var(--rv-amber); color: #000; font: 700 9.5px/1.2 var(--rv-mono); letter-spacing: .06em; }
+.rv-subject-label:empty { display: none; }
+@keyframes rv-subject-in { from { opacity: 0; scale: 1.15; } to { opacity: 1; scale: 1; } }
+
+.rv-connect .rv-capture-warning { color: var(--rv-amber); font-weight: 600; }
+
+body.home #project-folder, #motion-gallery { display:none }
+body.step-edit:not(.home) #motion-gallery { display:inline-flex; align-items:center; gap:7px; padding:7px 11px; font-size:12px; font-weight:550; border:1px solid var(--line-2); border-radius:9px; color:var(--ink); white-space:nowrap; -webkit-app-region:no-drag }
+#motion-gallery:hover { background:var(--line) }
+@media(max-width:1140px){body.step-edit .project-name{display:none}}

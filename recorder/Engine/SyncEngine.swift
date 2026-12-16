@@ -13,7 +13,52 @@ import Accelerate
 enum SyncEngine {
     static let analysisRate = 16_000.0
 
+    // Walk the sample table in presentation order. No 4K decoding or video copy required.
+    struct Cadence: Codable {
+        var frames: Int
+        var fps: Double
+        var gaps: Int
+        var firstGapSeconds: Double?
+        var longestIntervalMs: Double
+        var warning: String? {
+            guard gaps > 0 else { return nil }
+            return String(format: "⚠︎ %d irregular frame intervals, first at %.2f s, longest %.1f ms", gaps, firstGapSeconds ?? 0, longestIntervalMs)
+        }
+    }
+
+    static func cadence(_ url: URL, expectedFPS: Int?) async throws -> Cadence {
+        let asset = AVURLAsset(url: url)
+        guard let track = try await asset.loadTracks(withMediaType: .video).first else { throw Failure.noVideoTrack }
+        let range = try await track.load(.timeRange)
+        guard let cursor = track.makeSampleCursor(presentationTimeStamp: range.start) else {
+            throw Failure.read("No video sample table")
+        }
+        var times = [Double]()
+        repeat {
+            let time = cursor.presentationTimeStamp.seconds
+            guard time.isFinite else { throw Failure.read("Invalid frame timestamp") }
+            times.append(time)
+        } while cursor.stepInPresentationOrder(byCount: 1) == 1
+        guard times.count > 1 else { throw Failure.read("Too few video frames") }
+        let intervals = zip(times.dropFirst(), times).map(-)
+        let typical = median(intervals)
+        guard typical > 0 else { throw Failure.read("Invalid frame intervals") }
+        let fps = expectedFPS.map(Double.init) ?? (1 / typical).rounded()
+        guard fps > 0 else { throw Failure.read("Invalid capture rate") }
+        var result = Cadence(frames: times.count, fps: fps, gaps: 0, longestIntervalMs: 0)
+        for (i, dt) in intervals.enumerated() {
+            result.longestIntervalMs = max(result.longestIntervalMs, dt * 1000)
+            if dt <= 0 || dt > 1.5 / fps {
+                if result.gaps == 0 { result.firstGapSeconds = times[i] - range.start.seconds }
+                result.gaps += 1
+            }
+        }
+        return result
+    }
+
     struct Report: Codable {
+        var cadence: Cadence?
+        var captureWarning: String?
         var method: String              // "audio-match", "timestamps", "none"
         var offsetSeconds: Double       // position in the DJI recording that lines up with the first video frame
         var driftPPM: Double
@@ -30,6 +75,7 @@ enum SyncEngine {
                               offsetSeconds, driftPPM, checkpoints, residualMs)
             case "timestamps":
                 return String(format: "Synced by USB timestamps · offset %.3f s (audio match failed)", offsetSeconds)
+            case "phone": return "Using iPhone audio"
             default:
                 return "Video only"
             }
@@ -67,6 +113,11 @@ enum SyncEngine {
                             confidence: 0, timestampOffsetSeconds: timestampOffset, videoDuration: videoDuration)
 
         guard let audioURL else {
+            if try await asset.loadTracks(withMediaType: .audio).isEmpty {
+                report.warnings.append("No audio track was recorded.")
+            } else {
+                report.method = "phone"
+            }
             progress("Writing file…")
             try await mux(asset: asset, videoTrack: vTrack, videoRange: vRange, audioURL: nil,
                           keepScratch: true, outputURL: outputURL)
@@ -95,6 +146,22 @@ enum SyncEngine {
                 throw Failure.read("external audio file has no audio")
             }
             let dji = resample(try await readMono(asset: audioAsset, track: djiTrack), to: scratch.rate)
+            // A disconnected receiver may leave a perfectly readable but short CAF.
+            // Avoid exporting a mostly silent movie when a full reference track exists.
+            let micSeconds = Double(dji.samples.count) / dji.rate
+            let referenceSeconds = Double(scratch.samples.count) / scratch.rate
+            let short = micSeconds + 1 < videoDuration
+            let silent = !dji.samples.contains { abs($0) > 1e-6 }
+            if (short || silent), referenceSeconds + 0.25 >= videoDuration,
+               scratch.samples.contains(where: { abs($0) > 1e-6 }) {
+                report.method = "phone"
+                report.warnings.append(short ? "Mac mic recording ended early. Original audio kept separately." :
+                    "Mac mic recording was silent. Check the transmitter.")
+                report.offsetSeconds = timestampOffset ?? 0
+                try await mux(asset: asset, videoTrack: vTrack, videoRange: vRange, audioURL: nil,
+                              keepScratch: true, outputURL: outputURL)
+                return report
+            }
             progress("Matching audio…")
             if let est = estimate(scratch: scratch.samples, scratchStart: scratch.startTime - videoStart,
                                   external: dji.samples, sampleRate: scratch.rate,
@@ -303,11 +370,26 @@ enum SyncEngine {
         let s1 = scratchStart + scratchDur
         guard scratchDur > 2, external.count > Int(sr) else { return nil }
 
+        // A long FFT can prefer a single unrelated transient when the two clocks drift.
+        // Retry with less accumulated drift before falling back to USB timing.
+        for seconds in [20.0, 5.0] {
+            if let result = estimateWindows(scratch: scratch, scratchStart: scratchStart, external: external,
+                                            sr: sr, hint: hint, s0: s0, s1: s1,
+                                            coarseWindow: min(seconds, scratchDur - 1)) {
+                return result
+            }
+            if scratchDur <= 6 { break }
+        }
+        return nil
+    }
+
+    private static func estimateWindows(scratch: [Float], scratchStart: Double, external: [Float],
+                                        sr: Double, hint: Double?, s0: Double, s1: Double,
+                                        coarseWindow: Double) -> Estimate? {
         // 1. Coarse lock: long windows, wide search. Try a few positions in case the start is silent.
-        let coarseWindow = min(20, scratchDur - 1)
         let radius = hint != nil ? 2.0 : 15.0
         var best: (t: Double, lag: Double, conf: Double)?
-        let positions = [0.02, 0.35, 0.7].map { s0 + 0.25 + $0 * max(0, scratchDur - coarseWindow - 0.5) }
+        let positions = [0.02, 0.35, 0.7].map { s0 + 0.25 + $0 * max(0, s1 - s0 - coarseWindow - 0.5) }
         for t in positions {
             let predicted = (hint ?? 0) + t
             if let m = measure(scratch: scratch, scratchStart: s0, external: external, sr: sr, at: t,
@@ -338,6 +420,9 @@ enum SyncEngine {
             t += step
         }
 
+        // Long recordings have multiple independent windows. Never report an isolated
+        // coarse peak as a successful sync with zero residual error.
+        guard s1 - s0 < 16 || points.count >= 2 else { return nil }
         var offset = coarse.lag
         var drift = 0.0
         var residual = 0.0
@@ -546,7 +631,7 @@ enum SyncEngine {
         let sr = fmt.sampleRate
         let ch = fmt.channelCount
         guard sr.isFinite, sr > 0, duration.isFinite, duration > 0,
-              offset.isFinite, drift.isFinite, abs(1 + drift) > 1e-6 else {
+              offset.isFinite, drift.isFinite, 1 + drift > 1e-6 else {
             throw Failure.read("invalid audio timing parameters")
         }
         let totalD = (duration * sr).rounded()
@@ -555,7 +640,15 @@ enum SyncEngine {
               skipD.isFinite, abs(skipD) < Double(Int64.max / 2) else {
             throw Failure.read("audio duration or offset out of range")
         }
-        try? FileManager.default.removeItem(at: outputURL)
+        let staging = temporarySibling(of: outputURL)
+        defer { try? FileManager.default.removeItem(at: staging) }
+        try writeAligned(inFile, fmt, sr, ch, totalD, skipD, drift, staging)
+        try publish(staging, to: outputURL)
+    }
+
+    private static func writeAligned(_ inFile: AVAudioFile, _ fmt: AVAudioFormat, _ sr: Double,
+                                     _ ch: AVAudioChannelCount, _ totalD: Double, _ skipD: Double,
+                                     _ drift: Double, _ outputURL: URL) throws {
         let outFile = try AVAudioFile(forWriting: outputURL, settings: [
             AVFormatIDKey: kAudioFormatLinearPCM,
             AVSampleRateKey: sr,
@@ -571,7 +664,7 @@ enum SyncEngine {
         var written: Int64 = 0
         let chunk: AVAudioFrameCount = 32768
         guard let scratch = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: chunk),
-              let scratchData = scratch.floatChannelData else { return }
+              let scratchData = scratch.floatChannelData else { throw Failure.read("Could not allocate audio buffer") }
 
         func write(_ buf: AVAudioPCMBuffer, from start: Int) throws {
             let available = Int64(buf.frameLength) - Int64(start)
@@ -580,7 +673,7 @@ enum SyncEngine {
             if start == 0 && n == Int(buf.frameLength) {
                 try outFile.write(from: buf)
             } else {
-                guard let srcData = buf.floatChannelData else { return }
+                guard let srcData = buf.floatChannelData else { throw Failure.read("Could not allocate audio buffer") }
                 scratch.frameLength = AVAudioFrameCount(n)
                 for c in 0..<Int(ch) {
                     scratchData[c].update(from: srcData[c] + start, count: n)
@@ -592,7 +685,7 @@ enum SyncEngine {
 
         func writeSilence(_ frames: Int64) throws {
             guard let z = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: chunk),
-                  let zData = z.floatChannelData else { return }
+                  let zData = z.floatChannelData else { throw Failure.read("Could not allocate audio buffer") }
             var remaining = min(frames, total - written)
             while remaining > 0 {
                 let n = AVAudioFrameCount(min(remaining, Int64(chunk)))
@@ -611,7 +704,7 @@ enum SyncEngine {
             skip = 0
         }
 
-        guard let readBuf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: chunk) else { return }
+        guard let readBuf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: chunk) else { throw Failure.read("Could not allocate audio buffer") }
         if abs(drift) < 0.5e-6 {
             inFile.framePosition = min(skip, inFile.length)
             while written < total && inFile.framePosition < inFile.length {
@@ -671,6 +764,25 @@ enum SyncEngine {
         if written < total { try writeSilence(total - written) }   // DJI recording ended before the video
     }
 
+    private static func temporarySibling(of url: URL) -> URL {
+        url.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString).partial.\(url.pathExtension)")
+    }
+
+    private static func publish(_ staging: URL, to destination: URL) throws {
+        guard rename(staging.path, destination.path) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+    }
+
+    // Re-sync must leave the previous movie playable on cancellation or disk errors.
+    static func replaceMovie(at output: URL, write: (URL) async throws -> Void) async throws {
+        let staging = temporarySibling(of: output)
+        defer { try? FileManager.default.removeItem(at: staging) }
+        try await write(staging)
+        try Task.checkCancellation()
+        try publish(staging, to: output)
+    }
+
     // MARK: - Muxing
 
     static func mux(asset: AVURLAsset, videoTrack: AVAssetTrack, videoRange: CMTimeRange, audioURL: URL?,
@@ -684,12 +796,14 @@ enum SyncEngine {
 
         if let audioURL {
             let aAsset = AVURLAsset(url: audioURL, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
-            if let aTrack = try await aAsset.loadTracks(withMediaType: .audio).first,
-               let ca = comp.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) {
-                let aRange = try await aTrack.load(.timeRange)
-                let dur = CMTimeMinimum(aRange.duration, videoRange.duration)
-                try ca.insertTimeRange(CMTimeRange(start: aRange.start, duration: dur), of: aTrack, at: .zero)
+            guard let aTrack = try await aAsset.loadTracks(withMediaType: .audio).first,
+                  let ca = comp.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid) else {
+                throw Failure.export("Missing aligned microphone track")
             }
+            let aRange = try await aTrack.load(.timeRange)
+            let dur = CMTimeMinimum(aRange.duration, videoRange.duration)
+            guard dur.seconds > 0 else { throw Failure.export("Empty aligned microphone track") }
+            try ca.insertTimeRange(CMTimeRange(start: aRange.start, duration: dur), of: aTrack, at: .zero)
         }
         if keepScratch || audioURL == nil,
            let sTrack = try await asset.loadTracks(withMediaType: .audio).first,
@@ -703,14 +817,15 @@ enum SyncEngine {
             if audioURL != nil { cs.isEnabled = false }
         }
 
-        try? FileManager.default.removeItem(at: outputURL)
         guard let export = AVAssetExportSession(asset: comp, presetName: AVAssetExportPresetPassthrough) else {
             throw Failure.export("export session")
         }
         export.metadata = (try? await asset.load(.metadata)) ?? []
         export.shouldOptimizeForNetworkUse = false
         do {
-            try await export.export(to: outputURL, as: .mov)
+            try await replaceMovie(at: outputURL) { staging in
+                try await export.export(to: staging, as: .mov)
+            }
         } catch {
             throw Failure.export(error.localizedDescription)
         }

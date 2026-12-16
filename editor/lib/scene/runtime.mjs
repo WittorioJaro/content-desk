@@ -2,7 +2,6 @@
 // Skia and images loaded from disk. See api.mjs for what a scene is.
 import fs from 'node:fs';
 import path from 'node:path';
-import { createRequire } from 'node:module';
 import { spawnSync } from 'node:child_process';
 import { GlobalFonts, loadImage as skLoadImage } from '@napi-rs/canvas';
 import { dataRoot } from '../config.mjs';
@@ -36,8 +35,6 @@ export function ensureFonts(kit) {
   fontsReady = true;
 }
 
-export function makeApi({ kit, duration, fps, scale }) {
-  const require = createRequire(import.meta.url);
-  if (!globalThis.VJNetworkField) require(kit.network);
-  return makeApiCore({ NF: globalThis.VJNetworkField, loadImage: (p) => skLoadImage(p), duration, fps, scale });
+export function makeApi({ kit, duration, fps, scale, face = null, pipRect = null }) {
+  return makeApiCore({ loadImage: (p) => skLoadImage(p), duration, fps, scale, face, pipRect });
 }

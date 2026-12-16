@@ -5,6 +5,7 @@ import { Editor } from './editor.js';
 import { parseBody, plainText, clipboardForms, plainCopy, mimeOf } from '../shared/doc.mjs';
 import { record } from './record.js';
 import { editStep } from './edit.js';
+import { rebuild, invalidate, onSettle } from './stable.js';
 
 const $ = (s) => document.querySelector(s);
 const desk = window.desk;
@@ -541,7 +542,7 @@ $('#lib-kind').addEventListener('click', (e) => {
   if (!b || lib.kind === b.dataset.v) return;
   lib.kind = b.dataset.v;
   saveLib();
-  el.list.innerHTML = '';
+  resetList();
   renderArticles();
 });
 
@@ -674,17 +675,30 @@ $('#sel-delete').addEventListener('click', async () => {
   renderArticles();
 });
 
+/** Start the list over (its rows animate in again). */
+let lastListIds = [];   // ids in the list as last drawn: rows not in it animate in
+function resetList() { el.list.replaceChildren(); invalidate(el.list); lastListIds = []; }
+// Long strings (bodies) go into the list's key as their length and ends: enough to see an edit, cheap to compare.
+const keyOf = (v) => JSON.stringify(v, (k, x) => (typeof x === 'string' && x.length > 160 ? `${x.length}:${x.slice(0, 40)}…${x.slice(-40)}` : x));
 function renderArticles() {
   if (!home) return;
   renderHomeHead();
   const q = el.filter.value.trim().toLowerCase();
   renderLibKinds(q);
   const items = [...snap.state.articles].filter((a) => libSearch(a, q) && shownFormats(a).length);
+  // Rebuilt only when something it shows changed (state arrives on every save and cover update), and never
+  // under the pointer (stable.js); relative times refresh once a minute.
+  // The chosen covers too: they live outside the articles, and a new pick must show on the card.
+  const covers = items.map((a) => ['x', 'youtube'].map((m) => choiceKey(coverEntry(a.id, m).selected)));
+  const key = keyOf([items, lib, q, currentId, [...selection], covers, Math.floor(Date.now() / 60000)]);
+  rebuild(el.list, key, () => buildArticles(items, q));
+}
+function buildArticles(items, q) {
   const open = items.filter((a) => !isSettled(a)).sort((a, b) => b.updated - a.updated);
   const settled = items.filter((a) => isSettled(a))
     .sort((a, b) => Math.max(...shownFormats(b).map((k) => b.posted[k])) - Math.max(...shownFormats(a).map((k) => a.posted[k])));
-  const prev = new Set([...el.list.children].map((li) => li.dataset.id).filter(Boolean));
-  el.list.innerHTML = '';
+  const prev = new Set(lastListIds);
+  lastListIds = items.map((a) => a.id);
   const what = { all: 'pieces', x: 'articles', youtube: 'videos' }[lib.kind];
   if (!open.length) {
     const li = document.createElement('li');
@@ -705,6 +719,7 @@ function renderArticles() {
   el.list.append(head);
   if (showSettled) settled.forEach((a, i) => el.list.append(libRow(a, i, prev, true)));
 }
+onSettle(() => { if (home) renderArticles(); });
 el.filter.addEventListener('input', renderArticles);
 
 // ---------- Sparks drawer ----------
@@ -937,17 +952,23 @@ function renderSparks() {
   el.spFoot.hidden = !(sp.tab === 'rate' || sp.tab === 'backlog');
   if (taste) { renderTaste(); return; }
   const list = g[sp.tab];
-  el.sparkList.innerHTML = '';
-  if (!list.length) {
-    el.sparkList.append(h('li', 'empty', {
-      rate: 'Nothing to rate. New sparks from your agent land here, and your inbox notes go straight to the backlog.',
-      backlog: 'The backlog is empty. Rate a spark 🔥, or add a half-thought below.',
-      log: 'Sparks you write, publish or pass on end up here, with your reasons.',
-    }[sp.tab]));
-    return;
-  }
-  list.forEach((i) => el.sparkList.append(sparkCard(i, sp.tab, sp.tab === 'rate' && !seen.has(i.id))));
+  const fresh = list.map((i) => sp.tab === 'rate' && !seen.has(i.id));
+  // Only when the cards changed, and not under the pointer (stable.js): a rating half-done stays open.
+  // "Fresh" isn't in the key: it flips 2.5 s after opening, and rebuilding for it closed a rating you'd started.
+  const built = rebuild(el.sparkList, keyOf([sp.tab, list]), () => {
+    if (!list.length) {
+      el.sparkList.append(h('li', 'empty', {
+        rate: 'Nothing to rate. New sparks from your agent land here, and your inbox notes go straight to the backlog.',
+        backlog: 'The backlog is empty. Rate a spark 🔥, or add a half-thought below.',
+        log: 'Sparks you write, publish or pass on end up here, with your reasons.',
+      }[sp.tab]));
+      return;
+    }
+    list.forEach((i, n) => el.sparkList.append(sparkCard(i, sp.tab, fresh[n])));
+  });
+  if (!built && list.length === el.sparkList.children.length) [...el.sparkList.children].forEach((li, n) => li.classList.toggle('fresh', fresh[n]));
 }
+onSettle(() => { if (el.drawerP.classList.contains('open')) renderSparks(); });
 el.sparkList.addEventListener('focusout', () => setTimeout(() => { if (sp.deferred) renderSparks(); }, 0));
 el.spTabs.addEventListener('click', (e) => {
   const b = e.target.closest('button[data-v]');
@@ -1102,7 +1123,8 @@ function renderSmart() {
     if (!sk) { sk = document.createElement('div'); sk.className = 'cover skeleton'; sk.style.setProperty('--i', nodes.length + i); requestAnimationFrame(() => sk.classList.add('in')); }
     nodes.push(sk);
   }
-  grid.replaceChildren(...nodes);
+  // Only when the cards changed: re-inserting the same ones drops hover and can eat a click on a card.
+  if (nodes.length !== grid.children.length || nodes.some((n, i) => grid.children[i] !== n)) grid.replaceChildren(...nodes);
   markChosen();
 }
 
@@ -1487,6 +1509,11 @@ async function setStep(next, { initial = false } = {}) {
   if (step === 'write' && !home && !initial) restoreWriting();
 }
 document.querySelectorAll('#steps .step').forEach((b) => b.addEventListener('click', () => setStep(b.dataset.step)));
+$('#project-folder').addEventListener('click', async () => {
+  const id = await ensureArticle();
+  if (id) await desk.revealProject(id);
+});
+$('#motion-gallery').addEventListener('click', () => editStep.openGallery());
 $('#project-name').addEventListener('click', () => currentId && desk.revealProject(currentId));
 record.onChange(() => $('#steps').classList.toggle('recording', record.recording));
 desk.onProject(({ id, folder }) => { if (id === currentId) record.setFolder(folder); });
@@ -1511,7 +1538,7 @@ function showHome(on, { step: want } = {}) {
   $('#btn-articles').classList.toggle('on', on);
   if (on) {
     if (document.activeElement && document.activeElement !== el.filter) document.activeElement.blur();
-    el.list.innerHTML = '';
+    resetList();
     renderArticles();
     return;
   }
@@ -1533,7 +1560,7 @@ function openDrawer(which) {
   el.body.classList.toggle('drawer-open', opening);
   el.body.classList.remove('writing');
   if (!opening) return;
-  if (which === 'articles') { el.list.innerHTML = ''; renderArticles(); }
+  if (which === 'articles') { resetList(); renderArticles(); }
   else {
     // New sparks waiting: open on them.
     if (sparkGroups().rate.some((i) => !seen.has(i.id))) { sp.tab = 'rate'; store.set('sparkTab', sp.tab); }

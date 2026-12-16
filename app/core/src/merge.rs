@@ -1,4 +1,4 @@
-//! Merge rules: a faithful port of `WritingDeskCore/Sync.swift` (via the original JavaScript `sync.js`,
+//! Merge rules: a faithful port of `ContentDeskCore/Sync.swift` (via the original JavaScript `sync.js`,
 //! kept in tests/reference), so this app and the Swift sync server agree exactly. Fingerprints are FNV-1a 64-bit.
 
 use crate::jsstr;

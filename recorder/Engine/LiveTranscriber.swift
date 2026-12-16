@@ -1,6 +1,7 @@
 import Foundation
 import AVFoundation
 import Speech
+import os
 
 /// On-device live transcription (macOS 26 SpeechAnalyzer). Uses SpeechTranscriber (long-form model) when the
 /// language supports it, otherwise DictationTranscriber (covers more languages, e.g. Polish).
@@ -25,6 +26,11 @@ final class LiveTranscriber: @unchecked Sendable {
     private var inputFormat: AVAudioFormat?
     private var resultsTask: Task<Void, Never>?
     private var sentFirst = false
+    /// Where the next converted buffer starts, in the model's sample frames. The analyzer rejects (and then stops
+    /// for good on) any buffer that overlaps the previous one, and a resampler doesn't hand back exactly
+    /// `input × ratio` frames per call, so times come from this running count, never from the input frame.
+    private var outCursor: Int64 = 0
+    private var nextInputFrame: Int64?
     private var droppedStreak = 0
     private var degraded = false
     private let lock = NSLock()
@@ -133,8 +139,13 @@ final class LiveTranscriber: @unchecked Sendable {
     }
 
     private func handle(text: AttributedString, range: CMTimeRange, isFinal: Bool) {
+        guard isFinal else { onVolatile?(String(text.characters)); return }
+        if let chunk = Self.chunk(text: text, range: range) { onFinal?(chunk) }
+        onVolatile?("")
+    }
+
+    private static func chunk(text: AttributedString, range: CMTimeRange) -> RecognizedChunk? {
         let plain = String(text.characters)
-        guard isFinal else { onVolatile?(plain); return }
         var words: [TranscriptWord] = []
         for run in text.runs {
             let piece = String(text[run.range].characters)
@@ -144,8 +155,57 @@ final class LiveTranscriber: @unchecked Sendable {
         }
         let chunk = RecognizedChunk(start: range.start.seconds, end: range.end.seconds,
                                     text: plain.trimmingCharacters(in: .whitespacesAndNewlines), words: words)
-        if !chunk.text.isEmpty { onFinal?(chunk) }
-        onVolatile?("")
+        return chunk.text.isEmpty ? nil : chunk
+    }
+
+    // MARK: - Whole file (after the take)
+
+    struct FileResult { var chunks: [RecognizedChunk]; var engine: Engine; var locale: Locale }
+
+    /// Transcribes a recorded audio file from start to end, with times on the file's own timeline (the same
+    /// timeline live transcription uses). The safety net for a take whose live transcription went wrong.
+    /// Never hangs: gives up after `limit`.
+    static func transcribeFile(_ url: URL, locale wanted: Locale, limit: Duration) async throws -> FileResult {
+        guard let (engine, locale) = await pick(wanted) else {
+            throw NSError(domain: "Tether", code: 1, userInfo: [NSLocalizedDescriptionKey: "Transcription isn't available for \(wanted.identifier)."])
+        }
+        let module = makeModule(engine, locale)
+        let file = try AVAudioFile(forReading: url)
+        let analyzer = SpeechAnalyzer(modules: [module], options: .init(priority: .utility, modelRetention: .processLifetime))
+        let collect = Task { () throws -> [RecognizedChunk] in
+            var out: [RecognizedChunk] = []
+            switch module {
+            case let m as SpeechTranscriber:
+                for try await r in m.results where r.isFinal { if let c = chunk(text: r.text, range: r.range) { out.append(c) } }
+            case let m as DictationTranscriber:
+                for try await r in m.results where r.isFinal { if let c = chunk(text: r.text, range: r.range) { out.append(c) } }
+            default: break
+            }
+            return out
+        }
+        let run = Task { () throws -> [RecognizedChunk] in
+            try await analyzer.start(inputAudioFile: file, finishAfterFile: true)
+            return try await collect.value
+        }
+        let timedOut = OSAllocatedUnfairLock(initialState: false)
+        let timer = Task {
+            try await Task.sleep(for: limit)
+            timedOut.withLock { $0 = true }
+            await analyzer.cancelAndFinishNow()
+            collect.cancel()
+        }
+        defer { timer.cancel() }
+        do {
+            let chunks = try await run.value
+            if timedOut.withLock({ $0 }) {
+                throw NSError(domain: "Tether", code: 3, userInfo: [NSLocalizedDescriptionKey: "Transcribing the audio file took too long."])
+            }
+            return FileResult(chunks: chunks.sorted { $0.start < $1.start }, engine: engine, locale: locale)
+        } catch {
+            collect.cancel()
+            await analyzer.cancelAndFinishNow()
+            throw error
+        }
     }
 
     /// Feed mono audio positioned on the WAV timeline. Called on the analysis queue.
@@ -155,15 +215,23 @@ final class LiveTranscriber: @unchecked Sendable {
         if inputFormat?.sampleRate != sampleRate {
             inputFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate, channels: 1, interleaved: false)
             converter = inputFormat.flatMap { AVAudioConverter(from: $0, to: format) }
+            nextInputFrame = nil
         }
         guard let inputFormat, let converter else { return }
         // Feed in <= 1 s chunks so AVAudioFrameCount (UInt32) can never overflow on a long gap.
         let maxChunk = max(1, Int(min(sampleRate.rounded(), 96_000)))
         let ratio = format.sampleRate / sampleRate
-        let timescale = CMTimeScale(min(max(sampleRate.rounded(), 1), Double(Int32.max)))
+        let outTimescale = CMTimeScale(min(max(format.sampleRate.rounded(), 1), Double(Int32.max)))
         var offset = 0
         while offset < mono.count {
             let count = min(maxChunk, mono.count - offset)
+            let inStart = startFrame + Int64(offset)
+            if nextInputFrame != inStart {
+                // First buffer, or a gap in the input: jump to where this audio really is (never backwards).
+                let at = (Double(inStart) * ratio).rounded()
+                if at.isFinite, at > Double(outCursor), at < Double(Int64.max / 2) { outCursor = Int64(at) }
+            }
+            nextInputFrame = inStart + Int64(count)
             let capD = Double(count) * ratio + 64
             guard capD.isFinite, capD >= 1, capD <= Double(AVAudioFrameCount.max),
                   let inBuf = AVAudioPCMBuffer(pcmFormat: inputFormat, frameCapacity: AVAudioFrameCount(count)),
@@ -186,7 +254,8 @@ final class LiveTranscriber: @unchecked Sendable {
                 // Every buffer carries its place on the audio timeline: if the bounded stream drops old buffers
                 // while the analyzer lags, later words still land at the right time (the editor cuts by them).
                 sentFirst = true
-                let input = AnalyzerInput(buffer: out, bufferStartTime: CMTime(value: startFrame + Int64(offset), timescale: timescale))
+                let input = AnalyzerInput(buffer: out, bufferStartTime: CMTime(value: outCursor, timescale: outTimescale))
+                outCursor += Int64(out.frameLength)
                 switch continuation.yield(input) {
                 case .enqueued(let remaining) where remaining == 0:
                     droppedStreak += 1

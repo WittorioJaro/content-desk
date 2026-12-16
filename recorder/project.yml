@@ -3,14 +3,13 @@
 # for your Apple ID (Xcode › Settings › Accounts).
 name: TetherCam
 options:
-  bundleIdPrefix: dev.wj
+  bundleIdPrefix: local.contentdesk
   deploymentTarget:
-    iOS: "18.2"
+    iOS: "26.0"
   createIntermediateGroups: true
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    DEVELOPMENT_TEAM: 988UCY3267
     MARKETING_VERSION: "1.0"
     CURRENT_PROJECT_VERSION: "1"
 targets:
@@ -35,7 +34,7 @@ targets:
         UIStatusBarHidden: true
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: dev.wj.tethercam
+        PRODUCT_BUNDLE_IDENTIFIER: local.contentdesk.tethercam
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         TARGETED_DEVICE_FAMILY: "1"
         CODE_SIGN_STYLE: Automatic

@@ -40,6 +40,44 @@ function percentile(arr, p) {
 }
 
 /**
+ * Local windowed reference level (99.5th percentile of the high band over active blocks within ±22.5 s,
+ * evaluated every 5 s and linearly interpolated). Keeps snap sensitivity consistent across long takes with
+ * varying room tone or quiet stretches while staying identical to the global percentile on short takes.
+ */
+function localLoudHigh(H, F) {
+  const n = H.length;
+  const globalLoud = percentile(H, 0.995);
+  const stride = Math.round(5 / (BLK / SR)); // 5 s = 2000 blocks
+  const halfWin = Math.round(22.5 / (BLK / SR)); // ±22.5 s = 45 s window
+  if (n <= halfWin * 2) return () => globalLoud;
+  const floorF = percentile(F, 0.15);
+  const activeThr = floorF + 8;
+  const anchors = [];
+  for (let c = 0; c < n; c += stride) {
+    const a = Math.max(0, c - halfWin), b = Math.min(n, c + halfWin);
+    const act = [];
+    for (let i = a; i < b; i++) if (F[i] > activeThr) act.push(H[i]);
+    // Need ≥ 4 s of active speech in the window, else blend back to globalLoud.
+    let val = globalLoud;
+    if (act.length >= 1600) {
+      act.sort((x, y) => x - y);
+      const p99 = act[Math.min(act.length - 1, Math.floor(0.992 * act.length))];
+      // Guard against a cluster of claps/snaps pulling the reference way above speech sibilants.
+      val = Math.min(p99, globalLoud + 4);
+    }
+    anchors.push({ c, val });
+  }
+  return (b) => {
+    const idx = Math.floor(b / stride);
+    if (idx <= 0) return anchors[0].val;
+    if (idx >= anchors.length - 1) return anchors[anchors.length - 1].val;
+    const a0 = anchors[idx], a1 = anchors[idx + 1];
+    const k = (b - a0.c) / Math.max(1, a1.c - a0.c);
+    return a0.val + (a1.val - a0.val) * k;
+  };
+}
+
+/**
  * Snaps: [{ t, sure, strength, rise, decay, bright, conc, peak }] sorted by time. `sure` = a finger snap (a very
  * sharp click with some body below 2.5 kHz); the others are clicks that may be a quick snap or a mouse/keyboard
  * click during a demo. Measured on four of the speaker's takes against their own finished edits: 80-90% of all of
@@ -48,11 +86,11 @@ function percentile(arr, p) {
  */
 export function detectSnaps(pcm, { minStrength = -3, all = false } = {}) {
   const { H, F, P, n } = blocks(pcm);
-  // Reference level: the loud end of the high band while someone talks (sibilants), robust to a few snaps.
-  const loudHigh = percentile(H, 0.995);
+  const loudAt = localLoudHigh(H, F);
   const out = [];
   for (let b = 8; b < n - 16; b++) {
     const h = H[b];
+    const loudHigh = loudAt(b);
     if (h < loudHigh - 12) continue;
     // local max over ±10 ms
     let isMax = true;

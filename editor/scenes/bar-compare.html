@@ -1,0 +1,154 @@
+<!doctype html>
+<!-- Bar compare: 2-4 horizontal pill bars comparing tools, workflows or costs side by side. Non-highlighted bars stay
+     quiet cream; the winning/focus bar glows orange and lands last. For speedups, hours saved, cost or benchmark comparisons.
+     GSAP block (pure timeline, exit anchored to duration).
+     props: { items: [{ label: "manual", value: 18, display: "18h" }, { label: "scripted", value: 6, display: "6h" }, { label: "agent", value: 1.5, display: "1.5h" }], highlightIndex: 2 } -->
+<html>
+<head>
+<meta charset="utf-8">
+<script type="application/json" id="cd-meta">{
+  "duration": 5.0,
+  "layer": "full",
+  "kind": "graphic",
+  "label": "bar compare",
+  "category": "comparison",
+  "family": "bar-chart",
+  "motion": "bars-grow",
+  "tags": ["comparison", "bars", "benchmark", "speed", "cost", "hours-saved", "ranking", "metrics", "winner"],
+  "intents": ["compare 2 to 4 options quantitatively", "hours saved per workflow", "cost comparison across tools", "benchmark ranking"],
+  "defaults": {
+    "items": [
+      { "label": "manual", "value": 18, "display": "18h" },
+      { "label": "scripted", "value": 6, "display": "6h" },
+      { "label": "agent", "value": 1.5, "display": "1.5h" }
+    ],
+    "highlightIndex": 2
+  },
+  "propsSchema": {
+    "items": { "type": "array", "description": "2-4 items [{ label, value, display? }]" },
+    "highlightIndex": { "type": "number", "description": "index of the orange focal bar (default: last)" }
+  }
+}</script>
+<style>
+  body {
+    background:
+      radial-gradient(ellipse 60% 70% at 85% 0%, rgba(255, 122, 60, 0.20), transparent 70%),
+      radial-gradient(ellipse 120% 100% at 50% 50%, transparent 40%, rgba(11, 10, 9, 0.85) 100%),
+      var(--ink);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .rows {
+    width: 1460px;
+    display: flex;
+    flex-direction: column;
+    gap: 54px;
+  }
+  .row {
+    display: grid;
+    grid-template-columns: 320px 1fr 200px;
+    align-items: center;
+    gap: 40px;
+  }
+  .lbl {
+    font-size: 44px;
+    font-weight: 600;
+    letter-spacing: -0.025em;
+    color: rgba(239, 233, 225, 0.68);
+    text-align: right;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .row.focus .lbl {
+    color: var(--cream);
+    font-weight: 700;
+  }
+  .track {
+    position: relative;
+    height: 46px;
+    border-radius: 999px;
+    background: rgba(239, 233, 225, 0.08);
+    overflow: hidden;
+  }
+  .fill {
+    height: 100%;
+    border-radius: 999px;
+    background: rgba(239, 233, 225, 0.24);
+    transform-origin: left center;
+  }
+  .row.focus .fill {
+    background: linear-gradient(90deg, var(--orange), var(--orange-hi));
+    box-shadow: 0 0 36px rgba(255, 122, 60, 0.45);
+  }
+  .val {
+    font-family: "Fira Mono", monospace;
+    font-size: 42px;
+    font-weight: 500;
+    color: rgba(239, 233, 225, 0.72);
+    font-variant-numeric: tabular-nums;
+  }
+  .row.focus .val {
+    font-family: "Rubik", sans-serif;
+    font-size: 52px;
+    font-weight: 800;
+    color: var(--orange);
+    letter-spacing: -0.04em;
+  }
+
+  body{background:radial-gradient(ellipse at 75% -30%,#3b342e,transparent 65%),linear-gradient(150deg,#111417,#151618 55%,#0b0d0f)}
+.track,.fill{border-radius:1px;height:68px}.track{background:repeating-linear-gradient(90deg,#ffffff1c 0 2px,transparent 2px 10%)}.row.focus .fill{background:repeating-linear-gradient(120deg,#ff783e 0 8px,#ffa270 8px 11px);box-shadow:none}.row:not(.focus) .fill{background:#aaa99e}.val{letter-spacing:-.05em}
+</style>
+</head>
+<body>
+  <div class="rows" id="root"></div>
+  <script>
+    const p = window.__cdProps || {};
+    const D = window.__cdMeta.duration;
+    const items = (Array.isArray(p.items) && p.items.length >= 2 ? p.items : [
+      { label: 'manual', value: 18, display: '18h' },
+      { label: 'scripted', value: 6, display: '6h' },
+      { label: 'agent', value: 1.5, display: '1.5h' },
+    ]).slice(0, 4);
+    const maxVal = Math.max(1e-6, ...items.map((x) => Math.abs(Number(x.value) || 0)));
+    const focusIdx = Number.isInteger(p.highlightIndex) ? Math.max(0, Math.min(items.length - 1, p.highlightIndex)) : items.length - 1;
+
+    const root = document.getElementById('root');
+    const rowNodes = items.map((it, i) => {
+      const row = document.createElement('div');
+      row.className = 'row' + (i === focusIdx ? ' focus' : '');
+      const lbl = document.createElement('div');
+      lbl.className = 'lbl';
+      lbl.textContent = String(it.label || '');
+      const track = document.createElement('div');
+      track.className = 'track';
+      const fill = document.createElement('div');
+      fill.className = 'fill';
+      const pct = Math.max(8, Math.min(100, (Math.abs(Number(it.value) || 0) / maxVal) * 100));
+      fill.style.width = `${pct.toFixed(1)}%`;
+      track.append(fill);
+      const val = document.createElement('div');
+      val.className = 'val';
+      val.textContent = String(it.display ?? it.value ?? '');
+      row.append(lbl, track, val);
+      root.append(row);
+      return { row, fill, val };
+    });
+
+    const tl = gsap.timeline({ paused: true });
+    // Order: non-focus rows first, focal bar lands with decisive emphasis.
+    const order = [...rowNodes.keys()].sort((a, b) => (a === focusIdx ? 1 : b === focusIdx ? -1 : a - b));
+    order.forEach((idx, seq) => {
+      const { row, fill, val } = rowNodes[idx];
+      const at = 0.22 + seq * 0.34;
+      tl.fromTo(row, { opacity: 0, y: 26 }, { opacity: 1, y: 0, duration: 0.55, ease: 'power4.out' }, at);
+      tl.fromTo(fill, { scaleX: 0 }, { scaleX: 1, duration: 0.85, ease: 'power4.out' }, at + 0.08);
+      tl.fromTo(val, { opacity: 0, x: -16 }, { opacity: 1, x: 0, duration: 0.45, ease: 'power3.out' }, at + 0.42);
+    });
+    const lastAt = 0.22 + (order.length - 1) * 0.34 + 0.9;
+    tl.to(root, { opacity: 0, y: -18, duration: 0.28, ease: 'power2.out' }, Math.min(Math.max(lastAt + 1.3, D - 0.32), D - 0.3));
+    window.__timelines = { main: tl };
+  </script>
+</body>
+</html>

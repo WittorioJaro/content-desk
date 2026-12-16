@@ -26,7 +26,13 @@ final class PhoneInstaller: ObservableObject {
     @Published private(set) var phase: Phase = .idle
     @Published private(set) var signedUntil: Date?
 
-    static let bundleID = "dev.wj.tethercam"
+    private static let signing: [String: String] = {
+        let path = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/ContentDesk/tethercam.json")
+        guard let data = try? Data(contentsOf: path) else { return [:] }
+        return (try? JSONDecoder().decode([String: String].self, from: data)) ?? [:]
+    }()
+    static let bundleID = signing["bundleID"] ?? "local.contentdesk.tethercam"
     /// Re-sign when the profile has less than this left, so it never expires between sessions.
     static let renewMargin: TimeInterval = 48 * 3600
 
@@ -277,13 +283,14 @@ final class PhoneInstaller: ObservableObject {
         let f = DateFormatter()
         f.dateFormat = "yyyyMMddHHmm"
         let version = f.string(from: Date())
+        let team = Self.signing["team"].map { ["DEVELOPMENT_TEAM=\($0)"] } ?? []
         let r = Self.exec("/usr/bin/xcrun", ["xcodebuild",
             "-project", root.appendingPathComponent("TetherCam.xcodeproj").path,
             "-scheme", "TetherCam", "-configuration", "Release",
             "-destination", "generic/platform=iOS",
             "-derivedDataPath", root.appendingPathComponent("build").path,
             "-allowProvisioningUpdates",
-            "CURRENT_PROJECT_VERSION=\(version)", "build"], timeout: 900, log: logURL)
+            "CURRENT_PROJECT_VERSION=\(version)", "PRODUCT_BUNDLE_IDENTIFIER=\(Self.bundleID)"] + team + ["build"], timeout: 900, log: logURL)
         refreshSignedUntil()
         if !r.ok, !quiet {
             setPhase(.failed("Re-signing TetherCam failed: \(Self.reason(r.out)). Make sure your Apple ID is signed in under Xcode › Settings › Accounts."))

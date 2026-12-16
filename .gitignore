@@ -13,3 +13,21 @@ recorder/TetherCam.xcodeproj/project.xcworkspace/xcuserdata/
 
 # The Edit step toolkit's packages (npm install in editor/)
 editor/node_modules/
+
+# Local editor settings, credentials and capture output
+.env
+.env.*
+!.env.example
+*.p12
+*.mobileprovision
+*.xcuserstate
+*.xcconfig.local
+*.pem
+*.key
+**/xcuserdata/
+**/Recordings/
+**/Exports/
+**/Edit/
+*.mov
+*.mp4
+*.sqlite*

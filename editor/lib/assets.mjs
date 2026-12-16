@@ -22,7 +22,7 @@ function walk(dir, depth, out, root) {
     if (e.name.startsWith('.') || e.name.startsWith('._')) continue;
     const p = path.join(dir, e.name);
     if (e.isDirectory()) {
-      if (dir === root && SKIP_DIRS.has(e.name)) continue;
+      if (dir === root && (SKIP_DIRS.has(e.name) || fs.existsSync(path.join(p,'edit.json')))) continue;
       walk(p, depth - 1, out, root);
     } else if (e.isFile()) out.push(p);
   }
@@ -55,7 +55,8 @@ export async function inventory(P, edit, { log = () => {}, doSync = true } = {})
       let pr; try { pr = await probe(f); } catch { continue; }
       if (!pr.video) continue;
       const camera = !!(pr.tags['com.apple.quicktime.make'] || pr.tags['com.apple.quicktime.model']);
-      const type = SCREEN_NAME.test(path.basename(f)) || !camera ? 'screen' : 'footage';
+      const type = /(^|[/\\])b[ _-]?roll[/\\]/i.test(rel) ? 'footage'
+        : SCREEN_NAME.test(rel) || !camera ? 'screen' : 'footage';
       const a = { file: f, rel, type, duration: pr.duration, width: pr.video.width, height: pr.video.height, fps: Math.round(pr.video.fps), sound: !!pr.audio };
       if (doSync && edit && pr.audio && pr.duration >= 8) {
         let best = null;

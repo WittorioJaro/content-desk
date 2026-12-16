@@ -1,6 +1,6 @@
 //! Content Desk: the desktop shell, on Tauri.
 //!
-//! Each piece is a *project* that goes through three steps: Write (the writing desk: article, YouTube script,
+//! Each piece is a *project* that goes through three steps: Write (article, YouTube script,
 //! covers), Record (an iPhone over USB plus your mic on this Mac, see recorder.rs) and Edit & export (an editing agent
 //! plus a small editor, see editjob.rs).
 //! Every project has its own folder on this Mac (wd_core::projects).
@@ -13,6 +13,7 @@
 mod editjob;
 mod harness;
 mod macos;
+mod mediaserver;
 mod recorder;
 
 use serde::Serialize;
@@ -633,6 +634,15 @@ trait Pipe: Sized {
 impl<T> Pipe for T {}
 
 /// Safe file name: letters, numbers, spaces and a little punctuation.
+/// Answers a window request on the main thread. A panic there would stop the whole app (the event loop ends on a
+/// panic), so one bad answer to a request the page already dropped is logged and ignored instead.
+fn respond_safely(responder: tauri::UriSchemeResponder, resp: tauri::http::Response<Vec<u8>>) {
+    if let Err(e) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || responder.respond(resp))) {
+        let what = e.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| e.downcast_ref::<String>().cloned());
+        eprintln!("respond: panic answering a window request (ignored): {}", what.unwrap_or_default());
+    }
+}
+
 fn safe_name(name: &str, extra: &[char], max: usize, fallback: &str) -> String {
     let s: String = name.chars().filter(|c| c.is_alphanumeric() || *c == ' ' || *c == '_' || *c == '-' || extra.contains(c)).collect();
     let s: String = s.trim().chars().take(max).collect();
@@ -781,9 +791,20 @@ fn edit_save(core: State<'_, C>, id: String, edit: Value, base_rev: i64) -> Valu
 
 /// Starts the editing agent with this brief (`resume`: a revision of the last edit).
 #[tauri::command]
-fn edit_start(core: State<'_, C>, id: String, brief: String, resume: bool, quick: Option<bool>, model: Option<String>) -> Value {
+fn edit_start(core: State<'_, C>, id: String, brief: String, resume: bool, quick: Option<bool>, model: Option<String>, provider: Option<editjob::Provider>) -> Value {
     let core = core.inner().clone();
-    let r = edit_folder(&core, &id).and_then(|f| core.edit.start(&f, &brief, resume, quick.unwrap_or(false), model).map(|_| f));
+    let r = edit_folder(&core, &id).and_then(|f| core.edit.start(&f, &brief, resume, quick.unwrap_or(false), model, provider.unwrap_or_default()).map(|_| f));
+    match r {
+        Ok(f) => json!({ "ok": true, "state": core.edit.state(&f) }),
+        Err(e) => json!({ "ok": false, "error": e }),
+    }
+}
+
+/// Resumes an interrupted editing session (`Edit/session.json`), keeping the timeline and log intact.
+#[tauri::command]
+fn edit_resume(core: State<'_, C>, id: String, message: Option<String>, model: Option<String>) -> Value {
+    let core = core.inner().clone();
+    let r = edit_folder(&core, &id).and_then(|f| core.edit.resume(&f, message, model).map(|_| f));
     match r {
         Ok(f) => json!({ "ok": true, "state": core.edit.state(&f) }),
         Err(e) => json!({ "ok": false, "error": e }),
@@ -806,6 +827,14 @@ async fn edit_run(core: State<'_, C>, id: String, args: Vec<String>, tag: String
 #[tauri::command]
 fn edit_run_cancel(core: State<'_, C>, tag: String) -> bool {
     core.edit.cancel_run(&tag)
+}
+
+/// A line from the window for the app log (~/Library/Logs/Content Desk/app.log): playback stalls and the like,
+/// so a problem seen on screen leaves a trace.
+#[tauri::command]
+fn ui_log(line: String) {
+    let line: String = line.chars().filter(|c| !c.is_control()).take(600).collect();
+    eprintln!("ui: {line}");
 }
 
 /// Shows a file in the Finder (an export).
@@ -1086,6 +1115,30 @@ fn on_menu(app: &AppHandle, id: &str) {
 
 // ---- Window ---------------------------------------------------------------------------------------------
 
+#[tauri::command]
+async fn open_gallery(app: AppHandle, id: String) -> Result<(), String> {
+    if !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') { return Err("Invalid project".into()); }
+    let label = format!("gallery-{id}");
+    if let Some(window) = app.get_webview_window(&label) {
+        let _ = window.unminimize();
+        return window.set_focus().map_err(|e| e.to_string());
+    }
+    let gallery = WebviewWindowBuilder::new(&app, label, WebviewUrl::App("renderer/gallery.html".into()))
+        .title("Motion Gallery").inner_size(1210., 800.).min_inner_size(880., 580.)
+        .disable_drag_drop_handler()
+        .on_navigation(|url| url.scheme()=="tauri" || url.host_str()==Some("tauri.localhost"))
+        .build().map_err(|e| e.to_string())?;
+    if std::env::var_os("WD_BENCH").is_some() {
+        if let Ok(script) = std::env::var("WD_GALLERY_JS") {
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                if let Ok(js) = std::fs::read_to_string(script) { let _ = gallery.eval(&js); }
+            });
+        }
+    }
+    Ok(())
+}
+
 fn create_window(app: &AppHandle) -> tauri::Result<()> {
     let w = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("renderer/index.html".into()))
         .title("Content Desk")
@@ -1127,7 +1180,44 @@ fn mark(what: &str) {
     }
 }
 
+/// Opened from Finder the app has no terminal, so its stderr (and the recorder engine's, which it forwards)
+/// would vanish: send it to ~/Library/Logs/Content Desk/app.log, and record every panic with a backtrace there
+/// and in crash.log, so an unexpected quit always leaves a trace.
+fn install_crash_logging() {
+    use std::io::{IsTerminal, Write};
+    let Some(home) = std::env::var_os("HOME") else { return };
+    let dir = Path::new(&home).join("Library/Logs/Content Desk");
+    let _ = std::fs::create_dir_all(&dir);
+    if !std::io::stderr().is_terminal() {
+        let log = dir.join("app.log");
+        if std::fs::metadata(&log).map(|m| m.len() > 8 << 20).unwrap_or(false) {
+            let _ = std::fs::rename(&log, dir.join("app.1.log"));
+        }
+        if let Ok(f) = std::fs::OpenOptions::new().create(true).append(true).open(&log) {
+            use std::os::fd::AsRawFd;
+            extern "C" {
+                fn dup2(from: i32, to: i32) -> i32;
+            }
+            // SAFETY: both are valid descriptors; fd 2 now points at the log (the File may close its own copy).
+            unsafe { dup2(f.as_raw_fd(), 2) };
+        }
+        eprintln!("\n==== Content Desk {} started (pid {}) ====", env!("CARGO_PKG_VERSION"), std::process::id());
+    }
+    let crash = dir.join("crash.log");
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let thread = std::thread::current().name().unwrap_or("unnamed").to_string();
+        let bt = std::backtrace::Backtrace::force_capture();
+        let text = format!("\n==== panic in thread '{thread}' (pid {}) ====\n{info}\n{bt}\n", std::process::id());
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&crash) {
+            let _ = f.write_all(text.as_bytes());
+        }
+        default(info);
+    }));
+}
+
 fn main() {
+    install_crash_logging();
     T0.get_or_init(std::time::Instant::now);
     mark("main");
     let app = tauri::Builder::default()
@@ -1135,7 +1225,7 @@ fn main() {
             init, op, check_inbox, open_link, set_sync, sync_now, export_cover, reveal, select_cover, cover_settings, consider_covers, suggest_covers,
             cover_image, read_image, save_image, pick_images, clipboard_write, clipboard_image, drag_prepare, start_drag,
             rec_open, rec_close, rec_send, rec_snapshot, reveal_project, project_info,
-            edit_open, edit_state, edit_save, edit_start, edit_cancel, edit_run, edit_run_cancel, reveal_path,
+            open_gallery, edit_open, edit_state, edit_save, edit_start, edit_resume, edit_cancel, edit_run, edit_run_cancel, reveal_path, ui_log,
             harness::harness_report
         ])
         // The system serif, for the page's @font-face (the window can't read file: URLs).
@@ -1168,7 +1258,7 @@ fn main() {
                     None => b.status(204).body(Vec::new()),
                 };
                 if let Ok(resp) = r {
-                    let _ = app.run_on_main_thread(move || responder.respond(resp));
+                    let _ = app.run_on_main_thread(move || respond_safely(responder, resp));
                 }
             });
         })
@@ -1177,9 +1267,17 @@ fn main() {
         .register_asynchronous_uri_scheme_protocol("cdmedia", |ctx, req, responder| {
             let app = ctx.app_handle().clone();
             let core = app.state::<C>().inner().clone();
+            let t0 = std::time::Instant::now();
             tauri::async_runtime::spawn_blocking(move || {
                 let resp = core.edit.serve(&req);
-                let _ = app.run_on_main_thread(move || responder.respond(resp));
+                let _ = app.run_on_main_thread(move || {
+                    // The whole trip, including the wait for the main thread: what the <video> actually waited.
+                    let ms = t0.elapsed().as_millis();
+                    if ms > 80 {
+                        eprintln!("cdmedia: answered after {ms} ms ({})", req.uri().path().rsplit('/').next().unwrap_or("?"));
+                    }
+                    respond_safely(responder, resp)
+                });
             });
         })
         .on_web_content_process_terminate(|webview| {
@@ -1197,6 +1295,7 @@ fn main() {
         .menu(build_menu)
         .on_menu_event(|app, e| on_menu(app, e.id().as_ref()))
         .on_window_event(|w, e| {
+            if w.label() != "main" { return; }
             // Closing the window keeps the app (and sync) running, like a Mac app; the Dock icon brings it back.
             if let WindowEvent::CloseRequested { api, .. } = e {
                 api.prevent_close();
@@ -1292,6 +1391,10 @@ fn main() {
             app.state::<C>().focus_window();
         }
         RunEvent::ExitRequested { api, .. } => {
+            // Automated harness runs exit immediately once they write their report.
+            if std::env::var_os("WD_PLAYBACK").is_some() || std::env::var_os("WD_BENCH").is_some() || std::env::var_os("WD_SHOTS").is_some() {
+                return;
+            }
             // Quitting mid-take would lose the Mac audio (the iPhone keeps its video) or stop a copy halfway.
             let core = app.state::<C>().inner().clone();
             if core.recorder.busy() {

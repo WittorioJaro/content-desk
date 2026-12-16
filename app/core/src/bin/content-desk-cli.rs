@@ -23,7 +23,7 @@ Usage:
   content-desk setup                       Show copy-paste MCP setup snippets for popular agent clients
 
 Environment:
-  CONTENT_DESK_HOME                        Override data folder (default: ~/Library/Application Support/WritingDesk)
+  CONTENT_DESK_HOME                        Override data folder (default: ~/Library/Application Support/ContentDesk)
 "
     );
 }

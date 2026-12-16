@@ -2,13 +2,13 @@
 import PackageDescription
 
 let package = Package(
-    name: "WritingDesk",
+    name: "ContentDesk",
     platforms: [.macOS(.v14)],
     targets: [
-        .target(name: "WritingDeskCore"),
-        .target(name: "WritingDeskServerKit", dependencies: ["WritingDeskCore"],
+        .target(name: "ContentDeskCore"),
+        .target(name: "ContentDeskServerKit", dependencies: ["ContentDeskCore"],
                 linkerSettings: [.linkedLibrary("sqlite3")]),
-        .executableTarget(name: "WritingDeskServer", dependencies: ["WritingDeskServerKit"]),
-        .executableTarget(name: "WritingDeskChecks", dependencies: ["WritingDeskCore", "WritingDeskServerKit"]),
+        .executableTarget(name: "ContentDeskServer", dependencies: ["ContentDeskServerKit"]),
+        .executableTarget(name: "ContentDeskChecks", dependencies: ["ContentDeskCore", "ContentDeskServerKit"]),
     ]
 )

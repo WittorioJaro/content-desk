@@ -12,8 +12,8 @@ struct MarksCheck {
     }
 
     /// 6 s at 48 kHz: a voiced hum and a slow hiss (speech-like), optionally a snap at `snapAt` (broadband, ~4 ms
-    /// decay, like a real one) and speech again 40 ms after it.
-    static func take(snapAt: Double? = nil, speechAfter: Bool = false, click: Bool = false) -> [Float] {
+    /// decay, like a real one) and speech again `speechAfter` seconds after it.
+    static func take(snapAt: Double? = nil, speechAfter: Double? = nil, click: Bool = false) -> [Float] {
         let sr = 48000.0
         var seed: UInt64 = 7
         func r() -> Double { seed = seed &* 6364136223846793005 &+ 1442695040888963407; return Double(seed >> 11) / Double(1 << 53) - 0.5 }
@@ -25,7 +25,7 @@ struct MarksCheck {
         voice(0.5, 1.5); voice(3.0, 3.6)
         for i in Int(1.6 * sr)..<Int(1.8 * sr) { x[i] += Float(0.15 * sin(.pi * (Double(i) - 1.6 * sr) / (0.2 * sr)) * r()) }
         if let s = snapAt {
-            if speechAfter { voice(s + 0.04, s + 1.0) }
+            if let gap = speechAfter { voice(s + gap, min(5.9, s + gap + 1.0)) }
             var prev = 0.0
             for k in 0..<Int(0.05 * sr) {
                 let n = r()
@@ -45,17 +45,50 @@ struct MarksCheck {
     }
 
     static func main() {
+        var quiet = TakeAnalysisData()
+        expect(quiet.livePause(at: 300, detectedSilence: 106) == 106, "use detector before recognition")
+        quiet.chunks.append(RecognizedChunk(start: 241, end: 245, text: "Audio marker six", words: []))
+        expect(quiet.livePause(at: 300, detectedSilence: 106) == 55, "pause cannot include recognized quiet speech")
+        expect(quiet.livePause(at: 300, detectedSilence: 2) == 2, "recent voice activity ends a pause")
+        expect(quiet.livePause(at: 244.9, detectedSilence: 2) == 0, "recognition ahead of meter cannot show a negative pause")
+        // One isolated matching sound cannot validate an entire long recording.
+        var isolated = [Float](repeating: 0, count: 32 * 16000)
+        isolated.replaceSubrange(16000..<32000, with: take()[24000..<40000])
+        let isolatedMatch = SyncEngine.estimate(scratch: isolated, scratchStart: 0, external: isolated,
+                                                sampleRate: 16000, hint: nil, duration: 32)
+        expect(isolatedMatch == nil, "one matching window cannot certify long-take sync")
+
         // Detector
         let one = detect(take(snapAt: 2.4))
         expect(one.count == 1 && abs(one[0].time - 2.4) < 0.02, "a snap is found (\(one.map(\.time)))")
-        let quick = detect(take(snapAt: 2.4, speechAfter: true))
-        expect(quick.contains { abs($0.time - 2.4) < 0.02 }, "a snap is found when talking starts again 40 ms later")
+        // A tongue click as you open your mouth sounds like a snap, but voice follows it at once.
+        for gap in [0.04, 0.15, 0.3] {
+            expect(detect(take(snapAt: 2.4, speechAfter: gap)).isEmpty, "a click with voice \(gap) s after it is a mouth click, not a snap")
+        }
+        for gap in [0.7, 1.2] {
+            let after = detect(take(snapAt: 2.4, speechAfter: gap))
+            expect(after.contains { abs($0.time - 2.4) < 0.02 }, "a snap is found when talking starts again \(gap) s later (\(after.map(\.time)))")
+        }
         expect(detect(take()).isEmpty, "speech alone (a vowel, a sibilant) has no snaps")
         expect(detect(take(snapAt: 2.4, click: true)).isEmpty, "a click with all its energy up high (a mouse) isn't a snap")
         var glitched = take(snapAt: 4.4)
         for i in 96000..<96100 { glitched[i] = i % 2 == 0 ? .nan : .infinity }
         let afterGlitch = detect(glitched)   // must not trap
         expect(afterGlitch.contains { abs($0.time - 4.4) < 0.02 }, "a NaN/inf glitch in the audio doesn't crash, and snaps after it are still found")
+
+        // A wordless blip (a click, a lip smack) between two sentences isn't a segment of its own.
+        var blip = TakeAnalysisData()
+        blip.speech = [TimeRange(start: 0.5, end: 3), TimeRange(start: 6, end: 6.15), TimeRange(start: 9, end: 10)]
+        blip.chunks = [RecognizedChunk(start: 0.5, end: 3, text: "Hello there.", words: [TranscriptWord(start: 0.6, end: 1.2, text: "Hello"), TranscriptWord(start: 1.3, end: 2.8, text: " there.")]),
+                       RecognizedChunk(start: 9, end: 10, text: "Again.", words: [TranscriptWord(start: 9.1, end: 9.8, text: "Again.")])]
+        let bs = Segmenter.segments(blip, minPause: 3)
+        expect(bs.map(\.id) == [1, 2] && bs.map(\.text) == ["Hello there.", "Again."] && abs((bs.last?.pauseBefore ?? 0) - 6) < 0.01,
+               "a short wordless blip between sentences is dropped (\(bs.map(\.text)), pause \(bs.last?.pauseBefore ?? -1))")
+        // Talking that has only just begun (no words yet) doesn't flash up an empty block.
+        let fresh = Segmenter.segments(blip, openSpeechStart: 14, now: 14.2, minPause: 3)
+        expect(fresh.count == 2, "a fresh 0.2 s of voice with no words yet isn't shown as a segment")
+        let longer = Segmenter.segments(blip, openSpeechStart: 14, now: 15, minPause: 3)
+        expect(longer.count == 3 && longer.last?.text == "", "once it lasts, it is shown (waiting for its words)")
 
         // Marks by hand
         var d = TakeAnalysisData()
