@@ -13,7 +13,7 @@ cd "$(dirname "$0")/.."
 home=""
 [ "${1:-}" = "--home" ] && home="$2"
 
-source "$HOME/.cargo/env" 2>/dev/null || true
+if [ -r "$HOME/.cargo/env" ]; then source "$HOME/.cargo/env"; fi
 cargo build --locked --release -p content-desk-app -p wd-core
 (cd ../recorder && swift build -c release --product content-desk-recorder 2>&1 | awk '/error|warning: unre|Compiling|Build/')
 recorder="../recorder/.build/release/content-desk-recorder"
