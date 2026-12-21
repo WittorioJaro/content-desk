@@ -158,10 +158,59 @@ pub fn normalize_remote_url(raw: &str) -> Result<String, String> {
     Ok(out)
 }
 
+fn tailscale_bin() -> Option<PathBuf> {
+    for candidate in [
+        "/opt/homebrew/bin/tailscale",
+        "/usr/local/bin/tailscale",
+        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+    ] {
+        let p = Path::new(candidate);
+        if p.is_file() {
+            return Some(p.to_path_buf());
+        }
+    }
+    None
+}
+
+fn tailscale_serve_on(port: u16) -> bool {
+    let Some(ts) = tailscale_bin() else { return false };
+    std::process::Command::new(ts)
+        .args(["serve", "--bg", "--tcp", &port.to_string(), &format!("tcp://127.0.0.1:{port}")])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn tailscale_serve_off(port: u16) {
+    let Some(ts) = tailscale_bin() else { return };
+    let _ = std::process::Command::new(ts)
+        .args(["serve", &format!("--tcp={port}"), "off"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
 pub fn local_hostname() -> String {
     static CACHED: OnceLock<String> = OnceLock::new();
     CACHED
         .get_or_init(|| {
+            // Prefer the Tailscale MagicDNS name so pairing links resolve directly over Tailscale.
+            if let Some(ts) = tailscale_bin() {
+                if let Ok(out) = std::process::Command::new(ts).args(["status", "--json"]).output() {
+                    if out.status.success() {
+                        if let Ok(v) = serde_json::from_slice::<Value>(&out.stdout) {
+                            if let Some(dns) = v["Self"]["DNSName"].as_str() {
+                                let short = dns.trim_end_matches('.').split('.').next().unwrap_or("").trim();
+                                if !short.is_empty() {
+                                    return short.to_string();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if let Ok(out) = std::process::Command::new("/usr/sbin/scutil").args(["--get", "LocalHostName"]).output() {
                 if out.status.success() {
                     let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -273,8 +322,21 @@ impl RemoteHost {
         if token.is_empty() {
             return Err("Host token cannot be empty.".into());
         }
-        let listener = TcpListener::bind(("0.0.0.0", port))
-            .map_err(|e| format!("Could not listen on port {port}: {e}"))?;
+        // When Tailscale-only (default), bind loopback and expose via `tailscale serve` so the macOS
+        // Application Firewall needs no exception and the port is never reachable on local Wi-Fi/LAN.
+        // Falls back to 0.0.0.0 (still IP-allowlist gated) if `tailscale serve` isn't available.
+        let bind_addr = if !allow_lan && port != 0 && tailscale_serve_on(port) {
+            "127.0.0.1"
+        } else if !allow_lan && port == 0 {
+            "127.0.0.1"
+        } else {
+            if port != 0 {
+                tailscale_serve_off(port);
+            }
+            "0.0.0.0"
+        };
+        let listener = TcpListener::bind((bind_addr, port))
+            .map_err(|e| format!("Could not listen on {bind_addr}:{port}: {e}"))?;
         let bound_port = listener.local_addr().map_err(|e| e.to_string())?.port();
         listener.set_nonblocking(false).map_err(|e| e.to_string())?;
         let stop = Arc::new(AtomicBool::new(false));
@@ -1058,12 +1120,19 @@ impl RemoteEditManager {
     }
 
     fn apply_host_locked(&self, host_cfg: &HostConfig) -> Result<(), String> {
+        let old_port = mlock(&self.host).as_ref().map(|h| h.port());
         if let Some(old) = mlock(&self.host).take() {
             old.stop();
         }
         *mlock(&self.host_error) = None;
         if !host_cfg.enabled {
+            if let Some(p) = old_port {
+                tailscale_serve_off(p);
+            }
             return Ok(());
+        }
+        if let Some(p) = old_port.filter(|&p| p != host_cfg.port) {
+            tailscale_serve_off(p);
         }
         match RemoteHost::start(host_cfg.port, host_cfg.token.clone(), host_cfg.allow_lan, self.backend.clone()) {
             Ok(h) => {
