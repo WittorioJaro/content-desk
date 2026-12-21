@@ -153,6 +153,7 @@ function derive({ preview = false } = {}) {
 let lastAssetMtimes = '';
 let lastMediaBase = '';
 let lastRemoteStatus = null;
+let remoteCache = null;
 let loadedRemoteKey = '';
 let lastOpenError = null;
 function remoteHostKey(st) {
@@ -165,6 +166,9 @@ function expectedRemoteForState() {
 function isMatchingEventSource(ev) {
   return Boolean(ev?._remote) === Boolean(S?.remote);
 }
+function fmtMb(bytes) {
+  return `${Math.round((bytes || 0) / (1024 * 1024))} MB`;
+}
 function updateRemoteBadge() {
   if (!E.remoteBadge) return;
   const rem = S?.remote;
@@ -176,8 +180,26 @@ function updateRemoteBadge() {
   const cls = live?.status === 'error' ? 'error' : live?.status === 'syncing' ? 'syncing' : 'ok';
   E.remoteBadge.className = `ev-remote-pill ${cls}`;
   E.remoteBadge.hidden = false;
-  E.remoteBadge.querySelector('span').textContent = `Remote · ${live?.hostName || rem.host}`;
-  E.remoteBadge.title = live?.message || `Editing remotely on ${rem.host} (${rem.url})`;
+  const host = live?.hostName || rem.host;
+  let suffix = '';
+  let cacheTip = '';
+  if (remoteCache && remoteCache.folder && remoteCache.folder === S?.folder) {
+    if (remoteCache.done) {
+      suffix = ' · Cached';
+      cacheTip = ` (${fmtMb(remoteCache.cachedBytes)} cached on SSD; clears on disconnect/quit)`;
+    } else if (remoteCache.active) {
+      if (remoteCache.totalBytes > 0) {
+        const pct = Math.min(99, Math.round((remoteCache.cachedBytes / remoteCache.totalBytes) * 100));
+        suffix = ` · Caching ${pct}%`;
+        cacheTip = ` (${fmtMb(remoteCache.cachedBytes)} / ${fmtMb(remoteCache.totalBytes)} cached; overlays ${remoteCache.overlaysReady || 0}/${remoteCache.overlaysTotal || 0})`;
+      } else {
+        suffix = ' · Caching…';
+        cacheTip = ` (overlays ${remoteCache.overlaysReady || 0}/${remoteCache.overlaysTotal || 0})`;
+      }
+    }
+  }
+  E.remoteBadge.querySelector('span').textContent = `Remote · ${host}${suffix}`;
+  E.remoteBadge.title = `${live?.message || `Editing remotely on ${rem.host} (${rem.url})`}${cacheTip}`;
 }
 function assetStamp(o) {
   if (!o) return '';
@@ -1438,7 +1460,30 @@ function releaseMedia() {
     v.removeAttribute('src');
     try { v.load(); } catch {}
   }
+  if (E.aroll) E.aroll.style.visibility = '';
+  fullVideoOpaque = false;
+  liveFullOpaque = false;
   mediaReleased = true;
+}
+
+let hostRetryTimer = 0;
+function ensureLiveHost() {
+  if (!S?.toolkit?.ok || Host.ready() || Host.error()) return;
+  clearTimeout(hostRetryTimer);
+  Host.init(media, S.toolkit)
+    .then(() => {
+      if (!visible || !edit) return;
+      buildOverlayEls();
+      syncOverlays(true);
+      frame(true);
+      renderSide();
+    })
+    .catch((e) => {
+      console.warn('live graphics unavailable', e);
+      hostRetryTimer = setTimeout(() => {
+        if (visible && S?.toolkit?.ok && !Host.ready()) ensureLiveHost();
+      }, 2200);
+    });
 }
 
 function renderEditor() {
@@ -1460,9 +1505,7 @@ function renderEditor() {
     syncEngine();
     seek(T);
   }
-  if (S.toolkit?.ok && !Host.ready() && !Host.error()) {
-    Host.init(media, S.toolkit).then(() => { buildOverlayEls(); syncOverlays(true); frame(); renderSide(); }).catch((e) => console.warn('live graphics unavailable', e));
-  }
+  ensureLiveHost();
   E.stage.style.setProperty('--ar', `${edit.width} / ${edit.height}`);
   if (!review) loadStrips();
   renderTimeline();
@@ -1814,7 +1857,16 @@ const liveReady = (o) => {
 function onSceneLoaded() { gfxDirty = true; syncOverlays(true); frame(true); if (sel?.type === 'overlay') renderSide(); }
 
 const ovEls = new Map();
+let fullVideoOpaque = false;
+let liveFullOpaque = false;
+function syncArollVisibility() {
+  if (!E.aroll) return;
+  const hide = fullVideoOpaque || liveFullOpaque;
+  const want = hide ? 'hidden' : '';
+  if (E.aroll.style.visibility !== want) E.aroll.style.visibility = want;
+}
 function dropPlayer(entry) {
+  clearTimeout(entry.retryTimer);
   const v=entry.el;
   if (v.tagName === 'VIDEO') {
     v.pause(); v.removeAttribute('src'); v.load();
@@ -1832,22 +1884,42 @@ function buildOverlayEls() {
     const src = media(f, assetStamp(o) || o.preview);
     keep.add(o.id);
     const cur = ovEls.get(o.id);
-    if (cur && cur.src === src) continue;
+    if (cur && cur.src === src) {
+      cur.el.classList.toggle('full-layer', o.layer === 'full');
+      continue;
+    }
     if (cur) dropPlayer(cur);
     const isImg = /\.(jpe?g|png|webp|heic)(\?|$)/i.test(f);
-    const n = isImg ? h('img', 'ov') : h('video', 'ov');
+    const cls = o.layer === 'full' ? 'ov full-layer' : 'ov';
+    const n = isImg ? h('img', cls) : h('video', cls);
+    const entry = { el: n, src, on: false, preseeked: null, playStart: 0, retries: 0, retryTimer: 0 };
     if (!isImg) {
       n.muted = !(o.volume > 0);
       n.playsInline = true;
       n.preload = 'none';
       n.addEventListener('loadedmetadata', () => { if (n._want != null) { n.currentTime = n._want; n._want = null; } });
-      const onReady = () => { if (ovEls.get(o.id)?.el === n) syncOverlays(false); };
+      const onReady = () => { if (ovEls.get(o.id)?.el === n) { entry.retries = 0; syncOverlays(false); } };
       n.addEventListener('loadeddata', onReady);
+      n.addEventListener('canplay', onReady);
       n.addEventListener('seeked', onReady);
+      n.addEventListener('error', () => {
+        if (ovEls.get(o.id) !== entry || !n.hasAttribute('src') || entry.retries >= 2) return;
+        entry.retries++;
+        clearTimeout(entry.retryTimer);
+        entry.retryTimer = setTimeout(() => {
+          if (ovEls.get(o.id) !== entry || !n.hasAttribute('src')) return;
+          const want = n._want;
+          n.src = entry.src;
+          if (want != null) n._want = want;
+          n.load();
+        }, 400 * entry.retries);
+      });
+    } else {
+      n.addEventListener('load', () => { if (ovEls.get(o.id)?.el === n) syncOverlays(false); });
+      n.src = src;
     }
-    if (isImg) n.src = src;
     E.ovs.append(n);
-    ovEls.set(o.id, { el: n, src, on: false, preseeked: null, playStart: 0 });
+    ovEls.set(o.id, entry);
   }
   for (const [id, r] of ovEls) if (!keep.has(id)) { dropPlayer(r); ovEls.delete(id); }
 }
@@ -1878,7 +1950,7 @@ function syncOverlays(hard) {
     const { on: frameOn, syncT } = overlayOnAtFrame(o, curF, curFps);
     const on = frameOn && !live;
     const oR = TL.overlayFrameRange(o, curFps);
-    const inPreroll = !live && T >= oR.startT - 1.2 && T < oR.endT + 0.3;
+    const inPreroll = !live && T >= oR.startT - 4.0 && T < oR.endT + 2.0;
     if (r.el.tagName === 'VIDEO') {
       if (inPreroll) {
         if (!r.el.hasAttribute('src')) { r.el.preload = 'auto'; r.el.src = r.src; r.preseeked = null; }
@@ -1917,6 +1989,7 @@ function syncOverlays(hard) {
       }
     }
   }
+  let nextFullOpaque = false;
   for (const { o, r, oR, on, syncT, inPreroll } of states) {
     const v = r.el;
     if (!on) {
@@ -1924,6 +1997,7 @@ function syncOverlays(hard) {
         v.style.opacity = '1';
         v.style.zIndex = '2';
         if (v.tagName === 'VIDEO' && !v.paused) v.pause();
+        if (o.fit !== 'contain') nextFullOpaque = true;
         continue;
       }
       if (r.on) {
@@ -1976,13 +2050,20 @@ function syncOverlays(hard) {
     let a = 1;
     if (fadeIn > 0) a = Math.min(a, local / fadeIn);
     if (fadeOut > 0) a = Math.min(a, Math.max(0, ovDur - local) / fadeOut);
-    v.style.opacity = String(clamp(a, 0, 1));
+    const op = clamp(a, 0, 1);
+    v.style.opacity = String(op);
     v.style.zIndex = o.layer === 'over' ? '6' : String(holdPrevId && incomingNotReady?.o.id === o.id ? 3 : (fullZ.get(o.id) ?? 2));
     v.style.objectFit = o.fit === 'contain' ? 'contain' : 'cover';
+    if (o.layer === 'full' && o.fit !== 'contain' && op >= 0.999) {
+      const ready = v.tagName === 'VIDEO' ? v.readyState >= 2 : (v.complete && v.naturalWidth > 0);
+      if (ready) nextFullOpaque = true;
+    }
     if (o.motion === 'push') v.style.transform = crop(1 + 0.06 * clamp(local / Math.max(0.5, o.dur), 0, 1), o.focus || [0.5, 0.5]);
     else v.style.transform = '';
     if (!r.on) { r.on = true; v.classList.add('on'); }
   }
+  fullVideoOpaque = nextFullOpaque;
+  syncArollVisibility();
 }
 /** The export's crop toward a focus point as a CSS transform (origin top left). */
 function crop(z, [fx, fy]) {
@@ -2043,6 +2124,7 @@ function drawGfx() {
   const cues = captionCues();
   const capOn = !!cues && CAP.cueAt(cues, T) >= 0;
   if (!active && !capOn && !gfxDirty) {
+    if (liveFullOpaque) { liveFullOpaque = false; syncArollVisibility(); }
     if (!playing) placeSelBox();
     return;
   }
@@ -2066,13 +2148,15 @@ function drawGfx() {
     }
     ctxs[layer] = c;
   }
+  let nextLiveFullOpaque = false;
   if (active && w > 0) {
     const scale = w / 1920;
     active.sort((a, b) => (a[0].layer === 'full' && b[0].layer === 'full'
       ? (fullPlan.rank.get(a[0].id) ?? 0) - (fullPlan.rank.get(b[0].id) ?? 0)
       : 0));
     for (const [o, sc, oR] of active) {
-      Host.draw(ctxs[o.layer === 'over' ? 'over' : 'full'], o, sc, Math.max(0, (curF - oR.startF) / curFps), scale, media, curFps, () => { if (!playing) frame(true); }, TL.sceneContext(edit, o, lay));
+      const drew = Host.draw(ctxs[o.layer === 'over' ? 'over' : 'full'], o, sc, Math.max(0, (curF - oR.startF) / curFps), scale, media, curFps, () => { if (!playing) frame(true); }, TL.sceneContext(edit, o, lay));
+      if (drew && o.layer === 'full' && !Host.propsOf(o, sc)?.single) nextLiveFullOpaque = true;
     }
     // Position live full-layer canvas above or below overlapping full videos to match export rank.
     const liveFull = active.find(([o]) => o.layer === 'full')?.[0];
@@ -2084,6 +2168,8 @@ function drawGfx() {
   } else {
     gfxDirty = false;
   }
+  liveFullOpaque = nextLiveFullOpaque;
+  syncArollVisibility();
   if (capOn && w > 0) {
     CAP.drawCaptions(ctxs.over, T, cues, { style: CAP.captionSettings(edit).style, scale: w / 1920 });
     gfxDirty = true;
@@ -4006,6 +4092,7 @@ desk.remoteEdit?.onStatus(async (st) => {
   }
 });
 desk.remoteEdit?.status().then((st) => { lastRemoteStatus = st; updateRemoteBadge(); }).catch(() => {});
+desk.remoteEdit?.onCache?.((c) => { remoteCache = c; updateRemoteBadge(); });
 desk.edit.onLog((ev) => {
   if (!S || !isMatchingEventSource(ev) || ev.folder !== S.folder) return;
   const { entry } = ev;
@@ -4091,7 +4178,9 @@ export const editStep = {
     if (!visible) return;
     pause();
     visible = false;
-    // Release <video> decoders and sources so no cdmedia:// traffic runs while on Record/Write.
+    clearTimeout(hostRetryTimer);
+    // Pause background remote media prefetch and release <video> decoders while on Record/Write.
+    desk.edit.leave?.().catch(() => {});
     releaseMedia();
   },
   get visible() { return visible; },

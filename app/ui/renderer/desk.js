@@ -80,6 +80,7 @@
     // The Edit step (editjob.rs): the editing agent, the timeline file, toolkit commands.
     edit: {
       open: (id) => invoke('edit_open', { id }),
+      leave: () => invoke('edit_leave'),
       state: (id) => invoke('edit_state', { id }),
       save: (id, edit, baseRev, expectedRemote = null) => invoke('edit_save', { id, edit, baseRev, expectedRemote }),
       start: (id, brief, resume = false, model = null, quick = false, provider = null, effort = null) => invoke('edit_start', { id, brief, resume, quick, model, provider, effort }),
@@ -106,6 +107,7 @@
       setClient: ({ enabled, url = '', token = '' }) => invoke('remote_edit_set_client', { enabled: !!enabled, url: String(url), token: String(token) }),
       test: ({ url = '', token = '' }) => invoke('remote_edit_test', { url: String(url), token: String(token) }),
       onStatus: on('desk:remote-edit'),
+      onCache: on('desk:remote-cache'),
     },
   };
 

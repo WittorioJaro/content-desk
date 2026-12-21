@@ -169,7 +169,7 @@ export function makeApiCore({ loadImage, duration, fps, scale, face = null, pipR
       ctx.setTransform(scale, 0, 0, scale, 0, 0);
       const wash = ctx.createRadialGradient(1350 + Math.sin(t*0.4+seed)*100, -190, 0, 1320, -180, 1450);
       wash.addColorStop(0, '#39332d'); wash.addColorStop(0.7, '#171a1c'); wash.addColorStop(1, '#101214');
-      ctx.fillStyle = wash; ctx.fillRect(0,0,W,H);
+      ctx.fillStyle = wash; ctx.fillRect(-2, -2, W + 4, H + 4);
       ctx.fillStyle = cream(0.15 * opacity);
       for (let x=32;x<W;x+=64) for (let y=28;y<H;y+=64) ctx.fillRect(x,y,2,2);
       ctx.setTransform(scale, 0, 0, scale, 0, 0);

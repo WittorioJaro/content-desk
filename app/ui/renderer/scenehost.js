@@ -14,9 +14,26 @@ const loadedFonts = [];
 const scenes = new Map(); // key -> { mod, cfg, dir, fields, defaults, setupKey, setupP, boxes: Map }
 const apis = new Map();
 
+async function fetchRetry(url, init) {
+  let lastErr;
+  const delays = [0, 200, 600];
+  for (let i = 0; i < delays.length; i++) {
+    if (delays[i]) await new Promise((r) => setTimeout(r, delays[i]));
+    try {
+      const r = await fetch(url, init);
+      if (r.ok) return r;
+      if (r.status === 404 || r.status === 403 || r.status === 400) throw new Error(`${r.status} ${url}`);
+      lastErr = new Error(`${r.status} ${url}`);
+    } catch (e) {
+      lastErr = e;
+      if (/^(404|403|400) /.test(String(e?.message || ''))) throw e;
+    }
+  }
+  throw lastErr;
+}
+
 async function text(url) {
-  const r = await fetch(url, { cache: 'no-store' });
-  if (!r.ok) throw new Error(`${r.status} ${url}`);
+  const r = await fetchRetry(url, { cache: 'no-store' });
   return r.text();
 }
 async function importText(src) {
@@ -48,7 +65,14 @@ export function init(media, tk) {
       } catch { /* that font isn't made yet: the export makes them on its first render */ }
     }));
     return myGen === gen;
-  })().catch((e) => { if (myGen === gen) { failed = e; initP = null; } throw e; });
+  })().catch((e) => {
+    if (myGen === gen) {
+      failed = e;
+      initP = null;
+      setTimeout(() => { if (myGen === gen && !core) failed = null; }, 2000);
+    }
+    throw e;
+  });
   return initP;
 }
 export const ready = () => !!core;
@@ -68,8 +92,7 @@ export const ANIMS = () => core?.ANIMS || ['default'];
 export const holdTime = (d) => core.holdTime(d);
 
 async function loadImage(media, p) {
-  const r = await fetch(media(p));
-  if (!r.ok) throw new Error(`can't load ${p}`);
+  const r = await fetchRetry(media(p));
   return createImageBitmap(await r.blob());
 }
 
@@ -110,7 +133,11 @@ export function scene(o, folder, media, onLoad, stamp = '') {
     let cfg = {}; try { cfg = JSON.parse(cfgText); } catch {}
     Object.assign(entry, { mod, cfg, dir, fields: mod.fields || mod.meta?.fields || null, defaults: mod.defaults || {} });
     if (scenes.get(k) === entry) onLoad?.();
-  })().catch((e) => { entry.error = e; console.warn('scene', o.id, e); });
+  })().catch((e) => {
+    entry.error = e;
+    console.warn('scene', o.id, e);
+    setTimeout(() => { if (scenes.get(k) === entry) scenes.delete(k); }, 2000);
+  });
   return null;
 }
 export function sceneError(o, stamp = '') { return scenes.get(keyOf(o, stamp))?.error || null; }
@@ -129,7 +156,11 @@ function setupFor(sc, o, props, media, fps) {
     sc.setupDone = false;
     sc.setupError = null;
     sc.setupP = Promise.resolve(sc.mod.setup(apiFor(media, o.dur, fps, 1), props, { dir: sc.dir }))
-      .then(() => { sc.setupDone = true; sc.boxes.clear(); }, (e) => { sc.setupError = e; throw e; });
+      .then(() => { sc.setupDone = true; sc.boxes.clear(); }, (e) => {
+        sc.setupError = e;
+        setTimeout(() => { if (sc.setupKey === k && !sc.setupDone) sc.setupKey = null; }, 2000);
+        throw e;
+      });
   }
   return sc.setupDone ? null : sc.setupP;
 }

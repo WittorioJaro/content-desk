@@ -13,6 +13,7 @@
 mod editjob;
 mod harness;
 mod macos;
+mod mediacache;
 mod mediaserver;
 mod recorder;
 mod remote_edit;
@@ -906,14 +907,32 @@ async fn edit_open(core: State<'_, C>, id: String) -> Result<Value, String> {
     let core = core.inner().clone();
     if let Some(client) = core.remote_client() {
         let media_base = core.edit.remote_media_base();
-        return tauri::async_runtime::spawn_blocking(move || client.open(&id, media_base.as_deref()))
+        let cache = core.edit.remote_media_cache();
+        let upstream = mediaserver::RemoteUpstream {
+            base_url: client.base_url().to_string(),
+            token: client.token().to_string(),
+        };
+        let res = tauri::async_runtime::spawn_blocking(move || client.open(&id, media_base.as_deref()))
             .await
-            .map_err(|e| e.to_string());
+            .map_err(|e| e.to_string())?;
+        if res["ok"].as_bool() == Some(true) {
+            if let Some(cache) = cache {
+                cache.prefetch_project(upstream, &res["state"]);
+            }
+        }
+        return Ok(res);
     }
     Ok(match edit_folder(&core, &id) {
         Ok(f) => json!({ "ok": true, "state": core.edit.open(&f) }),
         Err(e) => json!({ "ok": false, "error": e }),
     })
+}
+
+#[tauri::command]
+fn edit_leave(core: State<'_, C>) {
+    if let Some(cache) = core.edit.remote_media_cache() {
+        cache.pause_prefetch();
+    }
 }
 
 #[tauri::command]
@@ -1522,7 +1541,7 @@ fn main() {
             app_update, init, op, check_inbox, open_link, set_sync, sync_now, export_cover, reveal, select_cover, cover_settings, consider_covers, suggest_covers,
             cover_image, read_image, save_image, pick_images, clipboard_write, clipboard_image, drag_prepare, start_drag,
             rec_open, rec_close, rec_send, rec_snapshot, reveal_project, project_info,
-            open_gallery, edit_open, edit_state, edit_save, edit_start, edit_resume, edit_cancel, edit_run, edit_run_cancel, edit_download_export,
+            open_gallery, edit_open, edit_leave, edit_state, edit_save, edit_start, edit_resume, edit_cancel, edit_run, edit_run_cancel, edit_download_export,
             remote_edit_status, remote_edit_set_host, remote_edit_set_client, remote_edit_test,
             reveal_path, ui_log,
             harness::harness_report
@@ -1640,12 +1659,26 @@ fn main() {
                 touched: Mutex::new(HashMap::new()),
             });
             {
+                let projects_root = mlock(&core.projects).root().to_path_buf();
+                core.edit.allow_default_roots(&projects_root);
+                let cache_for_events = core.edit.remote_media_cache();
+                if let Some(cache) = &cache_for_events {
+                    let app_cache = handle.clone();
+                    cache.set_progress_sink(Arc::new(move |val| {
+                        let _ = app_cache.emit("desk:remote-cache", val);
+                    }));
+                }
                 let app_emit = handle.clone();
                 let edit_for_media = core.edit.clone();
                 let mgr = remote_edit::RemoteEditManager::start(
                     data_root.clone(),
                     Arc::new(RemoteBackend::new(core.clone())),
                     Arc::new(move |ev, val| {
+                        if ev == "edit:file" {
+                            if let (Some(cache), Some(folder)) = (&cache_for_events, val["folder"].as_str()) {
+                                cache.invalidate_mutable_for_folder(folder);
+                            }
+                        }
                         let _ = app_emit.emit(ev, val);
                     }),
                     Arc::new(move |up| {
@@ -1726,6 +1759,9 @@ fn main() {
             let core = app.state::<C>().inner().clone();
             core.flush_now();
             core.recorder.shutdown();
+            if let Some(cache) = core.edit.remote_media_cache() {
+                cache.clear_all();
+            }
             core.edit.shutdown();
             if let Some(mgr) = mlock(&core.remote_edit).take() {
                 mgr.shutdown();
