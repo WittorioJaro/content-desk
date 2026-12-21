@@ -188,6 +188,7 @@ body.booting #edit-view { opacity: 0; }
 .ev-main { display: grid; grid-template-rows: minmax(0, 1fr) auto; min-height: 0; padding: 4px 0 0 14px; }
 .ev-stage-wrap { container-type: size; display: grid; place-items: center; min-height: 0; }
 .ev-stage { --ar: 16 / 9; aspect-ratio: var(--ar); width: min(100cqw, 100cqh * 16 / 9); position: relative; overflow: hidden; background: #000; border-radius: 6px;
+  isolation: isolate; transform: translateZ(0);
   box-shadow: 0 0 0 1px var(--e-line); }
 .ev-aroll, .ev-ovs { position: absolute; inset: 0; }
 .ev-aroll { transform-origin: 0 0; will-change: transform; }
@@ -307,6 +308,8 @@ body.booting #edit-view { opacity: 0; }
 
 /* ---- live graphics, your elements on the picture ---- */
 .ev-gfx { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+/* Overscan full-frame layers by 1px inside .ev-stage's overflow:hidden clip to prevent WebKit fractional-px edge gaps. */
+.ev-gfx.full, .ev-ovs .ov.full-layer { inset: -1px; width: calc(100% + 2px); height: calc(100% + 2px); }
 .ev-gfx.full { z-index: 2; }
 .ev-gfx.over { z-index: 7; }
 .ev-selbox { position: absolute; z-index: 9; display: none; box-sizing: border-box; border: 1.5px solid #fff; box-shadow: 0 0 0 1px rgba(0,0,0,.45), inset 0 0 0 1px rgba(0,0,0,.25); cursor: move; border-radius: 2px; }

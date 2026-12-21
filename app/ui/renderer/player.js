@@ -773,7 +773,17 @@ export function createPlayer(canvas, { onFrame, onDiag } = {}) {
         if (!inVideo) startVideoFrom(T);
         else presentBest(performance.now());
         if (!inAudio) startAudioFrom(T);
-        beginAudioClock(performance.now());
+        const now = performance.now();
+        const audioReady = rate > 4 || inAudio;
+        if (inVideo && audioReady && ac && ac.state === 'running') {
+          awaitingPrime = false;
+          beginAudioClock(now);
+        } else {
+          awaitingPrime = true;
+          awaitingPrimeAt = now;
+          anchorT = T;
+          anchorPerfT = now;
+        }
       } else {
         if (inVideo) {
           wantDrawFirst = false;
@@ -904,7 +914,7 @@ export function createPlayer(canvas, { onFrame, onDiag } = {}) {
       const ctxRunning = ac && ac.state === 'running';
       const audioOk = rate > 4 || hasAudioAt(T);
       const videoOk = hasBufferedAt(T);
-      if ((videoOk && audioOk && ctxRunning) || now - awaitingPrimeAt > 80) {
+      if ((videoOk && audioOk && ctxRunning) || now - awaitingPrimeAt > 450) {
         awaitingPrime = false;
         beginAudioClock(now);
       } else {
@@ -912,6 +922,19 @@ export function createPlayer(canvas, { onFrame, onDiag } = {}) {
         pumpAudio();
         return { T, clipIdx: clipIndexAt(T), ended: false, frameChanged: false };
       }
+    }
+
+    // If buffers run completely dry mid-playback while decoders are actively fetching from remote cache,
+    // pause the master clock briefly instead of advancing silently over a frozen frame.
+    if (rate > 0 && T < duration - 0.15 && !hasBufferedAt(T) && (rate > 4 || !hasAudioAt(T)) && (vPumping || aPumping)) {
+      stopScheduledAudio(true);
+      awaitingPrime = true;
+      awaitingPrimeAt = now;
+      anchorT = T;
+      anchorPerfT = now;
+      pumpVideo();
+      pumpAudio();
+      return { T, clipIdx: clipIndexAt(T), ended: false, frameChanged: false };
     }
 
     if (ac && ac.state === 'running') {

@@ -8,6 +8,7 @@
 //! so the WebView's strict `127.0.0.1`-only CSP stays intact, bearer credentials never leave Rust, and WebKit's
 //! cache keys are automatically isolated per remote host / reconnect generation.
 
+use crate::mediacache::RemoteMediaCache;
 use crate::mlock;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -30,6 +31,7 @@ pub struct MediaServer {
     remote_prefix: String,
     remote: Arc<Mutex<Option<RemoteUpstream>>>,
     remote_gen: Arc<AtomicU64>,
+    remote_cache: Arc<RemoteMediaCache>,
     #[cfg(test)]
     token: String,
 }
@@ -44,16 +46,11 @@ impl MediaServer {
         let remote_prefix = format!("http://127.0.0.1:{port}/r/{token}");
         let remote: Arc<Mutex<Option<RemoteUpstream>>> = Arc::new(Mutex::new(None));
         let remote_gen = Arc::new(AtomicU64::new(1));
-        let agent = Arc::new(
-            ureq::AgentBuilder::new()
-                .timeout_connect(Duration::from_secs(5))
-                .timeout_read(Duration::from_secs(60))
-                .timeout_write(Duration::from_secs(30))
-                .build(),
-        );
+        let remote_cache = RemoteMediaCache::new();
         let tok = token.clone();
         let rem = remote.clone();
         let rgen = remote_gen.clone();
+        let cache = remote_cache.clone();
         std::thread::Builder::new().name("media-http".into()).spawn(move || {
             for conn in listener.incoming() {
                 let Ok(stream) = conn else { continue };
@@ -61,9 +58,9 @@ impl MediaServer {
                 let tok = tok.clone();
                 let rem = rem.clone();
                 let rgen = rgen.clone();
-                let agent = agent.clone();
+                let cache = cache.clone();
                 let _ = std::thread::Builder::new().name("media-conn".into()).spawn(move || {
-                    handle_conn(stream, &tok, &allowed, &rem, &rgen, &agent);
+                    handle_conn(stream, &tok, &allowed, &rem, &rgen, &cache);
                 });
             }
         })?;
@@ -72,6 +69,7 @@ impl MediaServer {
             remote_prefix,
             remote,
             remote_gen,
+            remote_cache,
             #[cfg(test)]
             token,
         })
@@ -86,8 +84,17 @@ impl MediaServer {
         format!("{}/{gen}", self.remote_prefix)
     }
 
+    pub fn remote_cache(&self) -> Arc<RemoteMediaCache> {
+        self.remote_cache.clone()
+    }
+
     pub fn set_remote_upstream(&self, upstream: Option<RemoteUpstream>) {
         self.remote_gen.fetch_add(1, Ordering::SeqCst);
+        if upstream.is_none() {
+            self.remote_cache.clear_all();
+        } else {
+            self.remote_cache.pause_prefetch();
+        }
         *mlock(&self.remote) = upstream;
     }
 
@@ -158,7 +165,7 @@ fn handle_conn(
     allowed: &Arc<Mutex<Vec<PathBuf>>>,
     remote: &Arc<Mutex<Option<RemoteUpstream>>>,
     remote_gen: &Arc<AtomicU64>,
-    agent: &ureq::Agent,
+    remote_cache: &Arc<RemoteMediaCache>,
 ) {
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
@@ -257,7 +264,11 @@ fn handle_conn(
                 }
                 continue;
             };
-            if proxy_remote(&mut writer, agent, &upstream, method, rest, query, range_hdr.as_deref(), conn_hdr).is_err() || !keep_alive {
+            if remote_cache
+                .serve_remote(&mut writer, &upstream, method, rest, query, range_hdr.as_deref(), conn_hdr)
+                .is_err()
+                || !keep_alive
+            {
                 return;
             }
             continue;
@@ -289,70 +300,6 @@ fn handle_conn(
             return;
         }
     }
-}
-
-fn proxy_remote(
-    w: &mut TcpStream,
-    agent: &ureq::Agent,
-    upstream: &RemoteUpstream,
-    method: &str,
-    rest: &str,
-    query: Option<&str>,
-    range_hdr: Option<&str>,
-    conn: &str,
-) -> std::io::Result<()> {
-    let base = upstream.base_url.trim_end_matches('/');
-    let url = match query {
-        Some(q) if !q.is_empty() => format!("{base}/v1/media/{rest}?{q}"),
-        _ => format!("{base}/v1/media/{rest}"),
-    };
-    let mut req = if method == "HEAD" { agent.head(&url) } else { agent.get(&url) };
-    req = req.set("Authorization", &format!("Bearer {}", upstream.token));
-    if let Some(r) = range_hdr {
-        req = req.set("Range", r);
-    }
-    let resp = match req.call() {
-        Ok(r) => r,
-        Err(ureq::Error::Status(_, r)) => r,
-        Err(_) => return write_empty(w, "502 Bad Gateway", conn),
-    };
-    let status = resp.status();
-    let status_text = resp.status_text();
-    let ctype = resp.header("Content-Type").unwrap_or("application/octet-stream");
-    let cc = resp.header("Cache-Control").unwrap_or("no-cache");
-    let content_range = resp.header("Content-Range").map(str::to_string);
-    let content_len: Option<u64> = resp.header("Content-Length").and_then(|v| v.parse().ok());
-
-    let mut hdr = format!(
-        "HTTP/1.1 {status} {status_text}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges\r\nAccept-Ranges: bytes\r\nContent-Type: {ctype}\r\nCache-Control: {cc}\r\n"
-    );
-    if let Some(cr) = &content_range {
-        hdr.push_str(&format!("Content-Range: {cr}\r\n"));
-    }
-    if let Some(len) = content_len {
-        hdr.push_str(&format!("Content-Length: {len}\r\nConnection: {conn}\r\n\r\n"));
-        w.write_all(hdr.as_bytes())?;
-        if method == "HEAD" || len == 0 {
-            return Ok(());
-        }
-        let mut reader = resp.into_reader();
-        return copy_body(&mut reader, w, len);
-    }
-    // Upstream omitted Content-Length: stream until EOF and close this loopback connection.
-    hdr.push_str("Connection: close\r\n\r\n");
-    w.write_all(hdr.as_bytes())?;
-    if method != "HEAD" {
-        let mut reader = resp.into_reader();
-        let mut buf = [0u8; STREAM_BUF_BYTES];
-        loop {
-            let n = reader.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            w.write_all(&buf[..n])?;
-        }
-    }
-    Err(std::io::ErrorKind::ConnectionReset.into())
 }
 
 pub fn write_empty(w: &mut TcpStream, status: &str, conn: &str) -> std::io::Result<()> {
@@ -472,10 +419,12 @@ mod tests {
         let seen_auth = Arc::new(Mutex::new(String::new()));
         let seen_auth_bg = seen_auth.clone();
         std::thread::spawn(move || {
-            if let Ok((mut s, _)) = upstream_listener.accept() {
+            for _ in 0..4 {
+                let Ok((mut s, _)) = upstream_listener.accept() else { break };
                 let mut r = BufReader::new(s.try_clone().unwrap());
                 let mut line = String::new();
                 let _ = r.read_line(&mut line);
+                let is_head = line.starts_with("HEAD ");
                 loop {
                     let mut h = String::new();
                     if r.read_line(&mut h).unwrap_or(0) == 0 || h.trim().is_empty() {
@@ -487,9 +436,15 @@ mod tests {
                         }
                     }
                 }
-                let _ = s.write_all(
-                    b"HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nContent-Range: bytes 2-5/10\r\nContent-Length: 4\r\nConnection: close\r\n\r\n2345",
-                );
+                if is_head {
+                    let _ = s.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: 10\r\nConnection: close\r\n\r\n",
+                    );
+                } else {
+                    let _ = s.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789",
+                    );
+                }
             }
         });
 

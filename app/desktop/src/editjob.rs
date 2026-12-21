@@ -639,10 +639,20 @@ impl EditJobs {
         self.media_http.as_ref().map(|s| s.remote_base_url().to_string())
     }
 
+    pub fn remote_media_cache(&self) -> Option<Arc<crate::mediacache::RemoteMediaCache>> {
+        self.media_http.as_ref().map(|s| s.remote_cache())
+    }
+
     pub fn set_remote_media_upstream(&self, upstream: Option<RemoteUpstream>) {
         if let Some(s) = &self.media_http {
             s.set_remote_upstream(upstream);
         }
+    }
+
+    /// Pre-allows the projects root and shared editor assets at startup so remote clients
+    /// don't hit 403s on in-flight media requests right after a host restart.
+    pub fn allow_default_roots(&self, projects_root: &Path) {
+        self.ensure_allowed(projects_root);
     }
 
     pub fn ensure_allowed(&self, folder: &Path) {
