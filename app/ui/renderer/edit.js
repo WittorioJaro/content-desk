@@ -2052,7 +2052,9 @@ function drawGfx() {
     stageH = E.stage.clientHeight;
     stageLayoutDirty = false;
   }
-  const w = Math.round(stageW * dpr), hh = Math.round(stageH * dpr);
+  // Keep the backing buffer an exact 16:9 multiple so 1080 * (w / 1920) === hh with zero bottom-edge gap.
+  const u = stageW > 0 ? Math.max(1, Math.round((stageW * dpr) / 16)) : 0;
+  const w = u * 16, hh = u * 9;
   const ctxs = {};
   for (const [layer, cv] of [['full', E.gfxFull], ['over', E.gfxOver]]) {
     if (cv.width !== w || cv.height !== hh) { cv.width = w; cv.height = hh; }
