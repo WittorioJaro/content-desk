@@ -81,12 +81,13 @@
     edit: {
       open: (id) => invoke('edit_open', { id }),
       state: (id) => invoke('edit_state', { id }),
-      save: (id, edit, baseRev) => invoke('edit_save', { id, edit, baseRev }),
+      save: (id, edit, baseRev, expectedRemote = null) => invoke('edit_save', { id, edit, baseRev, expectedRemote }),
       start: (id, brief, resume = false, model = null, quick = false, provider = null, effort = null) => invoke('edit_start', { id, brief, resume, quick, model, provider, effort }),
       resume: (id, message = null, model = null, effort = null) => invoke('edit_resume', { id, message, model, effort }),
-      cancel: () => invoke('edit_cancel'),
+      cancel: (id = null) => invoke('edit_cancel', { id }),
       run: (id, args, tag) => invoke('edit_run', { id, args, tag }),
-      cancelRun: (tag) => invoke('edit_run_cancel', { tag }),
+      cancelRun: (tag, id = null) => invoke('edit_run_cancel', { tag, id }),
+      downloadExport: (path) => invoke('edit_download_export', { path }),
       revealPath: (path) => invoke('reveal_path', { path }),
       /** A line in the app log (playback stalls and the like). Never throws. */
       log: (line) => { try { invoke('ui_log', { line: String(line) }).catch(() => {}); } catch {} },
@@ -97,6 +98,14 @@
       onJob: on('edit:job'),
       onLog: on('edit:log'),
       onRun: on('edit:run'),
+      onResync: on('edit:resync'),
+    },
+    remoteEdit: {
+      status: () => invoke('remote_edit_status'),
+      setHost: ({ enabled, port = null, rotateToken = false, allowLan = null }) => invoke('remote_edit_set_host', { enabled: !!enabled, port, rotateToken: !!rotateToken, allowLan }),
+      setClient: ({ enabled, url = '', token = '' }) => invoke('remote_edit_set_client', { enabled: !!enabled, url: String(url), token: String(token) }),
+      test: ({ url = '', token = '' }) => invoke('remote_edit_test', { url: String(url), token: String(token) }),
+      onStatus: on('desk:remote-edit'),
     },
   };
 

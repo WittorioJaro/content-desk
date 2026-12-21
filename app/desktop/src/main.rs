@@ -15,6 +15,7 @@ mod harness;
 mod macos;
 mod mediaserver;
 mod recorder;
+mod remote_edit;
 
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -66,6 +67,7 @@ pub struct Core {
     projects: Mutex<Projects>,
     recorder: Arc<Recorder>,
     edit: Arc<EditJobs>,
+    remote_edit: Mutex<Option<Arc<remote_edit::RemoteEditManager>>>,
     quit_warned: AtomicBool,
     touched: Mutex<HashMap<String, u64>>,
 }
@@ -754,7 +756,145 @@ fn project_info(core: State<'_, C>, id: String) -> Value {
     json!({ "folder": p.folder(&id), "root": p.root() })
 }
 
-// ---- The Edit step (editjob.rs) ----------------------------------------------------------------------------
+// ---- The Edit step (editjob.rs & remote_edit.rs) -----------------------------------------------------------
+
+struct RemoteBackend {
+    core: C,
+    last_miss_sync: Mutex<Option<std::time::Instant>>,
+}
+
+impl RemoteBackend {
+    fn new(core: C) -> Self {
+        Self { core, last_miss_sync: Mutex::new(None) }
+    }
+
+    fn resolve_folder(&self, id: &str) -> Result<PathBuf, String> {
+        match self.core.project_folder(id) {
+            Ok(f) => Ok(f),
+            Err(e) if e == "No such project" => {
+                // Rate-limited sync fallback so an unknown ID cannot trigger repeated syncs.
+                let should_sync = {
+                    let can_sync = {
+                        let d = lock(&self.core.shared);
+                        d.ws.writable() && d.ws.sync_enabled()
+                    };
+                    if !can_sync {
+                        false
+                    } else {
+                        let mut last = mlock(&self.last_miss_sync);
+                        if last.map_or(true, |t| t.elapsed() >= Duration::from_secs(15)) {
+                            *last = Some(std::time::Instant::now());
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                };
+                if should_sync {
+                    tauri::async_runtime::block_on(self.core.sync_now());
+                    self.core.project_folder(id)
+                } else {
+                    Err(e)
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl remote_edit::RemoteEditBackend for RemoteBackend {
+    fn host_name(&self) -> String {
+        remote_edit::local_hostname()
+    }
+    fn is_running(&self) -> bool {
+        self.core.edit.running().is_some()
+    }
+    fn open(&self, id: &str) -> Value {
+        match self.resolve_folder(id) {
+            Ok(f) => json!({ "ok": true, "state": self.core.edit.open(&f) }),
+            Err(e) => json!({ "ok": false, "error": e }),
+        }
+    }
+    fn state(&self, id: &str) -> Value {
+        match self.resolve_folder(id) {
+            Ok(f) => {
+                self.core.edit.ensure_allowed(&f);
+                self.core.edit.ensure_watched(&f);
+                json!({ "ok": true, "state": self.core.edit.state(&f) })
+            }
+            Err(e) => json!({ "ok": false, "error": e }),
+        }
+    }
+    fn save(&self, id: &str, edit: Value, base_rev: i64) -> Value {
+        match self.resolve_folder(id) {
+            Ok(f) => self.core.edit.save(&f, edit, base_rev),
+            Err(e) => json!({ "ok": false, "error": e }),
+        }
+    }
+    fn start(
+        &self,
+        id: &str,
+        brief: &str,
+        resume: bool,
+        quick: bool,
+        model: Option<String>,
+        provider: editjob::Provider,
+        effort: Option<String>,
+    ) -> Value {
+        let r = self
+            .resolve_folder(id)
+            .and_then(|f| self.core.edit.start(&f, brief, resume, quick, model, provider, effort).map(|_| f));
+        match r {
+            Ok(f) => json!({ "ok": true, "state": self.core.edit.state(&f) }),
+            Err(e) => json!({ "ok": false, "error": e }),
+        }
+    }
+    fn resume(&self, id: &str, message: Option<String>, model: Option<String>, effort: Option<String>) -> Value {
+        let r = self
+            .resolve_folder(id)
+            .and_then(|f| self.core.edit.resume(&f, message, model, effort).map(|_| f));
+        match r {
+            Ok(f) => json!({ "ok": true, "state": self.core.edit.state(&f) }),
+            Err(e) => json!({ "ok": false, "error": e }),
+        }
+    }
+    fn cancel(&self, id: Option<&str>) -> bool {
+        let folder = id.and_then(|pid| self.resolve_folder(pid).ok());
+        if id.is_some() && folder.is_none() {
+            return false;
+        }
+        self.core.edit.cancel_for(folder.as_deref())
+    }
+    fn run(&self, id: &str, args: Vec<String>, tag: String) -> Value {
+        match self.resolve_folder(id) {
+            Ok(f) => tauri::async_runtime::block_on(self.core.edit.run(&f, args, tag)),
+            Err(e) => json!({ "ok": false, "error": e }),
+        }
+    }
+    fn cancel_run(&self, id: Option<&str>, tag: &str) -> bool {
+        let folder = id.and_then(|pid| self.resolve_folder(pid).ok());
+        if id.is_some() && folder.is_none() {
+            return false;
+        }
+        self.core.edit.cancel_run_for(folder.as_deref(), tag)
+    }
+    fn allowed_roots(&self) -> Arc<Mutex<Vec<PathBuf>>> {
+        self.core.edit.allowed_roots()
+    }
+    fn subscribe(&self) -> tokio::sync::broadcast::Receiver<(String, Value)> {
+        self.core.edit.subscribe()
+    }
+}
+
+impl Core {
+    fn remote_mgr(&self) -> Option<Arc<remote_edit::RemoteEditManager>> {
+        mlock(&self.remote_edit).clone()
+    }
+
+    fn remote_client(&self) -> Option<Arc<remote_edit::RemoteClient>> {
+        self.remote_mgr().and_then(|m| m.active_client())
+    }
+}
 
 fn edit_folder(core: &C, id: &str) -> Result<PathBuf, String> {
     core.project_folder(id)
@@ -762,71 +902,191 @@ fn edit_folder(core: &C, id: &str) -> Result<PathBuf, String> {
 
 /// Opens the Edit step on a project: its timeline, the agent job, the brief, takes and exports.
 #[tauri::command]
-fn edit_open(core: State<'_, C>, id: String) -> Value {
+async fn edit_open(core: State<'_, C>, id: String) -> Result<Value, String> {
     let core = core.inner().clone();
-    match edit_folder(&core, &id) {
+    if let Some(client) = core.remote_client() {
+        let media_base = core.edit.remote_media_base();
+        return tauri::async_runtime::spawn_blocking(move || client.open(&id, media_base.as_deref()))
+            .await
+            .map_err(|e| e.to_string());
+    }
+    Ok(match edit_folder(&core, &id) {
         Ok(f) => json!({ "ok": true, "state": core.edit.open(&f) }),
         Err(e) => json!({ "ok": false, "error": e }),
-    }
+    })
 }
 
 #[tauri::command]
-fn edit_state(core: State<'_, C>, id: String) -> Value {
+async fn edit_state(core: State<'_, C>, id: String) -> Result<Value, String> {
     let core = core.inner().clone();
-    match edit_folder(&core, &id) {
+    if let Some(client) = core.remote_client() {
+        let media_base = core.edit.remote_media_base();
+        return tauri::async_runtime::spawn_blocking(move || client.state(&id, media_base.as_deref()))
+            .await
+            .map_err(|e| e.to_string());
+    }
+    Ok(match edit_folder(&core, &id) {
         Ok(f) => json!({ "ok": true, "state": core.edit.state(&f) }),
         Err(e) => json!({ "ok": false, "error": e }),
-    }
+    })
 }
 
 /// Saves the window's adjusted timeline; refused (with the current one) if it changed since `base_rev`.
+/// `expected_remote` guards against a save landing on the wrong Mac during a Local <-> Remote switch.
 #[tauri::command]
-fn edit_save(core: State<'_, C>, id: String, edit: Value, base_rev: i64) -> Value {
+async fn edit_save(core: State<'_, C>, id: String, edit: Value, base_rev: i64, expected_remote: Option<String>) -> Result<Value, String> {
     let core = core.inner().clone();
-    match edit_folder(&core, &id) {
+    let active = core.remote_client();
+    let active_url = active.as_ref().map(|c| c.base_url().to_string());
+    if let Some(expected) = expected_remote {
+        let want = if expected.is_empty() { None } else { Some(expected) };
+        if want != active_url {
+            return Ok(json!({ "ok": false, "error": "Editing host changed; save cancelled." }));
+        }
+    }
+    if let Some(client) = active {
+        return tauri::async_runtime::spawn_blocking(move || client.save(&id, edit, base_rev))
+            .await
+            .map_err(|e| e.to_string());
+    }
+    Ok(match edit_folder(&core, &id) {
         Ok(f) => core.edit.save(&f, edit, base_rev),
         Err(e) => json!({ "ok": false, "error": e }),
-    }
+    })
 }
 
 /// Starts the editing agent with this brief (`resume`: a revision of the last edit).
 #[tauri::command]
-fn edit_start(core: State<'_, C>, id: String, brief: String, resume: bool, quick: Option<bool>, model: Option<String>, provider: Option<editjob::Provider>, effort: Option<String>) -> Value {
+async fn edit_start(core: State<'_, C>, id: String, brief: String, resume: bool, quick: Option<bool>, model: Option<String>, provider: Option<editjob::Provider>, effort: Option<String>) -> Result<Value, String> {
     let core = core.inner().clone();
+    if let Some(client) = core.remote_client() {
+        let media_base = core.edit.remote_media_base();
+        let quick = quick.unwrap_or(false);
+        let provider = provider.unwrap_or_default();
+        return tauri::async_runtime::spawn_blocking(move || client.start(&id, &brief, resume, quick, model, provider, effort, media_base.as_deref()))
+            .await
+            .map_err(|e| e.to_string());
+    }
     let r = edit_folder(&core, &id).and_then(|f| core.edit.start(&f, &brief, resume, quick.unwrap_or(false), model, provider.unwrap_or_default(), effort).map(|_| f));
-    match r {
+    Ok(match r {
         Ok(f) => json!({ "ok": true, "state": core.edit.state(&f) }),
         Err(e) => json!({ "ok": false, "error": e }),
-    }
+    })
 }
 
 /// Resumes an interrupted editing session (`Edit/session.json`), keeping the timeline and log intact.
 #[tauri::command]
-fn edit_resume(core: State<'_, C>, id: String, message: Option<String>, model: Option<String>, effort: Option<String>) -> Value {
+async fn edit_resume(core: State<'_, C>, id: String, message: Option<String>, model: Option<String>, effort: Option<String>) -> Result<Value, String> {
     let core = core.inner().clone();
+    if let Some(client) = core.remote_client() {
+        let media_base = core.edit.remote_media_base();
+        return tauri::async_runtime::spawn_blocking(move || client.resume(&id, message, model, effort, media_base.as_deref()))
+            .await
+            .map_err(|e| e.to_string());
+    }
     let r = edit_folder(&core, &id).and_then(|f| core.edit.resume(&f, message, model, effort).map(|_| f));
-    match r {
+    Ok(match r {
         Ok(f) => json!({ "ok": true, "state": core.edit.state(&f) }),
         Err(e) => json!({ "ok": false, "error": e }),
-    }
+    })
 }
 
 #[tauri::command]
-fn edit_cancel(core: State<'_, C>) -> bool {
-    core.edit.cancel()
+async fn edit_cancel(core: State<'_, C>, id: Option<String>) -> Result<bool, String> {
+    let core = core.inner().clone();
+    if let Some(client) = core.remote_client() {
+        return tauri::async_runtime::spawn_blocking(move || client.cancel(id.as_deref()))
+            .await
+            .map_err(|e| e.to_string());
+    }
+    let folder = id.as_deref().and_then(|pid| edit_folder(&core, pid).ok());
+    Ok(core.edit.cancel_for(folder.as_deref()))
 }
 
 /// Runs one `cdedit` command for the project (re-render a graphic, export…); output streams as `edit:run`.
 #[tauri::command]
 async fn edit_run(core: State<'_, C>, id: String, args: Vec<String>, tag: String) -> Result<Value, String> {
     let core = core.inner().clone();
-    let f = edit_folder(&core, &id)?;
+    if let Some(client) = core.remote_client() {
+        return Ok(match tauri::async_runtime::spawn_blocking(move || client.run(&id, args, tag)).await {
+            Ok(v) => v,
+            Err(e) => json!({ "ok": false, "error": e.to_string() }),
+        });
+    }
+    let f = match edit_folder(&core, &id) {
+        Ok(f) => f,
+        Err(e) => return Ok(json!({ "ok": false, "error": e })),
+    };
     Ok(core.edit.run(&f, args, tag).await)
 }
 
 #[tauri::command]
-fn edit_run_cancel(core: State<'_, C>, tag: String) -> bool {
-    core.edit.cancel_run(&tag)
+async fn edit_run_cancel(core: State<'_, C>, tag: String, id: Option<String>) -> Result<bool, String> {
+    let core = core.inner().clone();
+    if let Some(client) = core.remote_client() {
+        return tauri::async_runtime::spawn_blocking(move || client.cancel_run(id.as_deref(), &tag))
+            .await
+            .map_err(|e| e.to_string());
+    }
+    let folder = id.as_deref().and_then(|pid| edit_folder(&core, pid).ok());
+    Ok(core.edit.cancel_run_for(folder.as_deref(), &tag))
+}
+
+#[tauri::command]
+async fn edit_download_export(core: State<'_, C>, path: String) -> Result<Value, String> {
+    let core = core.inner().clone();
+    let Some(client) = core.remote_client() else {
+        return Ok(json!({ "ok": false, "error": "Not connected to a remote Mac." }));
+    };
+    let downloads = store::home().join("Downloads");
+    let res = tauri::async_runtime::spawn_blocking(move || client.download_export(&path, &downloads))
+        .await
+        .map_err(|e| e.to_string())?;
+    match res {
+        Ok(saved) => {
+            let _ = std::process::Command::new("/usr/bin/open").arg("-R").arg(&saved).spawn();
+            Ok(json!({ "ok": true, "path": saved }))
+        }
+        Err(e) => Ok(json!({ "ok": false, "error": e })),
+    }
+}
+
+#[tauri::command]
+fn remote_edit_status(core: State<'_, C>) -> Value {
+    core.remote_mgr()
+        .map(|m| m.status())
+        .unwrap_or_else(|| json!({ "host": { "enabled": false }, "client": { "enabled": false, "status": "off" } }))
+}
+
+#[tauri::command]
+async fn remote_edit_set_host(core: State<'_, C>, enabled: bool, port: Option<u16>, rotate_token: Option<bool>, allow_lan: Option<bool>) -> Result<Value, String> {
+    let Some(mgr) = core.remote_mgr() else {
+        return Ok(json!({ "ok": false, "error": "Remote Edit is not initialized." }));
+    };
+    let rotate = rotate_token.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || mgr.set_host(enabled, port, rotate, allow_lan))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn remote_edit_set_client(core: State<'_, C>, enabled: bool, url: String, token: String) -> Result<Value, String> {
+    let Some(mgr) = core.remote_mgr() else {
+        return Ok(json!({ "ok": false, "error": "Remote Edit is not initialized." }));
+    };
+    tauri::async_runtime::spawn_blocking(move || mgr.set_client(enabled, &url, &token))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn remote_edit_test(core: State<'_, C>, url: String, token: String) -> Result<Value, String> {
+    let Some(mgr) = core.remote_mgr() else {
+        return Ok(json!({ "ok": false, "error": "Remote Edit is not initialized." }));
+    };
+    tauri::async_runtime::spawn_blocking(move || mgr.test_connection(&url, &token))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// A line from the window for the app log (~/Library/Logs/Content Desk/app.log): playback stalls and the like,
@@ -1262,7 +1522,9 @@ fn main() {
             app_update, init, op, check_inbox, open_link, set_sync, sync_now, export_cover, reveal, select_cover, cover_settings, consider_covers, suggest_covers,
             cover_image, read_image, save_image, pick_images, clipboard_write, clipboard_image, drag_prepare, start_drag,
             rec_open, rec_close, rec_send, rec_snapshot, reveal_project, project_info,
-            open_gallery, edit_open, edit_state, edit_save, edit_start, edit_resume, edit_cancel, edit_run, edit_run_cancel, reveal_path, ui_log,
+            open_gallery, edit_open, edit_state, edit_save, edit_start, edit_resume, edit_cancel, edit_run, edit_run_cancel, edit_download_export,
+            remote_edit_status, remote_edit_set_host, remote_edit_set_client, remote_edit_test,
+            reveal_path, ui_log,
             harness::harness_report
         ])
         // The system serif, for the page's @font-face (the window can't read file: URLs).
@@ -1373,9 +1635,25 @@ fn main() {
                 projects: Mutex::new(Projects::load(&data_root)),
                 recorder: Recorder::new(handle.clone()),
                 edit: EditJobs::new(handle.clone(), data_root.clone()),
+                remote_edit: Mutex::new(None),
                 quit_warned: AtomicBool::new(false),
                 touched: Mutex::new(HashMap::new()),
             });
+            {
+                let app_emit = handle.clone();
+                let edit_for_media = core.edit.clone();
+                let mgr = remote_edit::RemoteEditManager::start(
+                    data_root.clone(),
+                    Arc::new(RemoteBackend::new(core.clone())),
+                    Arc::new(move |ev, val| {
+                        let _ = app_emit.emit(ev, val);
+                    }),
+                    Arc::new(move |up| {
+                        edit_for_media.set_remote_media_upstream(up);
+                    }),
+                );
+                *mlock(&core.remote_edit) = Some(mgr);
+            }
             app.manage(core.clone());
 
             // Saver: coalesces keystrokes into one write after a short quiet period.
@@ -1449,6 +1727,9 @@ fn main() {
             core.flush_now();
             core.recorder.shutdown();
             core.edit.shutdown();
+            if let Some(mgr) = mlock(&core.remote_edit).take() {
+                mgr.shutdown();
+            }
             let bridge = mlock(&core.bridge).take();
             if let Some(b) = bridge {
                 b.close();

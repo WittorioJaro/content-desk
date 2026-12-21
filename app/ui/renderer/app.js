@@ -1464,6 +1464,140 @@ $('#sync-on').addEventListener('click', async () => {
 $('#sync-off').addEventListener('click', async () => { const r = await desk.setSync({ serverURL: el.syncUrl.value, enabled: false }); if (r.ok) renderSync(r.sync); });
 $('#sync-now').addEventListener('click', async () => renderSync(await desk.syncNow()));
 
+// ---------- Remote Edit ----------
+let remoteEditState = null;
+function suggestedRemoteUrl() {
+  const s = snap?.sync?.config?.serverURL || '';
+  if (!s) return 'http://my-mac:8767';
+  try {
+    const u = new URL(s);
+    return `${u.protocol}//${u.hostname}:8767`;
+  } catch { return 'http://my-mac:8767'; }
+}
+function renderRemoteEdit(st, { fillInputs = false } = {}) {
+  if (!st) return;
+  remoteEditState = st;
+  const c = st.client || {};
+  const h = st.host || {};
+  const dot = $('#re-dot');
+  const msg = $('#re-msg');
+  if (dot) dot.className = `sync-dot ${c.status || 'off'}`;
+  if (msg) msg.textContent = c.message || (c.enabled ? 'Connected' : 'Editing locally on this Mac');
+  const urlEl = $('#re-url');
+  const tokEl = $('#re-token');
+  if (urlEl) {
+    urlEl.placeholder = `${suggestedRemoteUrl()} or paste pairing link`;
+    if (fillInputs || (!document.activeElement || document.activeElement !== urlEl)) {
+      if (fillInputs) urlEl.value = c.url || '';
+    }
+  }
+  if (tokEl) {
+    tokEl.placeholder = c.hasToken ? 'Saved token (leave blank to keep)' : 'Access token';
+    if (fillInputs) tokEl.value = '';
+  }
+  const offBtn = $('#re-off');
+  const onBtn = $('#re-on');
+  if (offBtn) offBtn.hidden = !c.enabled;
+  if (onBtn) onBtn.textContent = c.enabled ? 'Save' : 'Connect';
+
+  const hostToggle = $('#re-host-toggle');
+  const hostPort = $('#re-host-port');
+  const hostLan = $('#re-host-lan');
+  const hostMsg = $('#re-host-msg');
+  const hostPair = $('#re-host-pair');
+  const pairIn = $('#re-pairing');
+  if (hostToggle) hostToggle.checked = !!h.enabled;
+  if (hostLan) hostLan.checked = !!h.allowLan;
+  if (hostPort && (fillInputs || document.activeElement !== hostPort)) hostPort.value = String(h.port || 8767);
+  if (hostMsg) {
+    if (h.error) hostMsg.textContent = `Error: ${h.error}`;
+    else if (h.listening) hostMsg.textContent = `Listening on ${h.url} (${h.allowLan ? 'Tailscale & LAN' : 'Tailscale only'})`;
+    else hostMsg.textContent = 'Off · Tailscale only by default';
+  }
+  if (hostPair) hostPair.hidden = !h.enabled || !h.pairing;
+  if (pairIn) pairIn.value = h.pairing || '';
+}
+$('#re-url')?.addEventListener('input', () => {
+  const raw = $('#re-url').value;
+  const hash = raw.indexOf('#');
+  if (hash > 0) {
+    const base = raw.slice(0, hash).trim();
+    const tok = raw.slice(hash + 1).trim();
+    if (tok) {
+      $('#re-url').value = base;
+      $('#re-token').value = tok;
+    }
+  }
+});
+$('#re-test')?.addEventListener('click', async () => {
+  const btn = $('#re-test');
+  btn.disabled = true;
+  $('#re-dot').className = 'sync-dot syncing';
+  $('#re-msg').textContent = 'Testing connection…';
+  try {
+    const r = await desk.remoteEdit.test({ url: $('#re-url').value, token: $('#re-token').value });
+    if (r.ok) {
+      $('#re-dot').className = 'sync-dot ok';
+      $('#re-msg').textContent = `Reachable: ${r.host} (Content Desk ${r.version || ''})`.trim();
+    } else {
+      $('#re-dot').className = 'sync-dot error';
+      $('#re-msg').textContent = r.error || 'Could not connect';
+    }
+  } finally { btn.disabled = false; }
+});
+$('#re-on')?.addEventListener('click', async () => {
+  const btn = $('#re-on');
+  btn.disabled = true;
+  $('#re-dot').className = 'sync-dot syncing';
+  $('#re-msg').textContent = 'Connecting…';
+  try {
+    const r = await desk.remoteEdit.setClient({ enabled: true, url: $('#re-url').value, token: $('#re-token').value });
+    if (!r.ok) {
+      $('#re-dot').className = 'sync-dot error';
+      $('#re-msg').textContent = r.error || 'Could not connect';
+    } else {
+      renderRemoteEdit(r.remote, { fillInputs: true });
+      toast(`Connected to ${r.health?.host || 'remote Mac'}`);
+    }
+  } finally { btn.disabled = false; }
+});
+$('#re-off')?.addEventListener('click', async () => {
+  const r = await desk.remoteEdit.setClient({ enabled: false });
+  if (r.ok) {
+    renderRemoteEdit(r.remote, { fillInputs: true });
+    toast('Switched back to local editing');
+  }
+});
+async function applyHostChange({ rotateToken = false } = {}) {
+  const enabled = $('#re-host-toggle').checked;
+  const allowLan = !!$('#re-host-lan')?.checked;
+  const rawPort = Number($('#re-host-port').value);
+  if (!Number.isInteger(rawPort) || rawPort < 1024 || rawPort > 65535) {
+    toast('Choose a port between 1024 and 65535.', 'error');
+    if (remoteEditState) renderRemoteEdit(remoteEditState, { fillInputs: true });
+    return;
+  }
+  try {
+    const r = await desk.remoteEdit.setHost({ enabled, port: rawPort, rotateToken, allowLan });
+    if (r.remote) renderRemoteEdit(r.remote, { fillInputs: true });
+    if (!r.ok) toast(r.error || 'Could not update Remote Edit host', 'error');
+    else if (rotateToken) toast('Access token rotated');
+  } catch (e) {
+    toast(e?.message || String(e), 'error');
+    desk.remoteEdit.status().then((st) => renderRemoteEdit(st, { fillInputs: true })).catch(() => {});
+  }
+}
+$('#re-host-toggle')?.addEventListener('change', () => applyHostChange());
+$('#re-host-lan')?.addEventListener('change', () => applyHostChange());
+$('#re-host-port')?.addEventListener('change', () => { if ($('#re-host-toggle').checked) applyHostChange(); });
+$('#re-rotate')?.addEventListener('click', () => applyHostChange({ rotateToken: true }));
+$('#re-copy')?.addEventListener('click', async () => {
+  const val = $('#re-pairing').value;
+  if (!val) return;
+  await desk.copy({ text: val });
+  toast('Pairing link copied');
+});
+
 // ---------- Steps: 1 Write · 2 Record · 3 Edit ----------
 // Every piece is a project that moves through three steps. Write is the desk (article, script, covers);
 // Record is the camera and mic (record.js); Edit & export is the editing agent and a small editor (edit.js).
@@ -1585,6 +1719,7 @@ function openOverlay(id) {
   if (id === 'sync') {
     el.syncUrl.value = snap.sync.config.serverURL || 'http://my-mac:8765';
     renderSync(snap.sync);
+    desk.remoteEdit.status().then((st) => renderRemoteEdit(st, { fillInputs: true })).catch(() => {});
     setTimeout(() => el.syncUrl.focus(), 50);
   }
 }
@@ -1732,6 +1867,7 @@ desk.onFocus(({ id, mode } = {}) => {
   else if (mode && mode !== currentMode) setMode(mode);
 });
 desk.onSync((s) => renderSync(s));
+desk.remoteEdit.onStatus((st) => renderRemoteEdit(st));
 desk.onToast((t) => toast(t.text, t.kind));
 desk.onInbox((r) => {
   if (r.added) {
@@ -1768,6 +1904,7 @@ async function boot() {
   updateMomentum({ initial: true });
   renderSparks();
   renderSync(snap.sync);
+  desk.remoteEdit.status().then((st) => renderRemoteEdit(st, { fillInputs: true })).catch(() => {});
   coversState = snap.covers;
   $('#btn-covers').classList.toggle('drawing', !!coversState.running);
   renderHero();
