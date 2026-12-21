@@ -9,6 +9,8 @@
 let core = null;          // the api module
 let initP = null;
 let failed = null;
+let gen = 0;
+const loadedFonts = [];
 const scenes = new Map(); // key -> { mod, cfg, dir, fields, defaults, setupKey, setupP, boxes: Map }
 const apis = new Map();
 
@@ -25,8 +27,11 @@ async function importText(src) {
 /** Loads the api and the fonts once. `media(abs)` makes a cdmedia URL; `tk` is S.toolkit. */
 export function init(media, tk) {
   if (initP) return initP;
+  const myGen = gen;
   initP = (async () => {
-    core = await importText(await text(media(`${tk.editor}/lib/scene/api.mjs`)));
+    const mod = await importText(await text(media(`${tk.editor}/lib/scene/api.mjs`)));
+    if (myGen !== gen) return false;
+    core = mod;
     const faces = [
       ...core.WEIGHTS.map((w) => [`Rubik ${w}`, `Rubik-${w}.ttf`]),
       ...core.ITALICS.map((w) => [`Rubik Italic ${w}`, `Rubik-Italic-${w}.ttf`]),
@@ -36,15 +41,29 @@ export function init(media, tk) {
       try {
         const f = new FontFace(family, `url("${media(`${tk.fonts}/${file}`)}")`);
         await f.load();
-        document.fonts.add(f);
+        if (myGen === gen) {
+          document.fonts.add(f);
+          loadedFonts.push(f);
+        }
       } catch { /* that font isn't made yet: the export makes them on its first render */ }
     }));
-    return true;
-  })().catch((e) => { failed = e; initP = null; throw e; });
+    return myGen === gen;
+  })().catch((e) => { if (myGen === gen) { failed = e; initP = null; } throw e; });
   return initP;
 }
 export const ready = () => !!core;
 export const error = () => failed;
+export function reset() {
+  gen++;
+  core = null;
+  initP = null;
+  failed = null;
+  scenes.clear();
+  apis.clear();
+  while (loadedFonts.length) {
+    try { document.fonts.delete(loadedFonts.pop()); } catch {}
+  }
+}
 export const ANIMS = () => core?.ANIMS || ['default'];
 export const holdTime = (d) => core.holdTime(d);
 

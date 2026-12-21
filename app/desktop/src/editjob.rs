@@ -9,7 +9,7 @@
 //! - watches the Edit folder so the window follows the agent's changes (`edit:file`);
 //! - serves the project's previews to the window's `<video>` elements (`cdmedia://`, with HTTP ranges).
 
-use crate::mediaserver::MediaServer;
+use crate::mediaserver::{MediaServer, RemoteUpstream};
 use crate::mlock;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -21,16 +21,18 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter};
+use tokio::sync::broadcast;
 
 pub struct EditJobs {
     app: AppHandle,
     data_root: PathBuf,
     job: Mutex<Option<Job>>,
-    runs: Mutex<HashMap<String, u32>>,
-    watcher: Mutex<Option<(PathBuf, notify::RecommendedWatcher)>>,
+    runs: Mutex<HashMap<(PathBuf, String), u32>>,
+    watchers: Mutex<HashMap<PathBuf, notify::RecommendedWatcher>>,
     /// Project folders the window may read media from (opened in the Edit step this session).
     allowed: Arc<Mutex<Vec<PathBuf>>>,
     media_http: Option<MediaServer>,
+    events: broadcast::Sender<(String, Value)>,
     seq: AtomicU64,
 }
 
@@ -606,16 +608,63 @@ impl EditJobs {
                 None
             }
         };
+        let (events, _) = broadcast::channel(512);
         Arc::new(EditJobs {
             app,
             data_root,
             job: Mutex::new(None),
             runs: Mutex::new(HashMap::new()),
-            watcher: Mutex::new(None),
+            watchers: Mutex::new(HashMap::new()),
             allowed,
             media_http,
+            events,
             seq: AtomicU64::new(0),
         })
+    }
+
+    fn emit(&self, event: &str, payload: Value) {
+        let _ = self.app.emit(event, payload.clone());
+        let _ = self.events.send((event.to_string(), payload));
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<(String, Value)> {
+        self.events.subscribe()
+    }
+
+    pub fn allowed_roots(&self) -> Arc<Mutex<Vec<PathBuf>>> {
+        self.allowed.clone()
+    }
+
+    pub fn remote_media_base(&self) -> Option<String> {
+        self.media_http.as_ref().map(|s| s.remote_base_url().to_string())
+    }
+
+    pub fn set_remote_media_upstream(&self, upstream: Option<RemoteUpstream>) {
+        if let Some(s) = &self.media_http {
+            s.set_remote_upstream(upstream);
+        }
+    }
+
+    pub fn ensure_allowed(&self, folder: &Path) {
+        // The project, plus what the editor draws graphics with: the scene templates and api, the brand kit
+        // (background, images) and the brand fonts.
+        let mut roots = vec![
+            folder.to_path_buf(),
+            self.brand_kit(),
+            self.data_root.join("editor/fonts"),
+            self.data_root.join("editor/motion/previews"),
+        ];
+        if let Some(ed) = editor_root() {
+            roots.push(ed.join("scenes"));
+            roots.push(ed.join("lib/scene"));
+        }
+        let mut a = mlock(&self.allowed);
+        for r in roots {
+            let c = std::fs::canonicalize(&r).unwrap_or(r);
+            if !a.contains(&c) {
+                a.push(c);
+            }
+        }
     }
 
     pub fn running(&self) -> Option<PathBuf> {
@@ -698,22 +747,7 @@ impl EditJobs {
     pub fn open(self: &Arc<Self>, folder: &Path) -> Value {
         let edit = folder.join("Edit");
         let _ = std::fs::create_dir_all(&edit);
-        {
-            // The project, plus what the editor draws graphics with: the scene templates and api, the brand kit
-            // (background, images) and the brand fonts.
-            let mut roots = vec![folder.to_path_buf(), self.brand_kit(), self.data_root.join("editor/fonts"), self.data_root.join("editor/motion/previews")];
-            if let Some(ed) = editor_root() {
-                roots.push(ed.join("scenes"));
-                roots.push(ed.join("lib/scene"));
-            }
-            let mut a = mlock(&self.allowed);
-            for r in roots {
-                let c = std::fs::canonicalize(&r).unwrap_or(r);
-                if !a.contains(&c) {
-                    a.push(c);
-                }
-            }
-        }
+        self.ensure_allowed(folder);
         self.watch(&edit);
         self.state(folder)
     }
@@ -750,9 +784,17 @@ impl EditJobs {
         })
     }
 
+    pub fn ensure_watched(self: &Arc<Self>, folder: &Path) {
+        let edit = folder.join("Edit");
+        if edit.is_dir() {
+            self.watch(&edit);
+        }
+    }
+
     fn watch(self: &Arc<Self>, dir: &Path) {
         use notify::{RecursiveMode, Watcher};
-        if mlock(&self.watcher).as_ref().map(|(d, _)| d.as_path()) == Some(dir) {
+        let key_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        if mlock(&self.watchers).contains_key(&key_dir) {
             return;
         }
         let me = self.clone();
@@ -771,13 +813,20 @@ impl EditJobs {
                     if mlock(&pending).get(&key) != Some(&n) {
                         return;
                     }
-                    let _ = me.app.emit("edit:file", json!({ "folder": folder, "name": key }));
+                    me.emit("edit:file", json!({ "folder": folder, "name": key }));
                 });
             }
         });
         if let Ok(mut w) = w {
             if w.watch(dir, RecursiveMode::Recursive).is_ok() {
-                *mlock(&self.watcher) = Some((dir.to_path_buf(), w));
+                let mut map = mlock(&self.watchers);
+                // Keep watcher count bounded if many projects are opened over a long session.
+                if map.len() >= 16 {
+                    if let Some(evict) = map.keys().next().cloned() {
+                        map.remove(&evict);
+                    }
+                }
+                map.insert(key_dir, w);
             }
         }
     }
@@ -794,7 +843,7 @@ impl EditJobs {
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(folder.join("Edit/job.log")) {
             let _ = writeln!(f, "{entry}");
         }
-        let _ = self.app.emit("edit:log", json!({ "folder": folder, "entry": entry }));
+        self.emit("edit:log", json!({ "folder": folder, "entry": entry }));
     }
 
     /// Starts the editing agent on a project with this brief. `resume`: continue the last session (revisions).
@@ -991,7 +1040,7 @@ impl EditJobs {
         if let Some(msg) = note {
             self.log(folder, "text", &format!("You: {msg}"));
         }
-        let _ = self.app.emit("edit:job", json!({ "folder": folder, "running": true }));
+        self.emit("edit:job", json!({ "folder": folder, "running": true }));
 
         let err_tail: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         {
@@ -1066,7 +1115,7 @@ impl EditJobs {
                             if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(folder.join("Edit/job.log")) {
                                 let _ = writeln!(f, "{entry}");
                             }
-                            let _ = self.app.emit("edit:log", json!({ "folder": folder, "entry": entry }));
+                            self.emit("edit:log", json!({ "folder": folder, "entry": entry }));
                         }
                         _ => {}
                     }
@@ -1130,12 +1179,21 @@ impl EditJobs {
             let _ = write_atomic(&file, serde_json::to_vec_pretty(&job).unwrap().as_slice());
         }
         self.log(folder, "status", match state { "done" => "Edit ready", "cancelled" => "Stopped", _ => "The edit didn’t finish" });
-        let _ = self.app.emit("edit:job", json!({ "folder": folder, "running": false, "state": state }));
+        self.emit("edit:job", json!({ "folder": folder, "running": false, "state": state }));
     }
 
     pub fn cancel(&self) -> bool {
+        self.cancel_for(None)
+    }
+
+    pub fn cancel_for(&self, folder: Option<&Path>) -> bool {
         let g = mlock(&self.job);
         if let Some(j) = g.as_ref() {
+            if let Some(want) = folder {
+                if j.folder.as_path() != want {
+                    return false;
+                }
+            }
             j.cancelled.store(true, Ordering::SeqCst);
             kill_group(j.pid);
             return true;
@@ -1147,7 +1205,8 @@ impl EditJobs {
 
     /// Runs `cdedit <args>` for a project; stdout lines go to the window as `edit:run` { tag, line }.
     pub async fn run(self: &Arc<Self>, folder: &Path, args: Vec<String>, tag: String) -> Value {
-        if mlock(&self.runs).contains_key(&tag) {
+        let run_key = (folder.to_path_buf(), tag.clone());
+        if mlock(&self.runs).contains_key(&run_key) {
             return json!({ "ok": false, "error": "Already running" });
         }
         let editor = match editor_root() {
@@ -1162,7 +1221,7 @@ impl EditJobs {
         // Make the final duplicate check and registration indivisible. Never publish a placeholder PID.
         let (mut child, stdout, stderr) = {
             let mut runs = mlock(&self.runs);
-            if runs.contains_key(&tag) {
+            if runs.contains_key(&run_key) {
                 return json!({ "ok": false, "error": "Already running" });
             }
             let mut child = match cmd.spawn() {
@@ -1173,14 +1232,14 @@ impl EditJobs {
                 let _ = child.kill();
                 return json!({ "ok": false, "error": "Couldn’t capture cdedit output" });
             };
-            runs.insert(tag.clone(), child.id());
+            runs.insert(run_key.clone(), child.id());
             (child, stdout, stderr)
         };
-        let (app, folder2, tag2) = (self.app.clone(), folder.to_path_buf(), tag.clone());
+        let (me2, folder2, tag2) = (self.clone(), folder.to_path_buf(), tag.clone());
         let out_task = tauri::async_runtime::spawn_blocking(move || {
             let mut tail: VecDeque<String> = VecDeque::with_capacity(61);
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                let _ = app.emit("edit:run", json!({ "folder": folder2, "tag": tag2, "line": line }));
+                me2.emit("edit:run", json!({ "folder": folder2, "tag": tag2, "line": line }));
                 if tail.len() >= 60 {
                     tail.pop_front();
                 }
@@ -1200,7 +1259,7 @@ impl EditJobs {
         });
         let wait_task = tauri::async_runtime::spawn_blocking(move || child.wait().ok().and_then(|s| s.code()));
         let (code, out, err) = tokio::join!(wait_task, out_task, err_task);
-        mlock(&self.runs).remove(&tag);
+        mlock(&self.runs).remove(&run_key);
         match code {
             Ok(code) => {
                 json!({ "ok": code == Some(0), "code": code, "out": out.unwrap_or_default(), "error": err.unwrap_or_default() })
@@ -1209,14 +1268,16 @@ impl EditJobs {
         }
     }
 
-    pub fn cancel_run(&self, tag: &str) -> bool {
-        match mlock(&self.runs).get(tag) {
-            Some(pid) => {
+    pub fn cancel_run_for(&self, folder: Option<&Path>, tag: &str) -> bool {
+        let runs = mlock(&self.runs);
+        let mut killed = false;
+        for ((f, t), pid) in runs.iter() {
+            if t == tag && folder.map_or(true, |want| f.as_path() == want) {
                 kill_group(*pid);
-                true
+                killed = true;
             }
-            None => false,
         }
+        killed
     }
 
     pub fn shutdown(&self) {

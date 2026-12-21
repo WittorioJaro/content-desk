@@ -413,6 +413,8 @@ dependencies = [
  "tauri-plugin-updater",
  "tempfile",
  "tokio",
+ "ureq",
+ "url",
  "urlencoding",
  "wd-core",
 ]

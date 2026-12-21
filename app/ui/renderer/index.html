@@ -278,8 +278,8 @@
     </div>
   </section>
 
-  <section class="overlay" id="overlay-sync" aria-label="Sync">
-    <div class="sheet small">
+  <section class="overlay" id="overlay-sync" aria-label="Sync and Remote Edit">
+    <div class="sheet small sync-sheet">
       <button class="close icon" data-close><svg viewBox="0 0 24 24"><path d="M7 7l10 10M17 7L7 17"/></svg></button>
       <h2>Sync</h2>
       <p class="caption">Keeps this Mac in step with your Content Desk server over Tailscale. Your writing goes nowhere else.</p>
@@ -289,6 +289,43 @@
         <button class="ghost" id="sync-off" hidden>Turn off</button>
         <button class="ghost" id="sync-now" hidden>Sync now</button>
         <button class="primary" id="sync-on">Turn on</button>
+      </div>
+
+      <hr class="sheet-sep">
+
+      <h3 class="re-title">Remote Edit</h3>
+      <p class="caption">Edit timelines and preview proxies stored on another Mac over Tailscale while that Mac runs the editing agent and exports.</p>
+      <div class="re-fields">
+        <input id="re-url" class="field" placeholder="http://my-mac:8767 or paste pairing link" spellcheck="false">
+        <input id="re-token" class="field" type="password" placeholder="Access token" autocomplete="off" spellcheck="false">
+      </div>
+      <div class="sync-status"><span class="sync-dot" id="re-dot"></span><span id="re-msg">Editing locally on this Mac</span></div>
+      <div class="row end">
+        <button class="ghost" id="re-off" hidden>Disconnect</button>
+        <button class="ghost" id="re-test">Test</button>
+        <button class="primary" id="re-on">Connect</button>
+      </div>
+
+      <div class="re-host">
+        <div class="re-host-head">
+          <label class="switch"><input type="checkbox" id="re-host-toggle"><span class="knob"></span></label>
+          <div class="re-host-copy">
+            <b>Share this Mac for remote editing</b>
+            <p class="caption" id="re-host-msg">Off · Tailscale only by default</p>
+          </div>
+          <input id="re-host-port" class="field re-port" type="number" min="1024" max="65535" value="8767" aria-label="Remote edit port" title="Port">
+        </div>
+        <label class="re-lan-opt">
+          <input type="checkbox" id="re-host-lan">
+          <span>Also allow local Wi-Fi / LAN (token travels over plain HTTP)</span>
+        </label>
+        <div id="re-host-pair" class="re-pair" hidden>
+          <input id="re-pairing" class="field re-pair-in" readonly spellcheck="false" aria-label="Pairing link">
+          <div class="row end">
+            <button class="ghost" id="re-rotate">Rotate token</button>
+            <button class="primary" id="re-copy">Copy pairing link</button>
+          </div>
+        </div>
       </div>
     </div>
   </section>

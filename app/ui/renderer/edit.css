@@ -753,3 +753,11 @@ body.step-edit:not(.home):has(.ev-editor.on) .ev-modes { display: flex; }
 .ev-archive .ev-export { font-size: 12px; background: var(--e-2); }
 .ev-archive .archive-send { justify-content: center; }
 .ev-export span[data-resolution]::before { content: attr(data-resolution); color: var(--e-t2); }
+.ev-remote-pill { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px; border-radius: 999px;
+  border: 1px solid var(--e-line); background: var(--e-card); color: var(--e-t1); font-size: 12px; font-weight: 500;
+  cursor: pointer; white-space: nowrap; transition: border-color .15s, background .15s; }
+.ev-remote-pill:hover { border-color: var(--e-line-2); }
+.ev-remote-pill[hidden] { display: none; }
+.ev-remote-pill .ev-rdot { width: 7px; height: 7px; border-radius: 50%; background: #3DBE7A; box-shadow: 0 0 6px rgba(61,190,122,.55); }
+.ev-remote-pill.syncing .ev-rdot { background: #4D9BFF; box-shadow: 0 0 6px rgba(77,155,255,.55); }
+.ev-remote-pill.error .ev-rdot { background: #F2385A; box-shadow: 0 0 6px rgba(242,56,90,.55); }

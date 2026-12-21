@@ -3,19 +3,33 @@
 //! Serving media over `127.0.0.1` instead of Tauri's `cdmedia://` custom URI scheme avoids AppKit main-thread
 //! round trips and 8 MB buffer copies, lets WebKit's network process stream ranges natively over keep-alive TCP,
 //! and exposes `Content-Range` to `fetch()` for the WebCodecs player.
+//!
+//! Also proxies `/r/<token>/<gen>/<encoded-remote-path>` to a configured Remote Edit host (`/v1/media/...`),
+//! so the WebView's strict `127.0.0.1`-only CSP stays intact, bearer credentials never leave Rust, and WebKit's
+//! cache keys are automatically isolated per remote host / reconnect generation.
 
 use crate::mlock;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const STREAM_BUF_BYTES: usize = 64 << 10;
 
+#[derive(Clone, Debug)]
+pub struct RemoteUpstream {
+    pub base_url: String,
+    pub token: String,
+}
+
 pub struct MediaServer {
     base_url: String,
+    remote_prefix: String,
+    remote: Arc<Mutex<Option<RemoteUpstream>>>,
+    remote_gen: Arc<AtomicU64>,
     #[cfg(test)]
     token: String,
 }
@@ -27,19 +41,37 @@ impl MediaServer {
         let port = listener.local_addr()?.port();
         let token = random_token();
         let base_url = format!("http://127.0.0.1:{port}/{token}");
+        let remote_prefix = format!("http://127.0.0.1:{port}/r/{token}");
+        let remote: Arc<Mutex<Option<RemoteUpstream>>> = Arc::new(Mutex::new(None));
+        let remote_gen = Arc::new(AtomicU64::new(1));
+        let agent = Arc::new(
+            ureq::AgentBuilder::new()
+                .timeout_connect(Duration::from_secs(5))
+                .timeout_read(Duration::from_secs(60))
+                .timeout_write(Duration::from_secs(30))
+                .build(),
+        );
         let tok = token.clone();
+        let rem = remote.clone();
+        let rgen = remote_gen.clone();
         std::thread::Builder::new().name("media-http".into()).spawn(move || {
             for conn in listener.incoming() {
                 let Ok(stream) = conn else { continue };
                 let allowed = allowed.clone();
                 let tok = tok.clone();
+                let rem = rem.clone();
+                let rgen = rgen.clone();
+                let agent = agent.clone();
                 let _ = std::thread::Builder::new().name("media-conn".into()).spawn(move || {
-                    handle_conn(stream, &tok, &allowed);
+                    handle_conn(stream, &tok, &allowed, &rem, &rgen, &agent);
                 });
             }
         })?;
         Ok(MediaServer {
             base_url,
+            remote_prefix,
+            remote,
+            remote_gen,
             #[cfg(test)]
             token,
         })
@@ -49,13 +81,23 @@ impl MediaServer {
         &self.base_url
     }
 
+    pub fn remote_base_url(&self) -> String {
+        let gen = self.remote_gen.load(Ordering::SeqCst);
+        format!("{}/{gen}", self.remote_prefix)
+    }
+
+    pub fn set_remote_upstream(&self, upstream: Option<RemoteUpstream>) {
+        self.remote_gen.fetch_add(1, Ordering::SeqCst);
+        *mlock(&self.remote) = upstream;
+    }
+
     #[cfg(test)]
     fn token(&self) -> &str {
         &self.token
     }
 }
 
-fn random_token() -> String {
+pub fn random_token() -> String {
     let mut bytes = [0u8; 16];
     if let Ok(mut f) = File::open("/dev/urandom") {
         let _ = f.read_exact(&mut bytes);
@@ -87,7 +129,7 @@ pub fn content_type(path: &Path) -> &'static str {
     }
 }
 
-fn cache_control(path: &Path) -> &'static str {
+pub fn cache_control(path: &Path) -> &'static str {
     // Proxies, graphics images and fonts are immutable or versioned via ?v=; scripts and JSON change on disk.
     match path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref() {
         Some("mp4") | Some("m4v") | Some("mov") | Some("jpg") | Some("jpeg") | Some("png") | Some("webp") | Some("ttf") | Some("otf") => {
@@ -97,7 +139,27 @@ fn cache_control(path: &Path) -> &'static str {
     }
 }
 
-fn handle_conn(stream: TcpStream, token: &str, allowed: &Arc<Mutex<Vec<PathBuf>>>) {
+fn has_dot_or_unsafe_segment(encoded_rest: &str) -> bool {
+    if encoded_rest.is_empty() {
+        return true;
+    }
+    for seg in encoded_rest.split('/') {
+        let Ok(dec) = urlencoding::decode(seg) else { return true };
+        if dec == "." || dec == ".." || dec.contains('/') || dec.contains('\\') || dec.contains('\0') {
+            return true;
+        }
+    }
+    false
+}
+
+fn handle_conn(
+    stream: TcpStream,
+    token: &str,
+    allowed: &Arc<Mutex<Vec<PathBuf>>>,
+    remote: &Arc<Mutex<Option<RemoteUpstream>>>,
+    remote_gen: &Arc<AtomicU64>,
+    agent: &ureq::Agent,
+) {
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
@@ -158,7 +220,50 @@ fn handle_conn(stream: TcpStream, token: &str, allowed: &Arc<Mutex<Vec<PathBuf>>
             continue;
         }
 
-        let path_only = target.split('?').next().unwrap_or(target);
+        let (path_only, query) = match target.split_once('?') {
+            Some((p, q)) => (p, Some(q)),
+            None => (target, None),
+        };
+
+        // Remote proxy route: /r/<token>/<gen>/<encoded-remote-path>
+        if let Some(after_tok) = path_only
+            .strip_prefix("/r/")
+            .and_then(|s| s.strip_prefix(token))
+            .and_then(|s| s.strip_prefix('/'))
+        {
+            let Some((gen_str, rest)) = after_tok.split_once('/') else {
+                if write_empty(&mut writer, "400 Bad Request", conn_hdr).is_err() || !keep_alive {
+                    return;
+                }
+                continue;
+            };
+            let cur_gen = remote_gen.load(Ordering::SeqCst);
+            if gen_str.parse::<u64>().ok() != Some(cur_gen) {
+                if write_empty(&mut writer, "409 Conflict", conn_hdr).is_err() || !keep_alive {
+                    return;
+                }
+                continue;
+            }
+            if has_dot_or_unsafe_segment(rest) {
+                if write_empty(&mut writer, "400 Bad Request", conn_hdr).is_err() || !keep_alive {
+                    return;
+                }
+                continue;
+            }
+            let up = mlock(remote).clone();
+            let Some(upstream) = up else {
+                if write_empty(&mut writer, "503 Service Unavailable", conn_hdr).is_err() || !keep_alive {
+                    return;
+                }
+                continue;
+            };
+            if proxy_remote(&mut writer, agent, &upstream, method, rest, query, range_hdr.as_deref(), conn_hdr).is_err() || !keep_alive {
+                return;
+            }
+            continue;
+        }
+
+        // Local route: /<token>/<encoded-local-path>
         let Some(rest) = path_only.strip_prefix('/').and_then(|s| s.strip_prefix(token)).and_then(|s| s.strip_prefix('/')) else {
             if write_empty(&mut writer, "403 Forbidden", conn_hdr).is_err() || !keep_alive {
                 return;
@@ -186,14 +291,78 @@ fn handle_conn(stream: TcpStream, token: &str, allowed: &Arc<Mutex<Vec<PathBuf>>
     }
 }
 
-fn write_empty(w: &mut TcpStream, status: &str, conn: &str) -> std::io::Result<()> {
+fn proxy_remote(
+    w: &mut TcpStream,
+    agent: &ureq::Agent,
+    upstream: &RemoteUpstream,
+    method: &str,
+    rest: &str,
+    query: Option<&str>,
+    range_hdr: Option<&str>,
+    conn: &str,
+) -> std::io::Result<()> {
+    let base = upstream.base_url.trim_end_matches('/');
+    let url = match query {
+        Some(q) if !q.is_empty() => format!("{base}/v1/media/{rest}?{q}"),
+        _ => format!("{base}/v1/media/{rest}"),
+    };
+    let mut req = if method == "HEAD" { agent.head(&url) } else { agent.get(&url) };
+    req = req.set("Authorization", &format!("Bearer {}", upstream.token));
+    if let Some(r) = range_hdr {
+        req = req.set("Range", r);
+    }
+    let resp = match req.call() {
+        Ok(r) => r,
+        Err(ureq::Error::Status(_, r)) => r,
+        Err(_) => return write_empty(w, "502 Bad Gateway", conn),
+    };
+    let status = resp.status();
+    let status_text = resp.status_text();
+    let ctype = resp.header("Content-Type").unwrap_or("application/octet-stream");
+    let cc = resp.header("Cache-Control").unwrap_or("no-cache");
+    let content_range = resp.header("Content-Range").map(str::to_string);
+    let content_len: Option<u64> = resp.header("Content-Length").and_then(|v| v.parse().ok());
+
+    let mut hdr = format!(
+        "HTTP/1.1 {status} {status_text}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges\r\nAccept-Ranges: bytes\r\nContent-Type: {ctype}\r\nCache-Control: {cc}\r\n"
+    );
+    if let Some(cr) = &content_range {
+        hdr.push_str(&format!("Content-Range: {cr}\r\n"));
+    }
+    if let Some(len) = content_len {
+        hdr.push_str(&format!("Content-Length: {len}\r\nConnection: {conn}\r\n\r\n"));
+        w.write_all(hdr.as_bytes())?;
+        if method == "HEAD" || len == 0 {
+            return Ok(());
+        }
+        let mut reader = resp.into_reader();
+        return copy_body(&mut reader, w, len);
+    }
+    // Upstream omitted Content-Length: stream until EOF and close this loopback connection.
+    hdr.push_str("Connection: close\r\n\r\n");
+    w.write_all(hdr.as_bytes())?;
+    if method != "HEAD" {
+        let mut reader = resp.into_reader();
+        let mut buf = [0u8; STREAM_BUF_BYTES];
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            w.write_all(&buf[..n])?;
+        }
+    }
+    Err(std::io::ErrorKind::ConnectionReset.into())
+}
+
+pub fn write_empty(w: &mut TcpStream, status: &str, conn: &str) -> std::io::Result<()> {
     let hdr = format!(
         "HTTP/1.1 {status}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: Content-Range, Content-Length, Accept-Ranges\r\nConnection: {conn}\r\nContent-Length: 0\r\n\r\n"
     );
     w.write_all(hdr.as_bytes())
 }
 
-fn parse_range(hdr: &str, len: u64) -> Option<(u64, u64)> {
+pub fn parse_range(hdr: &str, len: u64) -> Option<(u64, u64)> {
     let v = hdr.strip_prefix("bytes=")?;
     let first = v.split(',').next()?.trim();
     let (a, z) = first.split_once('-')?;
@@ -202,7 +371,7 @@ fn parse_range(hdr: &str, len: u64) -> Option<(u64, u64)> {
     Some((a, z.min(len.saturating_sub(1))))
 }
 
-fn serve_stream(w: &mut TcpStream, path: &Path, head_only: bool, range_hdr: Option<&str>, conn: &str) -> std::io::Result<()> {
+pub fn serve_stream(w: &mut TcpStream, path: &Path, head_only: bool, range_hdr: Option<&str>, conn: &str) -> std::io::Result<()> {
     let Ok(mut f) = File::open(path) else {
         return write_empty(w, "404 Not Found", conn);
     };
@@ -294,5 +463,82 @@ mod tests {
         assert!(r_bad_tok.starts_with("HTTP/1.1 403 Forbidden"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_media_proxy_injects_bearer_blocks_dot_segments_and_isolates_gen() {
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let up_port = upstream_listener.local_addr().unwrap().port();
+        let seen_auth = Arc::new(Mutex::new(String::new()));
+        let seen_auth_bg = seen_auth.clone();
+        std::thread::spawn(move || {
+            if let Ok((mut s, _)) = upstream_listener.accept() {
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut line = String::new();
+                let _ = r.read_line(&mut line);
+                loop {
+                    let mut h = String::new();
+                    if r.read_line(&mut h).unwrap_or(0) == 0 || h.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = h.split_once(':') {
+                        if k.eq_ignore_ascii_case("authorization") {
+                            *mlock(&seen_auth_bg) = v.trim().to_string();
+                        }
+                    }
+                }
+                let _ = s.write_all(
+                    b"HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nContent-Range: bytes 2-5/10\r\nContent-Length: 4\r\nConnection: close\r\n\r\n2345",
+                );
+            }
+        });
+
+        let srv = MediaServer::start(Arc::new(Mutex::new(vec![]))).unwrap();
+        let addr = srv.base_url().strip_prefix("http://").unwrap().split('/').next().unwrap();
+        let gen1 = srv.remote_base_url();
+        let path1 = gen1.strip_prefix(&format!("http://{addr}")).unwrap().to_string();
+
+        // Without upstream configured -> 503
+        let mut s0 = TcpStream::connect(addr).unwrap();
+        write!(s0, "GET {path1}/Users/demo/clip.mp4 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+        let mut out0 = String::new();
+        s0.read_to_string(&mut out0).unwrap();
+        assert!(out0.starts_with("HTTP/1.1 503"), "{out0}");
+
+        srv.set_remote_upstream(Some(RemoteUpstream {
+            base_url: format!("http://127.0.0.1:{up_port}"),
+            token: "secret-tok".into(),
+        }));
+        let gen2 = srv.remote_base_url();
+        assert_ne!(gen1, gen2);
+        let path2 = gen2.strip_prefix(&format!("http://{addr}")).unwrap().to_string();
+
+        // Stale generation -> 409 Conflict
+        let mut s_stale = TcpStream::connect(addr).unwrap();
+        write!(s_stale, "GET {path1}/Users/demo/clip.mp4 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+        let mut out_stale = String::new();
+        s_stale.read_to_string(&mut out_stale).unwrap();
+        assert!(out_stale.starts_with("HTTP/1.1 409"), "{out_stale}");
+
+        // Dot traversal segment rejected -> 400 Bad Request
+        let mut s_dot = TcpStream::connect(addr).unwrap();
+        write!(s_dot, "GET {path2}/%2e%2e/events HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+        let mut out_dot = String::new();
+        s_dot.read_to_string(&mut out_dot).unwrap();
+        assert!(out_dot.starts_with("HTTP/1.1 400"), "{out_dot}");
+
+        // Valid range request -> 206 + bearer injected
+        let mut s1 = TcpStream::connect(addr).unwrap();
+        write!(
+            s1,
+            "GET {path2}/Users/demo/clip.mp4 HTTP/1.1\r\nHost: localhost\r\nRange: bytes=2-5\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut out1 = String::new();
+        s1.read_to_string(&mut out1).unwrap();
+        assert!(out1.starts_with("HTTP/1.1 206 Partial Content"), "{out1}");
+        assert!(out1.contains("Content-Range: bytes 2-5/10"), "{out1}");
+        assert!(out1.ends_with("\r\n\r\n2345"), "{out1}");
+        assert_eq!(*mlock(&seen_auth), "Bearer secret-tok");
     }
 }

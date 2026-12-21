@@ -151,6 +151,34 @@ function derive({ preview = false } = {}) {
 
 // ---------- loading ----------
 let lastAssetMtimes = '';
+let lastMediaBase = '';
+let lastRemoteStatus = null;
+let loadedRemoteKey = '';
+let lastOpenError = null;
+function remoteHostKey(st) {
+  const c = st?.client;
+  return c?.enabled ? `${c.url || ''}` : '';
+}
+function expectedRemoteForState() {
+  return S?.remote?.url || '';
+}
+function isMatchingEventSource(ev) {
+  return Boolean(ev?._remote) === Boolean(S?.remote);
+}
+function updateRemoteBadge() {
+  if (!E.remoteBadge) return;
+  const rem = S?.remote;
+  if (!rem) {
+    E.remoteBadge.hidden = true;
+    return;
+  }
+  const live = lastRemoteStatus?.client;
+  const cls = live?.status === 'error' ? 'error' : live?.status === 'syncing' ? 'syncing' : 'ok';
+  E.remoteBadge.className = `ev-remote-pill ${cls}`;
+  E.remoteBadge.hidden = false;
+  E.remoteBadge.querySelector('span').textContent = `Remote · ${live?.hostName || rem.host}`;
+  E.remoteBadge.title = live?.message || `Editing remotely on ${rem.host} (${rem.url})`;
+}
 function assetStamp(o) {
   if (!o) return '';
   const mt = S?.assetMtimes || {};
@@ -165,7 +193,14 @@ function assetStamp(o) {
   ].join('|');
 }
 async function load(fresh) {
+  const nextBase = fresh?.mediaBase || '';
+  if (lastMediaBase && nextBase && nextBase !== lastMediaBase) {
+    Host.reset();
+    wordsKey = '';
+  }
+  lastMediaBase = nextBase;
   S = fresh;
+  updateRemoteBadge();
   // The agent is changing the timeline: what you could undo no longer applies.
   if (fresh.running) { undoStack = []; redoStack = []; }
   const e = fresh.edit && fresh.edit.version ? fresh.edit : null;
@@ -208,14 +243,17 @@ function adopt(e) {
 // by a newer read, or one taken before a save of yours landed (it would put the timeline back) is dropped.
 let refreshSeq = 0;
 let saveEpoch = 0;
-async function refresh() {
+async function refresh({ reopen = false } = {}) {
   if (!projectId) return;
   const pid = projectId, seq = ++refreshSeq, epoch = saveEpoch;
   let r;
-  try { r = await desk.edit.state(pid); } catch { return; }
+  try { r = reopen ? await desk.edit.open(pid) : await desk.edit.state(pid); } catch { return; }
   if (projectId !== pid || seq !== refreshSeq) return;
-  if (epoch !== saveEpoch) return refresh();
-  if (r.ok && visible) await load(r.state);
+  if (epoch !== saveEpoch) return refresh({ reopen });
+  if (r.ok && visible) {
+    lastOpenError = null;
+    await load(r.state);
+  }
 }
 
 async function loadWords() {
@@ -280,11 +318,33 @@ function renderEmpty() {
   if (held(p)) return;
   p.innerHTML = '';
   const card = h('div', 'ev-card');
-  card.append(h('span', 'ev-kicker', 'Step 3'), h('h2', '', 'Edit & export'),
-    h('p', '', 'Record some takes first. Once they’re in, an editor cuts the pauses and bad takes, adds zooms, graphics, B-roll and screen recordings, grades the picture and levels the sound. You nudge what it made, then export.'));
+  const rem = S?.remote;
+  const remoteOn = !!lastRemoteStatus?.client?.enabled;
+  if (!S && remoteOn && lastOpenError) {
+    const host = lastRemoteStatus?.client?.hostName || lastRemoteStatus?.client?.url || 'remote Mac';
+    card.append(h('span', 'ev-kicker', `Step 3 · Remote (${host})`), h('h2', '', 'Remote Mac unreachable'),
+      h('p', '', lastOpenError));
+    const row = h('div', 'ev-row');
+    row.append(
+      button('ev-btn', 'Retry', () => projectId && editStep.enter(projectId, { forceReset: true })),
+      button('ev-btn ghost', 'Remote Edit settings', () => window.__desk?.openOverlay?.('sync')),
+    );
+    card.append(row);
+    p.append(card);
+    return;
+  }
+  card.append(h('span', 'ev-kicker', rem ? `Step 3 · Remote (${rem.host})` : 'Step 3'), h('h2', '', 'Edit & export'),
+    h('p', '', rem
+      ? `Connected to ${rem.host}, but this project has no takes on that Mac yet. Record takes on ${rem.host} or switch back to local editing.`
+      : 'Record some takes first. Once they’re in, an editor cuts the pauses and bad takes, adds zooms, graphics, B-roll and screen recordings, grades the picture and levels the sound. You nudge what it made, then export.'));
   const row = h('div', 'ev-row');
-  row.append(button('ev-btn', 'Go to Record', () => document.querySelector('#steps .step[data-step="record"]')?.click()),
-    button('ev-btn ghost', 'Show project folder', () => desk.revealProject(projectId), { ic: 'folder' }));
+  if (rem) {
+    row.append(button('ev-btn', 'Remote Edit settings', () => window.__desk?.openOverlay?.('sync')));
+  } else {
+    row.append(button('ev-btn', 'Go to Record', () => document.querySelector('#steps .step[data-step="record"]')?.click()),
+      button('ev-btn ghost', 'Edit on another Mac…', () => window.__desk?.openOverlay?.('sync')),
+      button('ev-btn ghost', 'Show project folder', () => desk.revealProject(projectId), { ic: 'folder' }));
+  }
   card.append(row);
   p.append(card);
 }
@@ -665,10 +725,12 @@ function renderBrief() {
     extras.append(t);
   }
   card.append(extras);
-  const mediaRow=h('div','ev-row');
-  mediaRow.append(button('ev-btn ghost sm','Open project folder',()=>desk.revealProject(projectId),{ic:'folder'}),
-    h('span','ev-hint','Add B-roll and screen recordings here before starting. The editor will check them against the transcript.'));
-  card.append(mediaRow);
+  if (!S?.remote) {
+    const mediaRow=h('div','ev-row');
+    mediaRow.append(button('ev-btn ghost sm','Open project folder',()=>desk.revealProject(projectId),{ic:'folder'}),
+      h('span','ev-hint','Add B-roll and screen recordings here before starting. The editor will check them against the transcript.'));
+    card.append(mediaRow);
+  }
   // Your own picks update the buttons in place (a rebuild waits while the text box has focus).
   function paint() {
     [...styles.children].forEach((c, i) => c.classList.toggle('on', Object.keys(STYLES)[i] === b.style));
@@ -757,7 +819,7 @@ function renderJob() {
   const row = h('div', 'ev-row');
   const res = running ? null : resumableSession();
   let resumeBtn = null;
-  if (running) row.append(button('ev-btn ghost', 'Stop', async () => { await desk.edit.cancel(); }, { ic: 'x' }));
+  if (running) row.append(button('ev-btn ghost', 'Stop', async () => { await desk.edit.cancel(projectId); }, { ic: 'x' }));
   else {
     const restart = async () => {
       const pid = projectId;
@@ -785,7 +847,7 @@ function renderJob() {
     row.append(again);
     row.append(button('ev-btn ghost', 'Change the brief', () => { forceBrief = true; render(); }));
   }
-  row.append(button('ev-btn ghost', 'Project folder', () => desk.revealProject(projectId), { ic: 'folder' }));
+  if (!S?.remote) row.append(button('ev-btn ghost', 'Project folder', () => desk.revealProject(projectId), { ic: 'folder' }));
   left.append(row);
   if (res) {
     const name = AGENT_NAMES[res.provider] || res.provider;
@@ -985,7 +1047,7 @@ function threadPanel() {
     E.noteIn?.focus();
   }, { ic: 'pin', title: 'Pin a note at the current playhead (M)' });
   E.pinMoment.setAttribute('aria-label', 'Pin current moment');
-  E.stop = button('ev-stop-btn', '', () => desk.edit.cancel(), { ic: 'stop', title: 'Stop the editor' });
+  E.stop = button('ev-stop-btn', '', () => desk.edit.cancel(projectId), { ic: 'stop', title: 'Stop the editor' });
   E.stop.setAttribute('aria-label', 'Stop editing');
   E.stop.hidden = true;
   E.chatSend = button('ev-send-btn', '', () => sendRevision(), { ic: 'arrowUp', title: 'Send message and pinned notes (Enter). Shift+Enter for a new line.' });
@@ -1306,8 +1368,13 @@ function buildEditor() {
   E.exportPop = h('div', 'ev-pop export');
   E.exportPop.addEventListener('pointerdown', (e) => e.stopPropagation());
   const ex = h('div', 'ev-export-wrap'); ex.append(E.exportBtn, E.exportPop);
-  const r = h('div', 'ev-tr-r'); r.append(E.undoBtn, E.redoBtn, ex);
+  E.remoteBadge = h('button', 'ev-remote-pill');
+  E.remoteBadge.hidden = true;
+  E.remoteBadge.append(h('i', 'ev-rdot'), h('span', '', 'Remote'));
+  E.remoteBadge.addEventListener('click', () => window.__desk?.openOverlay?.('sync'));
+  const r = h('div', 'ev-tr-r'); r.append(E.remoteBadge, E.undoBtn, E.redoBtn, ex);
   tr.append(l, noteBar(), r);
+  updateRemoteBadge();
   reviewControls();
   main.append(wrap, reviewRail(), tr);
   E.side = h('aside', 'ev-side');
@@ -2876,18 +2943,19 @@ function save() {
   if (!edit || !projectId) return saving;
   const snapshot = JSON.parse(JSON.stringify(edit));
   const pid = projectId;
+  const targetRemote = expectedRemoteForState();
   const generation = conflictGeneration;
   pendingSaves++;
-  saving = saving.then(() => generation === conflictGeneration && saveNow(pid, snapshot)).catch((e) => {
+  saving = saving.then(() => generation === conflictGeneration && saveNow(pid, snapshot, targetRemote, generation)).catch((e) => {
     saveError = e?.message || String(e);
-    if (projectId === pid) toast(`Not saved: ${saveError}`, 'error');
+    if (projectId === pid && generation === conflictGeneration) toast(`Not saved: ${saveError}`, 'error');
   }).finally(() => { pendingSaves--; });
   return saving;
 }
-async function saveNow(pid, snapshot) {
-  const here = () => projectId === pid;
+async function saveNow(pid, snapshot, targetRemote, generation) {
+  const here = () => projectId === pid && generation === conflictGeneration && expectedRemoteForState() === targetRemote;
   let base = savedRev || S?.edit?.rev || 0;
-  let r = await desk.edit.save(pid, snapshot, base);
+  let r = await desk.edit.save(pid, snapshot, base, targetRemote);
   if (!here()) return;
   if (!r.ok && r.conflict && !r.edit) {
     // The timeline is gone from disk (a new edit started and archived it): nothing to save onto.
@@ -2907,7 +2975,7 @@ async function saveNow(pid, snapshot) {
     }
     snapshot.rev = r.edit.rev + 1;
     base = r.edit.rev;
-    r = await desk.edit.save(pid, snapshot, base);
+    r = await desk.edit.save(pid, snapshot, base, targetRemote);
     if (!here()) return;
     if (r.ok && edit) for (const o of edit.overlays || []) {
       const m = snapshot.overlays.find((d) => d.id === o.id);
@@ -3115,12 +3183,12 @@ function renderSide() {
     const head = h('div', 'ev-job-head');
     head.append(h('i', 'ev-spin'), h('h4', '', 'Working on your notes'));
     E.jobLine = h('p', 'ev-job-line', lastActivity() || S.job?.message || '');
-    j.append(head, E.jobLine, button('ev-btn ghost sm', 'Stop', () => desk.edit.cancel(), { ic: 'x' }));
+    j.append(head, E.jobLine, button('ev-btn ghost sm', 'Stop', () => desk.edit.cancel(projectId), { ic: 'x' }));
     s.append(j);
   } else if (S.running) {
     const j = h('section', 'ev-sec job');
     j.append(h('h4', '', S.job?.revision ? 'Revising…' : 'Editing…'), h('p', 'ev-job-line', S.job?.message || ''), phaseList(S.job));
-    j.append(button('ev-btn ghost sm', 'Stop', () => desk.edit.cancel(), { ic: 'x' }));
+    j.append(button('ev-btn ghost sm', 'Stop', () => desk.edit.cancel(projectId), { ic: 'x' }));
     s.append(j);
   } else if (S.job?.quick && S.job?.state === 'done' && S.job?.summary && !quickSeen.has(S.job.id)) {
     const j = h('section', 'ev-sec job done');
@@ -3678,7 +3746,7 @@ function renderExport() {
     const line = h('p', 'ev-job-line', exportState.message || 'Exporting…');
     exportLive = { fill, line };
     p.append(bar, line);
-    p.append(button('ev-btn ghost sm', 'Stop', () => { exportState.cancelled = true; desk.edit.cancelRun('export'); }, { ic: 'x' }));
+    p.append(button('ev-btn ghost sm', 'Stop', () => { exportState.cancelled = true; desk.edit.cancelRun('export', projectId); }, { ic: 'x' }));
   } else {
     const row = h('div', 'ev-row');
     row.append(button('ev-btn primary', 'Export video', doExport, { ic: 'export', disabled: locked(), title: locked() ? 'The editor is working on the video' : '' }));
@@ -3695,8 +3763,23 @@ function renderExport() {
     for (const x of xs) {
       const r = h('button', 'ev-export');
       r.append(h('b', '', x.name), h('span', '', `${(x.size / 1e9).toFixed(2)} GB · ${new Date(x.at).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' })}`));
-      r.title = 'Show in Finder';
-      r.addEventListener('click', () => desk.edit.revealPath(x.path));
+      if (S?.remote) {
+        r.title = `Download from ${S.remote.host} to Downloads`;
+        r.addEventListener('click', async () => {
+          r.disabled = true;
+          toast(`Downloading ${x.name}…`);
+          try {
+            const res = await desk.edit.downloadExport(x.path);
+            if (res?.ok) toast(`Saved ${x.name} to Downloads`);
+            else toast(res?.error || 'Download failed', 'error');
+          } catch (e) {
+            toast(e?.message || String(e), 'error');
+          } finally { r.disabled = false; }
+        });
+      } else {
+        r.title = 'Show in Finder';
+        r.addEventListener('click', () => desk.edit.revealPath(x.path));
+      }
       list.append(r);
     }
     p.append(list);
@@ -3755,8 +3838,12 @@ async function doExport() {
   await refresh();
   if (r.ok) {
     if (built && projectId === pid) projectArchive().load();
-    toast('Exported. It’s in the project’s Exports folder.');
-    if (file) desk.edit.revealPath(file);
+    if (S?.remote) {
+      toast(`Exported on ${S.remote.host}. Click it in Recent to download to this Mac.`);
+    } else {
+      toast('Exported. It’s in the project’s Exports folder.');
+      if (file) desk.edit.revealPath(file);
+    }
   }
   renderExport();
 }
@@ -3896,10 +3983,30 @@ document.addEventListener('keydown', (e) => {
 });
 
 // ---------- events ----------
-desk.edit.onFile(({ folder }) => { if (visible && S && folder === S.folder) refresh(); });
-desk.edit.onJob(({ folder }) => { if (visible && S && folder === S.folder) refresh(); });
-desk.edit.onLog(({ folder, entry }) => {
-  if (!S || folder !== S.folder) return;
+desk.edit.onFile((ev) => { if (visible && S && isMatchingEventSource(ev) && ev.folder === S.folder) refresh(); });
+desk.edit.onJob((ev) => { if (visible && S && isMatchingEventSource(ev) && ev.folder === S.folder) refresh(); });
+desk.edit.onResync?.(() => { if (visible && projectId) refresh({ reopen: true }); });
+desk.remoteEdit?.onStatus(async (st) => {
+  const prevKey = remoteHostKey(lastRemoteStatus);
+  const nextKey = remoteHostKey(st);
+  const changed = lastRemoteStatus !== null && prevKey !== nextKey;
+  lastRemoteStatus = st;
+  updateRemoteBadge();
+  if (changed && visible && projectId) {
+    const pid = projectId;
+    pause();
+    conflictGeneration++;
+    while (pendingSaves) await saving.catch(() => {});
+    releaseMedia();
+    Host.reset();
+    lastMediaBase = '';
+    await editStep.enter(pid, { forceReset: true });
+  }
+});
+desk.remoteEdit?.status().then((st) => { lastRemoteStatus = st; updateRemoteBadge(); }).catch(() => {});
+desk.edit.onLog((ev) => {
+  if (!S || !isMatchingEventSource(ev) || ev.folder !== S.folder) return;
+  const { entry } = ev;
   (S.log ||= []).push(entry);
   if (review && visible && current === 'editor' && locked() && E.activity) E.activity.textContent = lastActivity();
   if (E.jobLine && (entry.kind === 'tool' || entry.kind === 'text')) E.jobLine.textContent = lastActivity();
@@ -3909,7 +4016,9 @@ desk.edit.onLog(({ folder, entry }) => {
     if (stick) logBox.scrollTop = logBox.scrollHeight;
   }
 });
-desk.edit.onRun(({ folder, tag, line }) => {
+desk.edit.onRun((ev) => {
+  if (!isMatchingEventSource(ev)) return;
+  const { folder, tag, line } = ev;
   if (tag?.startsWith('archive-')) return archiveProgress(folder, tag, line);
   if (!S || folder !== S.folder || tag !== 'export' || !exportState) return;
   try {
@@ -3946,22 +4055,32 @@ export const editStep = {
     pause();
     try { await desk.edit.gallery(projectId); } catch(e){toast(String(e),'error')}
   },
-  async enter(id) {
-    if (projectId !== id && projectId) {
-      // Saves still queued belong to the project being left and build on its savedRev: let them all land
-      // (including one made while we waited) before anything is reset for the next project.
+  async enter(id, { forceReset = false } = {}) {
+    const currentRemoteKey = remoteHostKey(lastRemoteStatus);
+    const hostChanged = loadedRemoteKey !== currentRemoteKey;
+    const needsReset = forceReset || projectId !== id || hostChanged;
+    if (needsReset && projectId) {
+      // Saves still queued belong to the previous project/host and build on its savedRev: drain them
+      // (or abort if host changed) before resetting state.
+      if (hostChanged || forceReset) conflictGeneration++;
       while (pendingSaves) await saving.catch(() => {});
       for (const t of renderTimers.values()) clearTimeout(t);
       renderTimers.clear(); failedRenders.clear(); renderQueue.length = 0;
     }
-    if (projectId !== id) { flat = null; flatTried = ''; clearTimeout(flatTimer); edit = null; S = null; lastAssetMtimes = ''; undoStack = []; redoStack = []; sel = null; T = 0; briefDraft = null; resumeDraft = ''; forceBrief = false; savedRev = 0; savedContent = null; saveError = null; wordsKey = ''; exportState = null; marks = { in: null, out: null }; library = null; if (built) E.loaded = null; }
-    if (projectId !== id) { review = true; if (built) { panes.editor.classList.add("review"); E.loaded = null; } }
+    if (needsReset) {
+      if (hostChanged || forceReset) { releaseMedia(); Host.reset(); lastMediaBase = ''; }
+      flat = null; flatTried = ''; clearTimeout(flatTimer); edit = null; S = null; lastOpenError = null; lastAssetMtimes = ''; undoStack = []; redoStack = []; sel = null; T = 0; briefDraft = null; resumeDraft = ''; forceBrief = false; savedRev = 0; savedContent = null; saveError = null; wordsKey = ''; exportState = null; marks = { in: null, out: null }; library = null; if (built) E.loaded = null;
+      review = true; if (built) { panes.editor.classList.add("review"); E.loaded = null; }
+    }
     projectId = id;
+    loadedRemoteKey = currentRemoteKey;
     loadNotes();
     visible = true;
     const r = await desk.edit.open(id);
     if (!visible || projectId !== id) return r;
-    if (!r.ok) { S = null; toast(r.error, 'error'); render(); return r; }
+    if (!r.ok) { S = null; lastOpenError = r.error || 'Could not open project.'; toast(r.error, 'error'); render(); return r; }
+    lastOpenError = null;
+    loadedRemoteKey = r.state?.remote?.url || '';
     savedRev = r.state.edit?.rev || 0;
     await load(r.state);
     return r;

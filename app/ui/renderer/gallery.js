@@ -115,6 +115,12 @@ $('#add').onclick=async()=>{
   }catch(e){placing=false;$('#add').disabled=false;status.textContent=String(e)}
 };
 try{
+  let lastGalleryRemote = null;
+  await event.listen('desk:remote-edit', ({ payload }) => {
+    const k = payload?.client?.enabled ? (payload.client.url || '') : '';
+    if (lastGalleryRemote !== null && k !== lastGalleryRemote) location.reload();
+    lastGalleryRemote = k;
+  });
   await event.listen('motion:result',({payload})=>{
     if(payload.id!==id)return;
     placing=false;$('#add').disabled=false;status.textContent=payload.message;
