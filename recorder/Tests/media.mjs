@@ -70,6 +70,12 @@ async function exercise(dir) {
   edit.sources.A1 = { path: 'synced.mov', duration: 72 };
   edit.clips = [1, 35, 69].map((t, i) => ({ id: 'c' + i, src: 'A1', in: t, out: t + 2 }));
   const { file } = await render(P, edit, { codec: 'h264', chunkSeconds: 1.5 });
+  const excerpt = await render(P, { ...edit, fps: 29.981 }, {
+    codec: 'hevc', from: 1, to: 5, out: P.abs('excerpt.mp4'),
+  });
+  assert.equal(cadence(excerpt.file, 29.981).frames, 120);
+  assert.deepEqual(fs.readdirSync(P.work), []);
+  console.log('PASS: fractional-rate HEVC excerpt retains all 120 frames and clears scratch');
   const result = cadence(file, 30);
   assert.equal(result.frames, 180);
   assert.equal(result.gaps, 0);

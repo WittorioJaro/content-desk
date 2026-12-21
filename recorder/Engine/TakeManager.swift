@@ -147,6 +147,7 @@ final class TakeManager: ObservableObject {
             for dir in dirs where dir.lastPathComponent.hasPrefix("TAKE_") {
                 let id = dir.lastPathComponent
                 guard !takes.contains(where: { $0.id == id }) else { continue }
+                SyncScratch.reap(in: dir)
                 var t = Take(id: id, folder: dir)
                 t.started = Self.date(fromStamp: id) ?? Self.created(dir)
                 let out = dir.appendingPathComponent("\(id).mov")
@@ -456,7 +457,6 @@ final class TakeManager: ObservableObject {
         guard let t = takes.first(where: { $0.id == id }) else { return }
         let video = t.folder.appendingPathComponent("\(id)_iphone.mov")
         let output = t.folder.appendingPathComponent("\(id).mov")
-        let aligned = t.folder.appendingPathComponent("\(id)_audio_synced.caf")
         // Where in the audio file the first video frame falls, according to the USB clock sync.
         var hint: Double?
         if let ph = t.phoneStartPhoneHost, let off = clockOffsetAtStart[id] ?? link.clockOffset, let a = t.audio {
@@ -474,17 +474,23 @@ final class TakeManager: ObservableObject {
         updateActivity()
         Task.detached(priority: .userInitiated) {
             do {
+                let scratch = try SyncScratch(in: t.folder)
+                defer { scratch.remove() }
+                let staged = scratch.url.appendingPathComponent("synced.mov")
+                let aligned = scratch.url.appendingPathComponent("aligned.caf")
                 let cadence = try? await SyncEngine.cadence(video, expectedFPS: t.expectedFPS)
                 let cadenceWarning = cadence == nil ? "⚠︎ Frame timing could not be verified" : cadence?.warning
                 // Cinematic takes: render the background blur first; sync then works on the rendered file.
                 // This never fails the take: without a render it syncs the sharp original.
-                let cine = await Self.renderCinematicIfNeeded(video, folder: t.folder, id: id) { msg in
+                let cine = await Self.renderCinematicIfNeeded(video, folder: scratch.url, id: id) { msg in
                     DispatchQueue.main.async { self.update(id) { $0.detail = [cadenceWarning, msg].compactMap { $0 }.joined(separator: " · ") } }
                 }
                 var report = try await SyncEngine.process(
                     videoURL: cine.url ?? video, audioURL: audioURL, timestampOffset: hint, keepScratch: keep,
-                    outputURL: output, alignedAudioURL: aligned,
+                    outputURL: staged, alignedAudioURL: aligned,
                     progress: { msg in DispatchQueue.main.async { self.update(id) { $0.detail = msg } } })
+                try Task.checkCancellation()
+                try SyncEngine.publish(staged, to: output)
                 report.cadence = cadence
                 report.captureWarning = t.captureWarning
                 if let warning = t.captureWarning { report.warnings.append(warning) }
@@ -559,7 +565,7 @@ final class TakeManager: ObservableObject {
         var note: String?
     }
 
-    /// For a Cinematic-mode file, renders the blur into `<id>_iphone_blurred.mov` (reused if already rendered).
+    /// For a Cinematic-mode file, renders the blur into `<id>_iphone_blurred.mov` in job scratch.
     /// Never throws and never blocks the take: on any problem it says so and the caller uses the sharp original,
     /// which always stays in the take folder with its depth data. A render that took the recorder down (a marker
     /// file is left behind) is skipped once, so a bad file can't crash-loop the sync; Re-sync tries again.
@@ -568,7 +574,7 @@ final class TakeManager: ObservableObject {
         guard await CinematicBake.isCinematic(source) else { return CinematicResult() }
         let fm = FileManager.default
         let out = folder.appendingPathComponent("\(id)_iphone_blurred.mov")
-        let marker = folder.appendingPathComponent(".\(id).cinematic-rendering")
+        let marker = source.deletingLastPathComponent().appendingPathComponent(".\(id).cinematic-rendering")
         if fm.fileExists(atPath: marker.path) {
             try? fm.removeItem(at: marker)
             return CinematicResult(note: "⚠︎ Cinematic blur skipped (the last render attempt stopped the recorder); synced sharp, Re-sync to try again")
@@ -702,6 +708,38 @@ extension Take.Status {
         case .syncing: return "Syncing"
         case .done: return "Done"
         case .failed: return "Failed"
+        }
+    }
+}
+
+// Keep the bake, aligned audio and partial mux on the take volume for atomic publication.
+// A hard crash bypasses defer. Only reap our own directories whose process has exited.
+struct SyncScratch {
+    let url: URL
+
+    init(in folder: URL) throws {
+        url = folder.appendingPathComponent(".desk-sync-\(getpid())-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+    }
+
+    func remove() {
+        do { try FileManager.default.removeItem(at: url) }
+        catch { rlog("Sync scratch cleanup failed: \(error)") }
+    }
+
+    static func reap(in folder: URL) {
+        let fm = FileManager.default
+        for item in (try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? [] {
+            let name = item.lastPathComponent
+            let prefix = ".desk-sync-"
+            let parts = name.dropFirst(prefix.count).split(separator: "-", maxSplits: 1)
+            guard name.hasPrefix(prefix), parts.count == 2,
+                  let pid = Int32(parts[0]), pid > 0, UUID(uuidString: String(parts[1])) != nil,
+                  kill(pid, 0) == -1, errno == ESRCH,
+                  let info = try? item.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+                  info.isDirectory == true, info.isSymbolicLink == false else { continue }
+            do { try fm.removeItem(at: item) }
+            catch { rlog("Abandoned sync cleanup failed: \(error)") }
         }
     }
 }

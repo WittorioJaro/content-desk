@@ -59,3 +59,18 @@ test('a file on a drive that is not connected is a warning, not an error', () =>
   assert.equal(r.status, 0, r.stdout + r.stderr);
   assert.match(r.stdout, /drive that isn't connected.*b1/);
 });
+
+test('place --speed auto sets 0.5x on a 60fps B-roll clip on a 30fps timeline', () => {
+  const dir = project();
+  const clip60 = path.join(dir, 'clip60.mp4');
+  const gen = spawnSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'color=c=green:s=320x180:r=60:d=2', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', clip60]);
+  assert.equal(gen.status, 0);
+  const r = run(dir, 'place', 'slow1', '--file', clip60, '--kind', 'broll', '--at', 'A1@5', '--dur', '3', '--speed', 'auto');
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.match(r.stdout, /0\.5×/);
+  const edit = JSON.parse(fs.readFileSync(path.join(dir, 'Edit/edit.json'), 'utf8'));
+  const ov = edit.overlays.find((o) => o.id === 'slow1');
+  assert.equal(ov.speed, 0.5);
+  const tl = run(dir, 'timeline');
+  assert.match(tl.stdout, /@0\.5×/);
+});

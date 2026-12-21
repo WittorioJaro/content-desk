@@ -56,6 +56,15 @@ final class PhoneLink {
         let id = "TAKE_20261215_123456"
         let folder = root.appendingPathComponent("Recordings/\(id)")
         try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        let abandoned = folder.appendingPathComponent(".desk-sync-2147483647-\(UUID().uuidString)")
+        try fm.createDirectory(at: abandoned, withIntermediateDirectories: false)
+        try Data([1]).write(to: abandoned.appendingPathComponent("blur.mov"))
+        let live = try SyncScratch(in: folder)
+        SyncScratch.reap(in: folder)
+        precondition(!fm.fileExists(atPath: abandoned.path) && fm.fileExists(atPath: live.url.path))
+        live.remove()
+        print("PASS: recovered abandoned sync scratch and retained live job")
+        if CommandLine.arguments.dropFirst().first == "--scratch-test" { return }
         link.source = URL(fileURLWithPath: CommandLine.arguments[1])
         let size = Int64(try Data(contentsOf: link.source).count)
         manager.setProject(root)

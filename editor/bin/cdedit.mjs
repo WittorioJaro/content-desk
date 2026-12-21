@@ -2,6 +2,7 @@
 // cdedit: the editing toolkit for Content Desk's Edit step. Run by the editing agent (and by the app).
 // `cdedit help` lists the commands; the workflow is agents/content-desk-edit/SKILL.md.
 import fs from 'node:fs';
+import { archive } from '../lib/archive.mjs';
 import path from 'node:path';
 import { loadMotionIndex, loadMotionUsage, planMotionSequence, materializeMotionGraphic, searchMotionLibrary } from '../lib/motion-library.mjs';
 import { galleryList, preview, publishDesign } from '../lib/gallery.mjs';
@@ -22,7 +23,7 @@ import { continuityChecks } from '../lib/scene/qa.mjs';
 import { buildReviewPacket, runIndependentReview } from '../lib/review.mjs';
 import { makeStrips } from '../lib/strip.mjs';
 import * as broll from '../lib/broll.mjs';
-import { recordWeb, recordNative, frameRecording } from '../lib/screen.mjs';
+import { recordWeb, recordNative, frameRecording, listNativeWindows, inspectNative, inspectWeb, scanBlur } from '../lib/screen.mjs';
 import { update as jobUpdate, finishJob, readJob, PHASES } from '../lib/job.mjs';
 import { brandItems, productLabels } from '../lib/brands.mjs';
 import { inventory, assetSheet } from '../lib/assets.mjs';
@@ -30,7 +31,7 @@ import { syncFile, isGood } from '../lib/sync.mjs';
 import { findFace } from '../lib/face.mjs';
 import { readWav16k, alignReference } from '../lib/refalign.mjs';
 import { mergeRanges, scoreCut, scoreMarkdown } from '../lib/cutscore.mjs';
-import { emptyEdit, layout, resolveOverlays, resolveZooms, outToSrc, srcToOut, check, fixSlivers, fixPushZooms, sceneContext, removeItem, syncPieces, splitClip, removeRange, removeClip, trimClip, cutsKey, needsRender, renderKey, VERSION, KINDS, OVERLAY_STYLES, CAPTION_STYLES } from '../../app/ui/shared/timeline.mjs';
+import { emptyEdit, layout, resolveOverlays, resolveZooms, outToSrc, srcToOut, check, fixSlivers, fixPushZooms, sceneContext, removeItem, syncPieces, splitClip, removeRange, removeClip, trimClip, cutsKey, needsRender, renderKey, VERSION, KINDS, OVERLAY_STYLES, PIP_POSITIONS, PIP_SHAPES, CAPTION_STYLES } from '../../app/ui/shared/timeline.mjs';
 import { HOUSE_STYLE, defaultStyleFields, isStylePath, houseValueForPath, validateStyleValue, inspectHouseStyle, recordStyleOverride, resetToHouseStyle } from '../../app/ui/shared/house-style.mjs';
 
 // ---- args -----------------------------------------------------------------------------------------------
@@ -213,9 +214,13 @@ Project (all take --project <folder>; default: current folder)
 
 Placing
   place [ID] --at A1@83.2|out@45|--say "words" [--dur S] [--kind K] [--file F] [--layer full|over]
-           [--trim S] [--label L] [--fade S] [--fit cover|contain] [--motion push] [--volume 0..1] [--note "why"]
-           [--sync [A1]] [--style full|pip]     synced recording: picture follows the A-roll through cuts;
-                                                pip = the speaker in a circle over it
+           [--trim S] [--speed 0.5|auto|0.25..4] [--label L] [--fade S] [--fit cover|contain] [--motion push]
+           [--volume 0..1] [--note "why"] [--sync [A1]] [--style full|pip]
+           [--pip-pos bottom-right|bottom-left|top-right|top-left] [--pip-shape circle|rounded] [--pip-size 0.16..0.42]
+                                                --speed 0.5 plays 60 fps B-roll natively at 30 fps (slow-mo);
+                                                --speed auto matches high-fps clip to timeline fps (60->30 = 0.5);
+                                                synced recording follows the A-roll through cuts;
+                                                pip = the speaker's A-roll overlaid on top
   zoom [ID] --at ... --dur S --to 1.15 [--focus 0.5,0.4] [--style push|punch]
            no ID: a new one with a free id. An ID that's already placed elsewhere needs --move (place too)
   remove ID
@@ -236,9 +241,15 @@ B-roll library
   broll list
 
 Screen recordings
-  screen record ID --actions JSON|@file.json [--fps 30]     scripted browser session (frame-exact)
-  screen native ID --app NAME [--seconds 8] [--script AS]  a native app window (best effort)
-  screen frame ID                                           put it in the brand's screen block
+  screen windows                                             list shareable macOS windows & displays (ScreenCaptureKit)
+  screen inspect --app NAME|--window ID|--url URL            inspect UI off-camera (AX coords / web CSS selectors)
+  screen record ID --actions JSON|@file [--fps 60] [--blur-text a,b] [--blur-selector s] [--no-auto-blur]
+                                                             scripted 60fps browser session + live DOM auto-blur
+  screen native ID [--app NAME|--window ID|--display 0] [--actions JSON|@file] [--seconds 8] [--fps 60] [--blur-text a,b] [--no-auto-blur] [--no-trim-pauses] [--show-cursor]
+                                                             native ScreenCaptureKit 60fps Retina + 120Hz performer, pause trim & OCR blur
+  screen blur ID [--file PATH] [--blur-text a,b]             scan a recording with Apple Vision OCR for sensitive regions
+  screen frame ID [--file PATH] [--fps N] [--blur-text a,b] [--blur-boxes JSON] [--no-auto-blur] [--trim-pauses] [--no-auto-zoom] [--zoom-scale 1.4] [--no-cursor]
+                                                             10-bit 4:4:4 brand block + blur masks, spring cursor & auto-zoom
 
 Look, check, export
   frame --t OUT_SECONDS [--out F] [--width 1280]   one frame of the final picture (PNG)
@@ -431,6 +442,7 @@ Look, check, export
     edit.clips = clips;
     edit.cutApplied = cutsKey(edit);
     edit.pace = style === 'standard' ? style : plan.pace || 'tight';
+    if (edit.overlays?.length) fixSlivers(edit);
     saveEdit(P, edit);
     const s = cutSummary(edit, clips);
     const { errors, warnings } = check(edit);
@@ -494,7 +506,7 @@ Look, check, export
     const devTag = st.deviations.length ? `  [${st.deviations.length} style ${st.unrecorded.length ? 'drift' : 'override'}${st.deviations.length > 1 ? 's' : ''}]` : `  [house v${st.version}]`;
     const lines = [`"${edit.title}"  ${tc(lay.duration)}  ${edit.width}x${edit.height}@${edit.fps}  grade ${edit.grade?.look} ${edit.grade?.strength}  audio ${edit.audio?.preset} ${edit.audio?.lufs} LUFS${devTag}`, `clips: ${lay.clips.length}`];
     lines.push('overlays:');
-    for (const o of ovs) lines.push(`  ${o.id.padEnd(6)} ${o.kind.padEnd(11)} ${o.layer.padEnd(4)} ${tc(o.start)}–${tc(o.end)} (${o.dur.toFixed(1)}s)  ${o.label || ''}${o.anchorCut ? '  ⚠ anchor cut' : ''}`);
+    for (const o of ovs) lines.push(`  ${o.id.padEnd(6)} ${o.kind.padEnd(11)} ${o.layer.padEnd(4)} ${tc(o.start)}–${tc(o.end)} (${o.dur.toFixed(1)}s${o.speed && o.speed !== 1 ? ` @${o.speed}×` : ''})  ${o.label || ''}${o.anchorCut ? '  ⚠ anchor cut' : ''}`);
     lines.push('zooms:');
     for (const z of zs) lines.push(`  ${z.id.padEnd(6)} ${(z.style || 'push').padEnd(5)} ${tc(z.start)}–${tc(z.end)} to ${z.to}`);
     const punch = lay.clips.filter((c) => c.zoom > 1).length;
@@ -702,6 +714,23 @@ Look, check, export
     }
     if (flags.layer) o.layer = flags.layer;
     if (flags.trim != null) o.trim = num(flags.trim, 'trim');
+    if (flags.speed != null) {
+      if (String(flags.speed).toLowerCase() === 'auto') {
+        const pf = o.file ? await probe(P.abs(o.file)).catch(() => null) : null;
+        const clipFps = pf?.video?.fps || 0;
+        const tlFps = edit.fps || 30;
+        if (clipFps > tlFps * 1.25) {
+          let sp = Math.max(0.25, Math.min(1, tlFps / clipFps));
+          for (const clean of [0.25, 0.5, 0.75]) if (Math.abs(sp - clean) < 0.025) sp = clean;
+          o.speed = round3(sp);
+        } else {
+          delete o.speed;
+        }
+      } else {
+        const sp = num(flags.speed, 'speed');
+        if (sp === 1) delete o.speed; else o.speed = sp;
+      }
+    }
     if (flags.fade != null) { o.fadeIn = num(flags.fade, 'fade'); o.fadeOut = num(flags.fade, 'fade'); }
     if (flags['fade-in'] != null) o.fadeIn = num(flags['fade-in'], 'fade-in');
     if (flags['fade-out'] != null) o.fadeOut = num(flags['fade-out'], 'fade-out');
@@ -729,6 +758,15 @@ Look, check, export
       if (!OVERLAY_STYLES.includes(flags.style)) throw new UserError(`--style must be ${OVERLAY_STYLES.join(' or ')}`);
       o.style = flags.style === 'full' ? undefined : flags.style;
     }
+    if (flags['pip-pos']) {
+      if (!PIP_POSITIONS.includes(flags['pip-pos'])) throw new UserError(`--pip-pos must be ${PIP_POSITIONS.join(', ')}`);
+      o.pipPos = flags['pip-pos'] === 'bottom-right' ? undefined : flags['pip-pos'];
+    }
+    if (flags['pip-shape']) {
+      if (!PIP_SHAPES.includes(flags['pip-shape'])) throw new UserError(`--pip-shape must be ${PIP_SHAPES.join(' or ')}`);
+      o.pipShape = flags['pip-shape'] === 'circle' ? undefined : flags['pip-shape'];
+    }
+    if (flags['pip-size'] != null) o.pipSize = num(flags['pip-size'], 'pip-size');
     if (o.sync && !flags.label && !prev?.label) o.label = path.basename(o.file).replace(/\.[^.]+$/, '');
     edit.overlays = (edit.overlays || []).filter((x) => x.id !== id).concat(o);
     // An edge a few frames short of a cut leaves a sliver of face before the jump: put it on the cut.
@@ -738,13 +776,16 @@ Look, check, export
       if (o.file && !o.scene && !o.sync) { const pf = await probe(P.abs(o.file)).catch(() => null); if (pf && !pf.image) cap = pf.duration; }
       snapped = fixSlivers(edit, { only: [id], maxDur: cap ? { [id]: cap } : {}, grow: true });
     }
+    const placed = edit.overlays.find((x) => x.id === id) || o;
     const { errors, warnings } = check(edit);
     const mine = errors.filter((e) => e.includes(id));
     if (mine.length) throw new UserError(`can't place ${id}:\n- ${mine.join('\n- ')}`);
     saveEdit(P, edit);
-    const s = srcToOut(layout(edit), at);
-    const snapNote = snapped.map((x) => `\n  ↦ ${x.edge === 'end' ? 'end' : 'start'} moved ${x.gap.toFixed(2)} s onto ${x.other ? x.other + "'s start" : 'the cut'} at ${tc(x.to)} (no sliver of face before the jump; --no-snap to keep it)`).join('') + (snapped.length && needsRender(o) ? `\n  ↦ its length changed: cdedit graphic render ${id}` : '');
-    out(`placed ${id} (${o.kind}, ${o.layer}) at ${tc(s.t)} for ${o.dur}s${snapNote}${warnings.filter((w) => w.includes(id)).map((w) => `\n  ⚠ ${w}`).join('')}${errors.length ? `\n  (other errors remain: cdedit check)` : ''}`, o);
+    const s = srcToOut(layout(edit), placed.at);
+    const snapNote = snapped.map((x) => (x.kind === 'transition'
+      ? `\n  ↦ ${x.edge} overlapped ${x.gap.toFixed(2)} s across ${x.other}'s transition onto ${tc(x.to)} (animates into ${x.other}, not A-roll)`
+      : `\n  ↦ ${x.edge === 'end' ? 'end' : 'start'} moved ${x.gap.toFixed(2)} s onto ${x.other ? x.other + "'s edge" : 'the cut'} at ${tc(x.to)} (no A-roll flash; --no-snap to reject instead)`)).join('') + (snapped.length && needsRender(placed) ? `\n  ↦ its length changed: cdedit graphic render ${id}` : '');
+    out(`placed ${placed.id} (${placed.kind}, ${placed.layer}${placed.speed && placed.speed !== 1 ? `, ${placed.speed}×` : ''}) at ${tc(s.t)} for ${placed.dur}s${snapNote}${warnings.filter((w) => w.includes(id)).map((w) => `\n  ⚠ ${w}`).join('')}${errors.length ? `\n  (other errors remain: cdedit check)` : ''}`, placed);
   },
 
   async zoom() {
@@ -911,7 +952,7 @@ Look, check, export
         const edit = trackEdit(fresh);
         const o = (edit.overlays || []).find((x) => x.id === id);
         if (o) {
-          o.file = P.rel(info.file || P.abs(o.file)); o.rendered = info.duration; o.layer = info.layer; o.preview = P.rel(info.preview);
+          o.file = P.rel(info.file || P.abs(o.file)); o.rendered = info.duration; o.renderedAt = info.renderedAt || new Date().toISOString(); o.layer = info.layer; o.preview = P.rel(info.preview);
           if (cfg.minDur) o.minDur = cfg.minDur; else delete o.minDur;
           // Background renders must not undo a newer drag/trim made while encoding.
           if (flags.dur && placed && o.dur === placed.dur) o.dur = info.duration;
@@ -939,7 +980,7 @@ Look, check, export
     if (sub === 'search') {
       const q = pos.slice(2).join(' ');
       const r = broll.search(q, { limit: Number(flags.limit || 8), orientation: flags.portrait ? 'portrait' : 'landscape' });
-      return out(r.length ? r.map((c) => `${c.id}  ${c.name}  ${Math.round(c.duration)}s${c.hdr ? ' HDR' : ''}${c.uses ? ` (used ${c.uses}x)` : ''}\n    ${c.description}${c.tags.length ? `  [${c.tags.join(', ')}]` : ''}${c.good ? `  good: ${c.good.map((g) => g.join('-')).join(', ')}` : ''}\n    ${c.path}`).join('\n') : 'no matches', r);
+      return out(r.length ? r.map((c) => `${c.id}  ${c.name}  ${Math.round(c.duration)}s${c.fps && c.fps >= 48 ? ` ${Math.round(c.fps)}fps` : ''}${c.hdr ? ' HDR' : ''}${c.uses ? ` (used ${c.uses}x)` : ''}\n    ${c.description}${c.tags.length ? `  [${c.tags.join(', ')}]` : ''}${c.good ? `  good: ${c.good.map((g) => g.join('-')).join(', ')}` : ''}\n    ${c.path}`).join('\n') : 'no matches', r);
     }
     if (sub === 'list' || !sub) {
       const all = broll.list();
@@ -949,28 +990,115 @@ Look, check, export
   },
 
   async screen() {
+    const csvFlag = (v) => (v ? String(v).split(',').map((s) => s.trim()).filter(Boolean) : []);
+    if (sub === 'windows') {
+      const info = await listNativeWindows();
+      const lines = [
+        'Displays:',
+        ...(info.displays || []).map((d) => `  [${d.index}] ${d.width}x${d.height} (id ${d.id})`),
+        'Windows:',
+        ...(info.windows || []).map((w) => `  ${String(w.id).padEnd(7)} ${w.app.padEnd(20)} ${w.width}x${w.height}  ${w.title}`),
+      ];
+      return out(lines.join('\n'), info);
+    }
+    if (sub === 'inspect') {
+      if (flags.url) {
+        const info = await inspectWeb(String(flags.url), { dismiss: !flags['no-dismiss'] });
+        const lines = [
+          `Web: ${info.title} (${info.url})`,
+          ...(info.elements || []).slice(0, 60).map((e) => `  ${e.selector.padEnd(38)} (${e.x},${e.y})  ${e.text || ''}`),
+        ];
+        return out(lines.join('\n'), info);
+      }
+      const info = await inspectNative({
+        app: flags.app,
+        windowId: flags.window != null ? num(flags.window, 'window') : undefined,
+      });
+      const lines = [
+        `Window ${info.windowId}: ${info.app} (${info.width}x${info.height}) — ${info.title}`,
+        ...(info.accessibility ? [] : ['  WARNING: Accessibility permission not granted (grant in System Settings > Privacy & Security > Accessibility)']),
+        ...(info.elements || []).slice(0, 80).map((e) => `  ${e.role.padEnd(18)} (${e.x.toFixed(3)}, ${e.y.toFixed(3)})  ${e.title || e.description || e.value || ''}`),
+      ];
+      return out(lines.join('\n'), info);
+    }
     const P = requireProject(projectDir());
     const id = pos[2];
-    if (!id) throw new UserError(`usage: cdedit screen ${sub || 'record|native|frame'} <id> ...`);
+    if (!id) throw new UserError(`usage: cdedit screen ${sub || 'windows|inspect|record|native|blur|frame'} <id> ...`);
     const dir = path.join(P.screens, id);
     const edit = fs.existsSync(P.timeline) ? readJSON(P.timeline) : null;
+    const readActions = (raw) => {
+      if (!raw) return null;
+      let txt = raw;
+      if (typeof txt === 'string' && txt.startsWith('@')) txt = fs.readFileSync(path.resolve(txt.slice(1)), 'utf8');
+      return jsonFlag(txt, 'actions');
+    };
     if (sub === 'record') {
-      let actions = flags.actions;
-      if (typeof actions === 'string' && actions.startsWith('@')) actions = fs.readFileSync(path.resolve(actions.slice(1)), 'utf8');
-      actions = jsonFlag(actions, 'actions');
-      const meta = await recordWeb(dir, { actions, fps: Number(flags.fps || Math.round(edit?.fps || 30)), log });
-      return out(`recorded ${id}: ${meta.duration.toFixed(1)}s, ${meta.width}x${meta.height}\n  ${meta.file}\n  next: cdedit screen frame ${id}  (or place it as is)`, meta);
+      const actions = readActions(flags.actions);
+      const meta = await recordWeb(dir, {
+        actions,
+        fps: Number(flags.fps || 60),
+        autoBlur: !flags['no-auto-blur'],
+        blurText: csvFlag(flags['blur-text']),
+        blurSelectors: csvFlag(flags['blur-selector']),
+        log,
+      });
+      return out(`recorded ${id}: ${meta.duration.toFixed(1)}s, ${meta.width}x${meta.height} @ ${meta.fps}fps${meta.blurredElements ? ` (${meta.blurredElements} blurred)` : ''}\n  ${meta.file}\n  next: cdedit screen frame ${id}  (or place it as is)`, meta);
     }
     if (sub === 'native') {
-      const meta = await recordNative(dir, { app: flags.app, seconds: Number(flags.seconds || 8), script: flags.script });
-      return out(`recorded ${id} from ${meta.app}: ${meta.duration.toFixed(1)}s\n  ${meta.file}`, meta);
+      const actions = readActions(flags.actions);
+      const meta = await recordNative(dir, {
+        app: flags.app,
+        windowId: flags.window != null ? num(flags.window, 'window') : undefined,
+        display: flags.display != null ? num(flags.display, 'display') : undefined,
+        seconds: flags.seconds != null ? Number(flags.seconds) : (actions ? 0 : 8),
+        fps: Number(flags.fps || 60),
+        actions,
+        script: flags.script,
+        showCursor: !!flags['show-cursor'],
+        trimPauses: !flags['no-trim-pauses'],
+        autoBlur: !flags['no-auto-blur'],
+        blurText: csvFlag(flags['blur-text']),
+        log,
+      });
+      const extras = [
+        meta.performedActions ? `${meta.performedActions} actions` : null,
+        meta.cursor ? 'cursor telemetry' : null,
+        meta.pausesCompressed ? `-${meta.pauseSecondsSaved}s pauses` : null,
+        meta.blurRegions ? `${meta.blurRegions} blur region${meta.blurRegions === 1 ? '' : 's'}` : null,
+      ].filter(Boolean).join(', ');
+      return out(`recorded ${id} (${meta.engine}, ${meta.width}x${meta.height} @ ${meta.fps}fps): ${meta.duration.toFixed(1)}s${extras ? ` (${extras})` : ''}\n  ${meta.file}`, meta);
+    }
+    if (sub === 'blur') {
+      const targetFile = flags.file ? path.resolve(String(flags.file)) : path.join(dir, 'recording.mp4');
+      if (!fs.existsSync(targetFile)) throw new UserError(`No recording at ${targetFile}`);
+      const res = await scanBlur(targetFile, {
+        blurTerms: csvFlag(flags['blur-text']),
+        sampleFps: flags['sample-fps'] != null ? num(flags['sample-fps'], 'sample-fps') : 2,
+      });
+      fs.mkdirSync(dir, { recursive: true });
+      writeJSON(path.join(dir, 'blur.json'), res);
+      return out(`scanned ${id}: ${res.regions.length} sensitive region${res.regions.length === 1 ? '' : 's'} detected -> ${path.join(dir, 'blur.json')}`, res);
     }
     if (sub === 'frame') {
       const kit = requireBrandKit(loadSettings());
-      const r = await frameRecording(dir, kit, { W: edit?.width || 3840, H: edit?.height || 2160, fps: Math.round(edit?.fps || 30) });
-      return out(`framed ${id}: ${r.file}`, r);
+      const blurBoxes = flags['blur-boxes'] ? jsonFlag(flags['blur-boxes'], 'blur-boxes') : null;
+      const r = await frameRecording(dir, kit, {
+        W: edit?.width || 3840,
+        H: edit?.height || 2160,
+        fps: flags.fps != null ? num(flags.fps, 'fps') : undefined,
+        autoZoom: !flags['no-auto-zoom'],
+        zoomScale: flags['zoom-scale'] != null ? num(flags['zoom-scale'], 'zoom-scale') : 1.4,
+        cursor: !flags['no-cursor'],
+        autoBlur: !flags['no-auto-blur'],
+        blurText: csvFlag(flags['blur-text']),
+        blurRegions: blurBoxes,
+        trimPauses: !!flags['trim-pauses'],
+        inputFile: flags.file ? path.resolve(String(flags.file)) : undefined,
+        log,
+      });
+      return out(`framed ${id} (${r.fps}fps, 10-bit HEVC${r.cursor ? ', smooth cursor' : ''}${r.zooms ? `, ${r.zooms} auto-zooms` : ''}${r.blurs ? `, ${r.blurs} blur masks` : ''}): ${r.file}`, r);
     }
-    throw new UserError('usage: cdedit screen record|native|frame <id>');
+    throw new UserError('usage: cdedit screen windows|inspect|record|native|blur|frame <id>');
   },
 
   async frame() {
@@ -1009,7 +1137,20 @@ Look, check, export
     out(`filmstrips and waveforms: ${Object.keys(r).join(', ') || 'none (make previews first: cdedit proxy)'}`, r);
   },
 
+  async archive() {
+    const result = await archive(requireProject(projectDir()), sub, flags);
+    if (result) console.log(JSON.stringify(result));
+  },
+
   async render() {
+    if (process.env.CDEDIT_AGENT) {
+      const start = Number(flags.from ?? 0), end = Number(flags.to);
+      if (!process.env.CDEDIT_WORK || !flags.draft || flags.out || !Number.isFinite(start) ||
+          !Number.isFinite(end) || start < 0 || end <= start || end - start > 30) {
+        throw new UserError('Agent review is limited to 30 seconds in job scratch. Use cdedit render --draft --from 0 --to 15. Export the final video from the app.');
+      }
+      flags.out = path.join(process.env.CDEDIT_WORK, 'review.mp4');
+    }
     const P = requireProject(projectDir()), edit = loadEdit(P);
     const codec = flags.codec || loadSettings().defaults.exportCodec || 'hevc';
     const stale = (edit.overlays || []).filter(needsRender);
@@ -1102,7 +1243,7 @@ Look, check, export
     const maxDur = {};
     for (const o of edit.overlays || []) if (o.file && files[o.file]?.duration && !files[o.file].image) maxDur[o.id] = files[o.file].duration;
     const snapped = fixSlivers(edit, { maxDur });
-    for (const x of snapped) log(`${x.id}: ${x.edge} moved ${x.gap.toFixed(2)} s onto ${x.other ? x.other + "'s start" : 'the cut'} at ${tc(x.to)}`);
+    for (const x of snapped) log(x.kind === 'transition' ? `${x.id}: ${x.edge} overlapped ${x.gap.toFixed(2)} s across ${x.other}'s transition onto ${tc(x.to)}` : `${x.id}: ${x.edge} moved ${x.gap.toFixed(2)} s onto ${x.other ? x.other + "'s edge" : 'the cut'} at ${tc(x.to)}`);
     for (const x of fixPushZooms(edit)) log(`${x.id}: push zoom end snapped onto the cut at ${tc(x.to)}`);
     const r = check(edit, { files });
     r.warnings.push(...continuityChecks(edit));

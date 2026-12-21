@@ -9,6 +9,7 @@ import { render, context, chunkArgs, renderAudio, pipGeometry } from '../lib/ren
 import { makeFlat } from '../lib/flat.mjs';
 import { makeProxies } from '../lib/proxy.mjs';
 import { probe } from '../lib/media.mjs';
+import { smoothCursorPath, computeAutoZooms, frameRecording } from '../lib/screen.mjs';
 import { emptyEdit } from '../../app/ui/shared/timeline.mjs';
 
 function makeProject(root) {
@@ -266,5 +267,163 @@ test('proxy.mjs: honors fit=contain, preserves alpha overlays, and handles speci
     assert.deepEqual(leftovers, []);
   } finally {
     fs.rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('render.mjs: overlapping full-frame fadeOut and crossfade animate directly into next B-roll with zero A-roll bleed', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cdedit-broll-trans-'));
+  try {
+    const P = makeProject(tmp);
+    const blue = path.join(tmp, 'aroll-blue.mov');
+    const red = path.join(tmp, 'b1-red.mov');
+    const green = path.join(tmp, 'b2-green.mov');
+    execFileSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'color=c=blue:s=320x180:r=30:d=2', '-f', 'lavfi', '-i', 'sine=f=440:r=48000:d=2', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'pcm_s16le', blue]);
+    execFileSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'color=c=red:s=320x180:r=30:d=2', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', red]);
+    execFileSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'color=c=green:s=320x180:r=30:d=2', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', green]);
+
+    // 1. b1 (red) has fadeOut=0.4 over [0.6, 1.0); b2 (green) starts at 0.6 underneath b1 -> red fades directly into green, NEVER blue (A-roll).
+    const e1 = emptyEdit({ title: 'FadeOutIntoB2', fps: 30, width: 320, height: 180 });
+    e1.sources.A1 = { path: 'aroll-blue.mov', duration: 2, fps: 30, width: 320, height: 180 };
+    e1.clips = [{ id: 'c1', src: 'A1', in: 0, out: 2 }];
+    e1.overlays = [
+      { id: 'b1', kind: 'broll', layer: 'full', file: 'b1-red.mov', at: { src: 'A1', t: 0 }, dur: 1.0, fadeOut: 0.4, label: 'red' },
+      { id: 'b2', kind: 'broll', layer: 'full', file: 'b2-green.mov', at: { src: 'A1', t: 0.6 }, dur: 1.4, label: 'green' },
+    ];
+    const ctx1 = await context(P, e1);
+    const out1 = path.join(tmp, 'fadeout-into-b2.mp4');
+    execFileSync('ffmpeg', chunkArgs(ctx1, 0, 60, out1, 'h264'));
+    const px1 = sampleCenterPixels(out1, 320, 180, 60);
+    // Before transition (f10): pure red
+    assert.ok(px1[10][0] > 180 && px1[10][1] < 40 && px1[10][2] < 40, `f10 should be red, got ${px1[10]}`);
+    // Mid transition (f24 = 0.8s): blend of red + green, ZERO blue A-roll!
+    assert.ok(px1[24][0] > 60 && px1[24][1] > 40 && px1[24][2] < 35, `f24 should blend red->green without blue A-roll, got ${px1[24]}`);
+    // Across ALL 60 frames: blue channel never spikes (A-roll NEVER appears for even 1 frame!)
+    for (let f = 0; f < 60; f++) {
+      assert.ok(px1[f][2] < 40, `A-roll (blue) leaked on frame ${f}: rgb=${JSON.stringify(px1[f])}`);
+    }
+    // After transition (f35): pure green
+    assert.ok(px1[35][1] > 100 && px1[35][0] < 40 && px1[35][2] < 40, `f35 should be green, got ${px1[35]}`);
+
+    // 2. Crossfade (both b1 fadeOut=0.4 and b2 fadeIn=0.4 overlapped on [0.6, 1.0)): b1 stays opaque underneath b2's fadeIn -> zero blue bleed!
+    const e2 = emptyEdit({ title: 'Crossfade', fps: 30, width: 320, height: 180 });
+    e2.sources.A1 = { path: 'aroll-blue.mov', duration: 2, fps: 30, width: 320, height: 180 };
+    e2.clips = [{ id: 'c1', src: 'A1', in: 0, out: 2 }];
+    e2.overlays = [
+      { id: 'b1', kind: 'broll', layer: 'full', file: 'b1-red.mov', at: { src: 'A1', t: 0 }, dur: 1.0, fadeOut: 0.4, label: 'red' },
+      { id: 'b2', kind: 'broll', layer: 'full', file: 'b2-green.mov', at: { src: 'A1', t: 0.6 }, dur: 1.4, fadeIn: 0.4, label: 'green' },
+    ];
+    const ctx2 = await context(P, e2);
+    const out2 = path.join(tmp, 'crossfade.mp4');
+    execFileSync('ffmpeg', chunkArgs(ctx2, 0, 60, out2, 'h264'));
+    const px2 = sampleCenterPixels(out2, 320, 180, 60);
+    assert.ok(px2[24][0] > 60 && px2[24][1] > 40 && px2[24][2] < 35, `crossfade f24 should blend red->green without blue bleed, got ${px2[24]}`);
+    for (let f = 0; f < 60; f++) {
+      assert.ok(px2[f][2] < 40, `A-roll (blue) leaked during crossfade on frame ${f}: rgb=${JSON.stringify(px2[f])}`);
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('screen quality: 1080p screen proxies, 60fps 10-bit HEVC framing with spring cursor & auto-zoom, and rounded corner A-roll PiP', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cdedit-screen-hq-'));
+  try {
+    const P = makeProject(tmp);
+    const arollRed = path.join(tmp, 'aroll.mov');
+    const scrDir = path.join(tmp, 'Edit', 'screens', 'demo');
+    fs.mkdirSync(scrDir, { recursive: true });
+    const scrRec = path.join(scrDir, 'recording.mp4');
+    execFileSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'color=c=red:s=640x360:r=30:d=2', '-f', 'lavfi', '-i', 'sine=f=440:r=48000:d=2', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'pcm_s16le', arollRed]);
+    execFileSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'color=c=blue:s=1920x1080:r=60:d=2', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', scrRec]);
+
+    // 1. Spring cursor smoother + click auto-zoom + 10-bit 60fps HEVC framing
+    const samples = Array.from({ length: 120 }, (_, i) => ({
+      t: i / 60,
+      x: 0.2 + (i / 120) * 0.5 + (i % 2 === 0 ? 0.015 : -0.015), // noisy jitter
+      y: 0.3 + (i / 120) * 0.3,
+      down: i >= 45 && i <= 48,
+    }));
+    const clicks = [{ t: 0.75, x: 0.45, y: 0.45 }];
+    const smooth = smoothCursorPath(samples, clicks, 60, 2);
+    assert.equal(smooth.length, 120);
+    // Verify high-frequency jitter is smoothed out (step-to-step acceleration much smaller than raw +/-0.03 flip)
+    const rawDiff = Math.abs(samples[21].x - samples[20].x);
+    const smoothDiff = Math.abs(smooth[21].x - smooth[20].x);
+    assert.ok(smoothDiff < rawDiff * 0.4, `spring smoother should suppress jitter: raw=${rawDiff}, smooth=${smoothDiff}`);
+    const zooms = computeAutoZooms(clicks, 2, { scale: 1.4 });
+    assert.equal(zooms.length, 1);
+
+    fs.writeFileSync(path.join(scrDir, 'cursor.json'), JSON.stringify({ version: 1, fps: 60, width: 1920, height: 1080, scale: 2, samples, clicks }));
+    const framed = await frameRecording(scrDir, { backgroundLoop: '/nonexistent' }, { W: 1280, H: 720, autoZoom: true, zoomScale: 1.35, cursor: true });
+    assert.equal(framed.fps, 60, '60fps screen recording must preserve 60fps when framed');
+    assert.equal(framed.cursor, true);
+    assert.equal(framed.zooms, 1);
+    const prFramed = await probe(framed.file);
+    assert.equal(prFramed.video.codec, 'hevc');
+    assert.ok(prFramed.video.fps >= 59, `expected 60fps framed screen, got ${prFramed.video.fps}`);
+
+    // 2. Screen recording proxy must upgrade to crisp 1920x1080 (not blurry 960x540)
+    const edit = emptyEdit({ title: 'Explainer', fps: 30, width: 640, height: 360 });
+    edit.sources.A1 = { path: 'aroll.mov', duration: 2, fps: 30, width: 640, height: 360 };
+    edit.clips = [{ id: 'c1', src: 'A1', in: 0, out: 2 }];
+    edit.overlays = [{
+      id: 's1', kind: 'screen', layer: 'full', file: path.relative(tmp, framed.file),
+      at: { src: 'A1', t: 0 }, dur: 2, label: 'demo',
+      style: 'pip', pipShape: 'rounded', pipPos: 'bottom-left', pipSize: 0.32,
+    }];
+    await makeProxies(P, edit);
+    const prProxy = await probe(P.abs(edit.overlays[0].preview));
+    assert.equal(prProxy.video.width, 1920, 'screen proxy must be 1920px wide for readable UI text');
+    assert.equal(prProxy.video.height, 1080);
+
+    // 3. Export with rounded bottom-left A-roll PiP: red A-roll appears in bottom-left card, blue screen in bottom-right!
+    const ctx = await context(P, edit);
+    const out = path.join(tmp, 'explainer-pip.mp4');
+    execFileSync('ffmpeg', chunkArgs(ctx, 10, 20, out, 'h264'));
+    const raw = execFileSync('ffmpeg', ['-v', 'error', '-i', out, '-frames:v', '1', '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1']);
+    const at = (x, y) => { const o = (y * 640 + x) * 3; return [raw[o], raw[o + 1], raw[o + 2]]; };
+    const bl = at(85, 290); // inside bottom-left rounded A-roll card
+    const br = at(540, 290); // bottom-right (screen recording, no PiP here)
+    assert.ok(bl[0] > 140 && bl[2] < 60, `expected red A-roll in bottom-left PiP card, got rgb=${JSON.stringify(bl)}`);
+    assert.ok(br[2] > 100 && br[0] < 60, `expected blue screen recording in bottom-right, got rgb=${JSON.stringify(br)}`);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('render.mjs: 60fps B-roll at speed=0.5 on 30fps timeline plays every native 60fps frame 1:1 across chunk boundaries', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cdedit-slowmo-'));
+  try {
+    const P = makeProject(tmp);
+    const aroll = path.join(tmp, 'aroll.mov');
+    const broll60 = path.join(tmp, 'broll60.mov');
+    execFileSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'color=c=black:s=320x180:r=30:d=1.2', '-f', 'lavfi', '-i', 'sine=f=440:r=48000:d=1.2', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'pcm_s16le', aroll]);
+    // 60 fps B-roll (0.6s = 36 source frames) where frame N has luma = 20 + N*6 (strictly distinct every single 60fps frame!).
+    execFileSync('ffmpeg', [
+      '-v', 'error', '-y',
+      '-f', 'lavfi', '-i', "color=c=black:s=320x180:r=60:d=0.6,geq=lum='clip(20+N*6,0,245)':cb=128:cr=128",
+      '-f', 'lavfi', '-i', 'sine=f=660:r=48000:d=0.6',
+      '-c:v', 'libx264', '-crf', '10', '-pix_fmt', 'yuv420p', '-c:a', 'pcm_s16le', broll60,
+    ]);
+
+    const edit = emptyEdit({ title: 'SlowMo60to30', fps: 30, width: 320, height: 180 });
+    edit.sources.A1 = { path: 'aroll.mov', duration: 1.2, fps: 30, width: 320, height: 180 };
+    edit.clips = [{ id: 'c1', src: 'A1', in: 0, out: 1.2 }];
+    // 0.6s of 60fps source plays for 1.2s at 30fps (36 output frames), spanning a 0.5s chunk boundary, with slow-mo audio mixed.
+    edit.overlays = [{ id: 'b1', kind: 'broll', layer: 'full', file: 'broll60.mov', at: { src: 'A1', t: 0 }, dur: 1.2, speed: 0.5, volume: 0.3, label: 'slowmo' }];
+
+    const out = path.join(P.exports, 'slowmo.mp4');
+    await render(P, edit, { quality: 'final', codec: 'h264', chunkSeconds: 0.5, out });
+    assert.ok(fs.existsSync(out));
+
+    // Check frames 1..30: every single output frame must advance cleanly (~5-7 luma/frame, never duplicated pairs!)
+    const px = sampleCenterPixels(out, 320, 180, 32);
+    const luma = px.map(([r]) => r);
+    for (let f = 1; f < 30; f++) {
+      const step = luma[f] - luma[f - 1];
+      assert.ok(step >= 3 && step <= 12, `frame ${f - 1}->${f} must step smoothly by 1 native 60fps frame (got ${luma[f - 1]}->${luma[f]}, step=${step}): ${JSON.stringify(luma.slice(0, 30))}`);
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

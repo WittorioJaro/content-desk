@@ -240,6 +240,22 @@ test('#6 & #7: pixel QA gate catches EMPTY_SCENE, NO_MOTION, UPSCALED_IMAGE, EDG
   assert.ok(qaStatic.warnings.some((w) => w.startsWith('EDGE_CLIP')));
   assert.ok(qaStatic.warnings.some((w) => w.startsWith('FACE_OVERLAP')));
 
+  // Frozen opening (< 0.15% pixels changed in first 0.65s) -> FROZEN_OPENING hard error; subtle opening -> SLOW_OPENING warning
+  const movedSamples = [
+    { ...s1, t: 0, sig: new Uint8Array(64).fill(10) },
+    { ...s1, t: 0.65, sig: new Uint8Array(64).fill(10) },
+    { ...s1, t: 2.0, sig: new Uint8Array(64).fill(80) },
+    { ...s1, t: 3.5, sig: new Uint8Array(64).fill(120) },
+  ];
+  const qaFrozenOpen = evaluateSceneQA(movedSamples, { duration: 4, over: false, openingPixelDiff: 0.0004 });
+  assert.ok(qaFrozenOpen.errors.some((e) => e.startsWith('FROZEN_OPENING')), JSON.stringify(qaFrozenOpen));
+  const qaSlowOpen = evaluateSceneQA(movedSamples, { duration: 4, over: false, openingPixelDiff: 0.004 });
+  assert.equal(qaSlowOpen.errors.length, 0);
+  assert.ok(qaSlowOpen.warnings.some((w) => w.startsWith('SLOW_OPENING')), JSON.stringify(qaSlowOpen));
+  const qaFastOpen = evaluateSceneQA(movedSamples, { duration: 4, over: false, openingPixelDiff: 0.04 });
+  assert.equal(qaFastOpen.errors.length, 0);
+  assert.ok(!qaFastOpen.warnings.some((w) => w.startsWith('SLOW_OPENING')));
+
   // Continuity checks
   const e = TL.emptyEdit({ fps: 30, width: 1920, height: 1080 });
   e.sources.A1 = { path: 'a.mov', duration: 60 };

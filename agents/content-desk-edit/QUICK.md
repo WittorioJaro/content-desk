@@ -1,5 +1,10 @@
 # Quick changes to a Content Desk edit
 
+Keep temporary files in `$CDEDIT_WORK` (removed when the job ends). Never copy a project, recording,
+export or edit for testing or backup. Use the built-in timeline history. Keep permanent scene assets
+outside scratch. For playback checks use only `cdedit render --draft --from 0 --to 15` (30 seconds max).
+
+
 The edit already exists and the person is in the editor, reviewing it. `Edit/brief.md` lists what they asked
 for, usually as notes pinned to moments:
 `1. At 2:16 (A1@243.1, around "…words said there…"): add a zoom in here`.
@@ -23,10 +28,11 @@ Everything goes through **`cdedit`** (on the PATH, project folder = working dire
    - For a request to include project media across the video, inspect `cdedit assets` and its sheets,
      match the files to `cdedit script`, and sync simultaneous recordings. Preserve every existing cut.
      Report each file you skipped and why.
-   - **B-roll:** `cdedit broll search "what's said"` then `cdedit place --kind broll --file <path> --at … --dur 3`.
+   - **B-roll:** `cdedit broll search "what's said"` then `cdedit place --kind broll --file <path> --at … --dur 3`
+     (add `--speed 0.5` or `--speed auto` for native slow-mo on 60 fps B-roll — never pre-render half-speed copies with ffmpeg).
      Files they put in the project folder come first: `cdedit assets --no-sheets` lists them.
-   - **Their screen recording / an image / a screenshot:** `cdedit place --file <rel path> --at … --dur …`
-     (`--sync --style pip|full` for a recording made with the A-roll; `--kind image` for stills).
+   - **Their screen recording / a new screen demo / an image:** `cdedit place --file <rel path> --at … --dur …`
+     (`--sync --style pip|full` for a recording made with the A-roll; `--kind image` for stills). To record a fresh smooth 60 fps screen demo with auto-blur and zero pauses, rehearse off-camera (`cdedit screen inspect --url …` or `--app …`), perform in one take (`cdedit screen record` / `cdedit screen native --actions …`), then `cdedit screen frame <id>`.
    - **Products** Use `--template products --props '{"items":["OpenBot","T3 Code"]}'` with verified names or local logo images.
    - **Title, text, a number, a lower third:** `cdedit graphic new <new id> --template title|text|lower-third|callout|number|chapter --props '{"text":"…"}' --dur 3`,
      `cdedit place <id> --at …` (it finds the graphic by its id), after `cdedit graphic render <id>`.

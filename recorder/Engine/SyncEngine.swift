@@ -768,7 +768,7 @@ enum SyncEngine {
         url.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString).partial.\(url.pathExtension)")
     }
 
-    private static func publish(_ staging: URL, to destination: URL) throws {
+    static func publish(_ staging: URL, to destination: URL) throws {
         guard rename(staging.path, destination.path) == 0 else {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }

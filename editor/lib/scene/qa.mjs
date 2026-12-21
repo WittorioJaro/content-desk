@@ -213,7 +213,7 @@ export function frameDiff(a, b, tol = 8) {
   return n / (a.length / 4);
 }
 
-export function evaluateSceneQA(samples, { duration = 5, over = false, allowStatic = false, upscaledImages = [], impure = [], id = 'scene' } = {}) {
+export function evaluateSceneQA(samples, { duration = 5, over = false, allowStatic = false, upscaledImages = [], impure = [], openingPixelDiff = null, id = 'scene' } = {}) {
   const errors = [], warnings = [];
   if (!samples.length) return { errors, warnings, metrics: {} };
   // Every frame must be a pure function of t: the export renders in order, but the editor, stills, re-renders at a
@@ -233,6 +233,14 @@ export function evaluateSceneQA(samples, { duration = 5, over = false, allowStat
   const motionDiff = maxSignatureDiff(samples);
   if (!allowStatic && duration >= 1.2 && samples.length >= 4 && motionDiff === 0 && errors.length === 0) {
     errors.push(`NO_MOTION (${id}): every sampled frame across ${duration.toFixed(1)}s is pixel-identical — check that render() uses \`t\` / \`api.anim\` / \`api.out\``);
+  }
+  // Prevent still/frozen openings where the graphic sits motionless for ~0.65-1s before animation starts.
+  if (!allowStatic && duration >= 1.5 && openingPixelDiff != null && errors.length === 0) {
+    if (openingPixelDiff < 0.0015) {
+      errors.push(`FROZEN_OPENING (${id}): the first 0.65s is visually static (${(openingPixelDiff * 100).toFixed(2)}% pixels changed) — start visible eased motion immediately at t = 0 instead of holding a still opening frame`);
+    } else if (openingPixelDiff < 0.008) {
+      warnings.push(`SLOW_OPENING (${id}): barely perceptible motion in the first 0.65s (${(openingPixelDiff * 100).toFixed(2)}% pixels changed) — make the entrance animation read clearly from frame 0`);
+    }
   }
 
   for (const u of upscaledImages) {
@@ -273,6 +281,7 @@ export function evaluateSceneQA(samples, { duration = 5, over = false, allowStat
     warnings,
     metrics: {
       motionDiff,
+      openingPixelDiff: openingPixelDiff == null ? null : Math.round(openingPixelDiff * 10000) / 10000,
       visibleShare: Math.round(maxVis * 10000) / 10000,
       bounds: holdSample.bounds,
       faceOverlap: Math.round(maxFaceOv * 100) / 100,

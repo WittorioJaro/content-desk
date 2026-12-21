@@ -238,6 +238,10 @@ export async function renderHtmlScene(dir, o) {
   sheetTs.forEach((t, i) => { stillTimes[`s${i}`] = t; });
   const qaSamples = [];
   const sampleStride = Math.max(1, Math.floor(n / 18));
+  const openCheck1 = Math.min(n - 1, Math.round(0.35 * fps));
+  const openCheck2 = Math.min(n - 1, Math.round(0.65 * fps));
+  let frame0Buf = null;
+  let openingPixelDiff = null;
 
   const browser = await launchBrowser();
   const canvas = createCanvas(outW, outH);
@@ -261,10 +265,15 @@ export async function renderHtmlScene(dir, o) {
       ctx.clearRect(0, 0, outW, outH);
       ctx.drawImage(img, 0, 0, outW, outH);
       const buf = Buffer.from(canvas.data());
+      if (i === 0) frame0Buf = Buffer.from(buf);
+      else if (frame0Buf && (i === openCheck1 || i === openCheck2)) {
+        const d = frameDiff(frame0Buf, buf, 6);
+        openingPixelDiff = openingPixelDiff == null ? d : Math.max(openingPixelDiff, d);
+      }
       if (pureCheck.has(i)) pureCheck.set(i, Buffer.from(buf));
       const labels = want.get(i);
       if (labels) for (const k of labels) stills[k] = png;
-      if (labels || i % sampleStride === 0 || i === n - 1) {
+      if (labels || i % sampleStride === 0 || i === openCheck1 || i === openCheck2 || i === n - 1) {
         qaSamples.push(inspectFrame(buf, outW, outH, { t, over, face: o.face || null, pipRect: o.pipRect || null }));
       }
       await Promise.all(sinks.map((s) => s.write(buf)));
@@ -284,12 +293,13 @@ export async function renderHtmlScene(dir, o) {
     await browser.close().catch(() => {});
   }
   await writeStills(dir, stills, { over, outW, outH, stillTimes, backdropPng: o.backdropPng || null });
-  const qa = evaluateSceneQA(qaSamples, { duration, over, allowStatic: !!o.allowStatic, upscaledImages, impure, id: o.id || path.basename(dir) });
+  const qa = evaluateSceneQA(qaSamples, { duration, over, allowStatic: !!o.allowStatic, upscaledImages, impure, openingPixelDiff, id: o.id || path.basename(dir) });
   if (qa.errors.length && !o.force && !o.quick) {
     throw new UserError(`HTML graphic QA failed (inspect ${path.join(dir, 'sheet.jpg')}):\n- ${qa.errors.join('\n- ')}`);
   }
-  const info = { duration, layer, fps, width: outW, height: outH, frames: n, seconds: Math.round((Date.now() - t0) / 100) / 10, file: o.quick ? null : finalFile, preview: previewFile, html: true, qa };
-  writeJSON(path.join(dir, 'scene.json'), { ...cfg, html: true, duration, layer, rendered: o.quick ? cfg.rendered ?? null : duration, renderedAt: o.quick ? cfg.renderedAt : new Date().toISOString(), qa: { warnings: qa.warnings, metrics: qa.metrics } });
+  const renderedAt = o.quick ? cfg.renderedAt : new Date().toISOString();
+  const info = { duration, layer, fps, width: outW, height: outH, frames: n, seconds: Math.round((Date.now() - t0) / 100) / 10, file: o.quick ? null : finalFile, preview: previewFile, renderedAt, html: true, qa };
+  writeJSON(path.join(dir, 'scene.json'), { ...cfg, html: true, duration, layer, rendered: o.quick ? cfg.rendered ?? null : duration, renderedAt, qa: { warnings: qa.warnings, metrics: qa.metrics } });
   return info;
 }
 

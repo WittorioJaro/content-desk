@@ -39,6 +39,13 @@ export const LAYERS = ['full', 'over'];
 export const TEXT_KINDS = ['title', 'lower-third'];
 export const ZOOM_STYLES = ['push', 'punch'];
 export const OVERLAY_STYLES = ['full', 'pip'];
+export const PIP_POSITIONS = ['bottom-right', 'bottom-left', 'top-right', 'top-left'];
+export const PIP_SHAPES = ['circle', 'rounded'];
+/** Allowed native playback speeds for non-synced video overlays (e.g. 0.5 = 60 fps B-roll in 30 fps slow-mo). */
+export const SPEED_RANGE = { min: 0.25, max: 4 };
+export function overlaySpeed(o) {
+  return o && typeof o.speed === 'number' && Number.isFinite(o.speed) ? o.speed : 1;
+}
 /** Entrance/exit styles for an element (`anim.in` / `anim.out`); "default" is the scene's own. */
 export const ANIMS = ['default', 'none', 'fade', 'rise', 'pop', 'slide', 'wipe'];
 /** Burned-in caption styles (`edit.captions.style`); see captions.mjs. */
@@ -184,12 +191,12 @@ export function faceFocus(edit, src) {
   return f ? [f.x, f.y] : [0.5, 0.42];
 }
 
-/** The picture-in-picture circle: diameter and margin as fractions of the frame height. */
-export const PIP = { d: 0.27, margin: 0.05 };
+/** The picture-in-picture speaker overlay defaults: height fraction, margin, and size bounds. */
+export const PIP = { d: 0.27, margin: 0.05, minSize: 0.16, maxSize: 0.42 };
 
 /**
- * What goes in the circle: a square of side `q` (fraction of frame height) centered on (x, y) (fractions of the
- * frame), from the overlay's pipFocus, the edit's, or the face of the source playing.
+ * What goes in the PiP window: a crop around the face of size `q` (fraction of frame height) centered on (x, y)
+ * (fractions of the frame), from the overlay's pipFocus, the edit's, or the face of the source playing.
  */
 export function pipCrop(edit, o, src) {
   const f = edit?.sources?.[src || o?.sync?.src || Object.keys(edit?.sources || {})[0]]?.face;
@@ -198,11 +205,26 @@ export function pipCrop(edit, o, src) {
   return { x: at[0], y: at[1], q };
 }
 
-/** Logical 1920x1080 PiP circle bounding rect (matches export pipGeometry). */
-export function pipLogicalRect() {
-  const d = Math.round((1080 * PIP.d) / 2) * 2;
-  const m = Math.round((1080 * PIP.margin) / 2) * 2;
-  return { x: 1920 - d - m, y: 1080 - d - m, w: d, h: d };
+/** Exact PiP placement & shape for a `W x H` frame, shared 1:1 by export (`render.mjs`) and preview (`edit.js`). */
+export function pipLayout(W, H, o = {}) {
+  const even = (v) => Math.max(2, Math.round(v / 2) * 2);
+  const side = Math.min(W, H);
+  const shape = PIP_SHAPES.includes(o?.pipShape) ? o.pipShape : 'circle';
+  const pos = PIP_POSITIONS.includes(o?.pipPos) ? o.pipPos : 'bottom-right';
+  const size = Math.max(PIP.minSize, Math.min(PIP.maxSize, Number(o?.pipSize) || PIP.d));
+  const margin = even(side * PIP.margin);
+  const h = Math.min(side, even(side * size));
+  const w = shape === 'rounded' ? Math.min(Math.max(2, W - 2 * margin), even(h * (4 / 3))) : h;
+  const radius = shape === 'rounded' ? even(h * 0.12) : h / 2;
+  const x = pos.endsWith('left') ? margin : W - w - margin;
+  const y = pos.startsWith('top') ? margin : H - h - margin;
+  return { x, y, w, h, radius, shape, pos, size, margin };
+}
+
+/** Logical 1920x1080 PiP bounding rect (matches export pipGeometry). */
+export function pipLogicalRect(o = {}) {
+  const g = pipLayout(1920, 1080, o);
+  return { x: g.x, y: g.y, w: g.w, h: g.h };
 }
 
 /**
@@ -219,7 +241,8 @@ export function sceneContext(edit, o, lay = null) {
     const L0 = lay || layout(edit);
     const ovs = resolveOverlays(edit, L0);
     const me = ovs.find((x) => x.id === o.id);
-    if (me && ovs.some((x) => x.style === 'pip' && x.start < me.end && x.end > me.start)) pipRect = pipLogicalRect();
+    const pipOv = me && ovs.find((x) => x.style === 'pip' && x.start < me.end && x.end > me.start);
+    if (pipOv) pipRect = pipLogicalRect(pipOv);
   }
   return { face, pipRect };
 }
@@ -240,12 +263,13 @@ export function moveItem(edit, id, T) {
   return true;
 }
 
-/** Sets an overlay's (or zoom's) length in output seconds, within what its file allows. */
+/** Sets an overlay's (or zoom's) length in output seconds, within what its file allows (accounting for speed). */
 export function setDuration(edit, id, dur, { maxDur } = {}) {
   const it = (edit.overlays || []).find((o) => o.id === id) || (edit.zooms || []).find((z) => z.id === id);
   if (!it) return false;
   let d = Math.max(0.3, it.minDur || 0, dur);
-  if (maxDur != null) d = Math.min(d, maxDur - (it.trim || 0));
+  const sp = overlaySpeed(it);
+  if (maxDur != null) d = Math.min(d, Math.max(0.3, (maxDur - (it.trim || 0)) / sp));
   it.dur = r3(d);
   bump(edit);
   return true;
@@ -344,13 +368,107 @@ export function removeClip(edit, id) {
   return true;
 }
 
-// ---- face slivers ----------------------------------------------------------------------------------------------
+// ---- face slivers & full-frame transitions ---------------------------------------------------------------------
 
 /**
- * A full-frame overlay whose edge lands just short of a cut leaves a sliver of the A-roll: the face shows for a few
- * frames and then jumps (worse when the next clip is punched in). Edges closer to a cut than this go onto it.
+ * A full-frame overlay whose edge lands just short of a cut or another full-frame overlay leaves a brief flash
+ * (1-2+ frames) of A-roll. Gaps below this threshold are prohibited: close them (or overlap across exit/enter
+ * animations so one full-frame visual transitions directly into the next, not into A-roll).
  */
 export const SLIVER = 0.6;
+const GAP_TOL = 0.0015; // tolerates r3 (1 ms) quantization noise when integer frames already meet
+
+/** Output frame span [startF, endF) of a resolved overlay, matching render.mjs's Math.round(t * fps) 1:1. */
+export function overlayFrameRange(o, fps = 30) {
+  const r = fps > 0 ? fps : 30;
+  const startF = Math.round(o.start * r);
+  const endF = Math.round(o.end * r);
+  return { startF, endF, startT: startF / r, endT: endF / r };
+}
+
+/** Seconds at the end of a full-frame overlay where its exit fade/animation exposes what sits behind it. */
+export function exitAnimDur(o) {
+  if (!o) return 0;
+  const d = Math.max(0, o.dur ?? (o.end != null && o.start != null ? o.end - o.start : 0));
+  const fade = o.fadeOut > 0 ? Math.min(o.fadeOut, d) : 0;
+  const anim = o.anim?.out && o.anim.out !== 'default' && o.anim.out !== 'none'
+    ? Math.min(o.anim.outDur ?? 0.4, d) : 0;
+  return Math.max(fade, anim);
+}
+
+/** Seconds at the start of a full-frame overlay where its entrance fade/animation exposes what sits behind it. */
+export function enterAnimDur(o) {
+  if (!o) return 0;
+  const d = Math.max(0, o.dur ?? (o.end != null && o.start != null ? o.end - o.start : 0));
+  const fade = o.fadeIn > 0 ? Math.min(o.fadeIn, d) : 0;
+  const anim = o.anim?.in && o.anim.in !== 'default' && o.anim.in !== 'none'
+    ? Math.min(o.anim.inDur ?? 0.5, d) : 0;
+  return Math.max(fade, anim);
+}
+
+/**
+ * Maximum allowed overlap (s) between two consecutive `full`-layer overlays: allows overlapping by the exit/enter
+ * animation duration (or a 1-2 frame safety buffer) so animations transition into the next visual, not A-roll,
+ * while still rejecting arbitrary overlaps or either overlay swallowing the other.
+ */
+export function allowedFullOverlap(a, b, fps = 30) {
+  const r = fps > 0 ? fps : 30;
+  const trans = Math.max(exitAnimDur(a), enterAnimDur(b));
+  const safety = Math.max(EPS, 2.5 / r);
+  const max = trans > 0 ? trans + Math.max(EPS, 2 / r) : safety;
+  const aDur = Math.max(0, a.end - a.start), bDur = Math.max(0, b.end - b.start);
+  const cap = Math.max(0, Math.min(aDur, bDur) - Math.max(EPS, 1 / r));
+  return Math.min(max, cap);
+}
+
+/**
+ * Compositing plan for `full`-layer overlays, shared 1:1 by export (`render.mjs`) and preview (`edit.js`).
+ * Returns `{ order, rank, suppressFadeOut }`:
+ * - `order`: `full` overlays bottom-to-top so an outgoing exit animation draws ABOVE the incoming opaque overlay
+ *   (animating out into the next clip, never A-roll), and an incoming entrance animation draws ABOVE the outgoing
+ *   opaque overlay.
+ * - `rank`: Map<id, number> (higher draws on top).
+ * - `suppressFadeOut`: Set<id> of outgoing overlays whose `fadeOut` is covered by an overlapping incoming overlay's
+ *   `fadeIn` on top (keeping the lower clip opaque so crossfades never bleed A-roll through).
+ */
+export function fullTransitionPlan(ovs, fps = 30) {
+  const r = fps > 0 ? fps : 30;
+  const full = (ovs || []).filter((o) => o.layer === 'full').sort((a, b) => a.start - b.start);
+  const n = full.length;
+  const adj = Array.from({ length: n }, () => []);
+  const indeg = new Array(n).fill(0);
+  const suppressFadeOut = new Set();
+  for (let i = 0; i < n; i++) {
+    const a = full[i], aR = overlayFrameRange(a, r);
+    for (let j = i + 1; j < n; j++) {
+      const b = full[j], bR = overlayFrameRange(b, r);
+      if (bR.startF >= aR.endF) break;
+      const aExit = exitAnimDur(a), bEnter = enterAnimDur(b);
+      if (aExit > 0 && bEnter === 0) {
+        adj[j].push(i);
+        indeg[i]++;
+      } else {
+        adj[i].push(j);
+        indeg[j]++;
+        if (aExit > 0 && bEnter > 0 && bR.startF <= Math.round((a.end - aExit) * r) + 1) {
+          suppressFadeOut.add(a.id);
+        }
+      }
+    }
+  }
+  const order = [];
+  const ready = [];
+  for (let i = 0; i < n; i++) if (indeg[i] === 0) ready.push(i);
+  while (ready.length) {
+    ready.sort((x, y) => x - y);
+    const u = ready.shift();
+    order.push(full[u]);
+    for (const v of adj[u]) if (--indeg[v] === 0) ready.push(v);
+  }
+  if (order.length < n) for (const o of full) if (!order.includes(o)) order.push(o);
+  const rank = new Map(order.map((o, i) => [o.id, i]));
+  return { order, rank, suppressFadeOut };
+}
 
 /** Cuts on the output clock (clip boundaries, not the start or end of the video). */
 export function cutTimes(lay) {
@@ -359,67 +477,192 @@ export function cutTimes(lay) {
 }
 
 /**
- * Every sliver of A-roll between a full-frame overlay and a cut (or the next full-frame overlay):
- * [{ id, edge: 'end' | 'start', gap (s), to (output time the edge belongs on), other? (overlay id) }].
+ * Every unintended brief flash/sliver of A-roll:
+ * - a gap (< SLIVER, even 1-2 frames or > 1.5 ms) between two consecutive `full` overlays;
+ * - an exit/entrance fade or animation between adjacent `full` overlays that exposes A-roll instead of overlapping;
+ * - a `full` overlay starting or ending < SLIVER from a cut.
+ * Returns [{ id, edge: 'end' | 'start', kind: 'gap' | 'transition' | 'cut', gap (s), frames, to, other?, fade? }].
  */
 export function slivers(edit, lay = layout(edit)) {
   lay = L(lay);
-  const half = 0.5 / (edit.fps || 30), cuts = cutTimes(lay), out = [];
+  const fps = edit.fps || 30, cuts = cutTimes(lay), out = [];
   const full = resolveOverlays(edit, lay).filter((o) => o.layer === 'full' && o.end - o.start > 0.3);
   full.forEach((o, i) => {
+    const aR = overlayFrameRange(o, fps);
     const next = full[i + 1];
-    const gapNext = next ? next.start - o.end : Infinity;
-    if (gapNext > half && gapNext < SLIVER) { out.push({ id: o.id, edge: 'end', gap: r3(gapNext), to: r3(next.start), other: next.id }); return; }
-    const c = cuts.find((t) => t - o.end > half && t - o.end < SLIVER && t > o.start + 0.5);
-    if (c != null && !(next && next.start < c)) out.push({ id: o.id, edge: 'end', gap: r3(c - o.end), to: r3(c) });
+    if (next) {
+      const bR = overlayFrameRange(next, fps);
+      const gapNext = next.start - o.end;
+      const frameGap = bR.startF - aR.endF;
+      const aExit = exitAnimDur(o), bEnter = enterAnimDur(next);
+      const reqOverlap = Math.max(aExit, bEnter);
+      if (gapNext < SLIVER && reqOverlap > 0) {
+        if (aExit > 0 && bEnter === 0) {
+          const aOpaqueEnd = o.end - aExit;
+          const exposed = next.start - aOpaqueEnd;
+          const exposedF = bR.startF - Math.round(aOpaqueEnd * fps);
+          if (exposedF >= 1 || exposed > GAP_TOL) {
+            out.push({ id: o.id, edge: 'end', kind: 'transition', fade: 'out', gap: r3(exposed), frames: Math.max(1, exposedF), to: r3(aOpaqueEnd), other: next.id });
+            return;
+          }
+        } else if (bEnter > 0 && aExit === 0) {
+          const bOpaqueStart = next.start + bEnter;
+          const exposed = bOpaqueStart - o.end;
+          const exposedF = Math.round(bOpaqueStart * fps) - aR.endF;
+          if (exposedF >= 1 || exposed > GAP_TOL) {
+            out.push({ id: o.id, edge: 'end', kind: 'transition', fade: 'in', gap: r3(exposed), frames: Math.max(1, exposedF), to: r3(bOpaqueStart), other: next.id });
+            return;
+          }
+        } else {
+          const targetStart = o.end - reqOverlap;
+          const exposed = next.start - targetStart;
+          const exposedF = bR.startF - Math.round(targetStart * fps);
+          if (exposedF >= 1 || exposed > GAP_TOL) {
+            out.push({ id: o.id, edge: 'end', kind: 'transition', fade: 'both', gap: r3(exposed), frames: Math.max(1, exposedF), to: r3(targetStart), other: next.id });
+            return;
+          }
+        }
+      }
+      if ((frameGap >= 1 || gapNext > GAP_TOL) && gapNext < SLIVER) {
+        out.push({ id: o.id, edge: 'end', kind: 'gap', gap: r3(gapNext), frames: Math.max(0, frameGap), to: r3(next.start), other: next.id });
+        return;
+      }
+    }
+    const c = cuts.find((t) => t > o.end && t - o.end < SLIVER && ((Math.round(t * fps) - aR.endF >= 1) || t - o.end > GAP_TOL) && t > o.start + 0.5);
+    if (c != null && !(next && next.start <= c + GAP_TOL)) {
+      out.push({ id: o.id, edge: 'end', kind: 'cut', gap: r3(c - o.end), frames: Math.max(0, Math.round(c * fps) - aR.endF), to: r3(c) });
+    }
   });
   for (const o of full) {
-    const prev = full.filter((x) => x !== o && x.end <= o.start + 1e-6).pop();
-    if (prev && o.start - prev.end < SLIVER) continue; // reported as the previous one's end
-    const c = [...cuts].reverse().find((t) => o.start - t > half && o.start - t < SLIVER && t < o.end - 0.5);
-    if (c != null) out.push({ id: o.id, edge: 'start', gap: r3(o.start - c), to: r3(c) });
+    const oR = overlayFrameRange(o, fps);
+    const prev = full.filter((x) => x !== o && x.end <= o.start + SLIVER).pop();
+    if (prev && o.start - prev.end < SLIVER) continue; // reported on the previous overlay's end
+    const c = [...cuts].reverse().find((t) => o.start > t && o.start - t < SLIVER && ((oR.startF - Math.round(t * fps) >= 1) || o.start - t > GAP_TOL) && t < o.end - 0.5);
+    if (c != null) {
+      out.push({ id: o.id, edge: 'start', kind: 'cut', gap: r3(o.start - c), frames: Math.max(0, oR.startF - Math.round(c * fps)), to: r3(c) });
+    }
   }
   return out;
 }
 
 /**
- * Puts sliver edges on the cut: an end is extended to it (or, for a rendered graphic, which keeps its length, the
- * graphic slides later); a start moves back to it and the overlay grows so its end stays. `only` limits it to some
- * overlays (default: all but the ones made by hand). `maxDur` maps an overlay id to the longest it can be (its file).
- * `grow`: a graphic may change length too (it then needs a new render).
- * Returns what changed: [{ id, edge, gap, to }].
+ * Closes sliver gaps and overlaps adjacent transitions so A-roll never flashes between full-frame overlays or at cuts:
+ * - a gap before a cut or next overlay extends the outgoing overlay (or slides a fixed-length graphic, or pulls back
+ *   the incoming overlay's start when adjusting `other`);
+ * - an exposed exit/enter animation between two consecutive full-frame overlays overlaps them across the transition
+ *   so the exit animates directly into the next visual, not A-roll.
+ * `only` limits which overlay ids may be modified (default: all non-`user` overlays).
+ * `maxDur` maps an overlay id to its media file duration. `grow`: rendered graphics may change length too.
+ * Returns what changed: [{ id, edge, kind, gap, to, other? }].
  */
 export function fixSlivers(edit, { only, maxDur = {}, grow = false } = {}) {
   const done = [], tried = new Set();
-  const mineOf = (e, id) => slivers(e).filter((x) => x.id === id || x.other === id).length;
+  const canTouch = (id) => (only ? only.includes(id) : !(edit.overlays.find((o) => o.id === id)?.user));
+  const mineOf = (e, id, other) => slivers(e).filter((x) => x.id === id || x.other === id || (other && (x.id === other || x.other === other))).length;
+
+  const tryApply = (mutate, x) => {
+    const trial = JSON.parse(JSON.stringify(edit));
+    const lay = layout(trial);
+    if (!mutate(trial, lay)) return false;
+    if (mineOf(trial, x.id, x.other) >= mineOf(edit, x.id, x.other)) return false;
+    // Allow fixing one sliver without introducing any brand-new non-sliver error (or increasing total errors).
+    if (check(trial).errors.length >= check(edit).errors.length) return false;
+    edit.overlays = trial.overlays;
+    done.push(x);
+    return true;
+  };
+
+  const capOf = (o) => (maxDur[o.id] != null && !o.sync ? (maxDur[o.id] - (o.trim || 0)) / overlaySpeed(o) : Infinity);
+  const canGrowLen = (o) => !o.scene || grow;
+
+  const pullStart = (trial, lay, targetId, newStart) => {
+    const o = trial.overlays.find((k) => k.id === targetId);
+    const r = resolveOverlays(trial, lay).find((k) => k.id === targetId);
+    if (!o || !r) return false;
+    const shift = r.start - newStart;
+    if (shift <= 0 || newStart < 0) return false;
+    const s = outToSrc(lay, newStart + 1e-4);
+    if (!s) return false;
+    const isMedia = !o.scene && !o.sync && o.kind !== 'image';
+    const sp = overlaySpeed(o);
+    if (canGrowLen(o)) {
+      const nextTrim = isMedia ? Math.max(0, (o.trim || 0) - shift * sp) : (o.trim || 0);
+      const cap = maxDur[o.id] != null && !o.sync ? (maxDur[o.id] - nextTrim) / sp : Infinity;
+      if (r.end - newStart <= cap + 1e-6) {
+        o.at = { src: s.src, t: r3(s.t) };
+        o.dur = r3(r.end - newStart);
+        if (isMedia && o.trim != null) o.trim = r3(nextTrim);
+        return true;
+      }
+      // If file can't stretch longer, slide the overlay earlier keeping its length.
+      o.at = { src: s.src, t: r3(s.t) };
+      return true;
+    }
+    // Fixed-length graphic: slide earlier.
+    o.at = { src: s.src, t: r3(s.t) };
+    return true;
+  };
+
+  const extendEnd = (trial, lay, targetId, newEnd) => {
+    const o = trial.overlays.find((k) => k.id === targetId);
+    const r = resolveOverlays(trial, lay).find((k) => k.id === targetId);
+    if (!o || !r) return false;
+    const delta = newEnd - r.end;
+    if (delta <= 0) return false;
+    if (!canGrowLen(o)) {
+      const s = outToSrc(lay, r.start + delta);
+      if (!s) return false;
+      o.at = { src: s.src, t: s.t };
+      return true;
+    }
+    if (r.end - r.start + delta <= capOf(o) + 1e-6) {
+      o.dur = r3(o.dur + delta);
+      return true;
+    }
+    return false;
+  };
+
   for (let pass = 0; pass < 20; pass++) {
     const lay = layout(edit);
-    const list = slivers(edit, lay).filter((x) => !tried.has(`${x.id}:${x.edge}:${x.to}`) && (only ? only.includes(x.id) : !(edit.overlays.find((o) => o.id === x.id)?.user)));
+    const list = slivers(edit, lay).filter((x) => !tried.has(`${x.id}:${x.edge}:${x.to}:${x.other || ''}`) && (canTouch(x.id) || (x.other && canTouch(x.other))));
     if (!list.length) break;
     const x = list[0];
-    tried.add(`${x.id}:${x.edge}:${x.to}`);
-    // Try it on a copy: keep it only if this overlay ends up with fewer slivers (a graphic keeps its length, so
-    // moving one edge moves the other too).
-    const trial = JSON.parse(JSON.stringify(edit));
-    const o = trial.overlays.find((k) => k.id === x.id), r = resolveOverlays(trial, lay).find((k) => k.id === x.id);
-    if (!o || !r) continue;
-    const cap = maxDur[o.id] != null && !o.sync ? maxDur[o.id] - (o.trim || 0) : Infinity;
-    const fixed = !o.scene || grow; // its length can change
-    if (x.edge === 'end') {
-      if (!fixed) { const s = outToSrc(lay, r.start + x.gap); if (!s) continue; o.at = { src: s.src, t: s.t }; }
-      else if (r.end - r.start + x.gap <= cap + 1e-6) o.dur = r3(o.dur + x.gap);
-      else continue;
-    } else {
-      if (fixed && r.end - r.start + x.gap > cap + 1e-6) continue;
-      const s = outToSrc(lay, x.to + 1e-4);
-      if (!s) continue;
-      o.at = { src: s.src, t: r3(s.t) };
-      if (fixed) o.dur = r3(o.dur + x.gap);
+    tried.add(`${x.id}:${x.edge}:${x.to}:${x.other || ''}`);
+
+    if (x.kind === 'transition' && x.other) {
+      let fixed = false;
+      if (x.fade === 'in') {
+        if (canTouch(x.id)) fixed = tryApply((tr, l) => extendEnd(tr, l, x.id, x.to), x);
+        if (!fixed && canTouch(x.other)) {
+          const rA = resolveOverlays(edit, lay).find((k) => k.id === x.id);
+          const rB = resolveOverlays(edit, lay).find((k) => k.id === x.other);
+          const targetStart = rA && rB ? rA.end - enterAnimDur(rB) : x.to;
+          fixed = tryApply((tr, l) => pullStart(tr, l, x.other, targetStart), { ...x, id: x.other, edge: 'start', to: r3(targetStart) });
+        }
+      } else {
+        // Outgoing overlay fades/animates out: pull incoming overlay earlier under the exit animation, else extend outgoing.
+        if (canTouch(x.other)) fixed = tryApply((tr, l) => pullStart(tr, l, x.other, x.to), { ...x, id: x.other, edge: 'start' });
+        if (!fixed && canTouch(x.id)) {
+          const rA = resolveOverlays(edit, lay).find((k) => k.id === x.id);
+          const rB = resolveOverlays(edit, lay).find((k) => k.id === x.other);
+          const req = Math.max(exitAnimDur(rA), enterAnimDur(rB));
+          const targetEnd = rB ? rB.start + req : x.to;
+          fixed = tryApply((tr, l) => extendEnd(tr, l, x.id, targetEnd), { ...x, to: r3(targetEnd) });
+        }
+      }
+      continue;
     }
-    if (mineOf(trial, x.id) >= mineOf(edit, x.id) || check(trial).errors.length > check(edit).errors.length) continue;
-    const ov = edit.overlays.find((k) => k.id === x.id);
-    ov.at = o.at; ov.dur = o.dur;
-    done.push(x);
+
+    if (x.edge === 'end') {
+      let fixed = false;
+      if (canTouch(x.id)) fixed = tryApply((tr, l) => extendEnd(tr, l, x.id, x.to), x);
+      if (!fixed && x.other && canTouch(x.other)) {
+        const rA = resolveOverlays(edit, lay).find((k) => k.id === x.id);
+        if (rA) fixed = tryApply((tr, l) => pullStart(tr, l, x.other, rA.end), { ...x, id: x.other, edge: 'start', to: r3(rA.end) });
+      }
+    } else if (canTouch(x.id)) {
+      tryApply((tr, l) => pullStart(tr, l, x.id, x.to), x);
+    }
   }
   if (done.length) bump(edit);
   return done;
@@ -500,11 +743,21 @@ export function check(edit, { files } = {}) {
     if (o.anim) for (const k of ['in', 'out']) if (o.anim[k] && !ANIMS.includes(o.anim[k])) E(`overlay ${o.id}: anim.${k} must be one of ${ANIMS.join(', ')}`);
     if (!(o.dur > 0)) E(`overlay ${o.id}: dur must be > 0`);
     if ((o.trim || 0) < 0) E(`overlay ${o.id}: trim can't be negative`);
+    if (o.speed != null) {
+      if (typeof o.speed !== 'number' || !Number.isFinite(o.speed) || o.speed < SPEED_RANGE.min || o.speed > SPEED_RANGE.max) {
+        E(`overlay ${o.id}: speed must be between ${SPEED_RANGE.min} and ${SPEED_RANGE.max} (got ${o.speed})`);
+      }
+      if (o.speed !== 1 && o.sync) E(`overlay ${o.id}: a synced recording cannot change speed (its picture follows the A-roll)`);
+      if (o.speed !== 1 && (o.scene || o.kind === 'image')) E(`overlay ${o.id}: speed applies only to video overlays`);
+    }
     if (!o.label) W(`overlay ${o.id}: add a short label (it's what the editor shows)`);
     atOk(o, 'overlay');
     if (o.minDur && o.dur < o.minDur - EPS) E(`overlay ${o.id}: ${o.dur}s is shorter than its animation needs (${o.minDur}s, or its last beat gets cut off): make it longer or move its beats earlier`);
     if (o.style && !OVERLAY_STYLES.includes(o.style)) E(`overlay ${o.id}: style must be ${OVERLAY_STYLES.join(' or ')}`);
-    if (o.style === 'pip' && o.layer !== 'full') E(`overlay ${o.id}: style "pip" (the speaker in a circle) needs layer "full"`);
+    if (o.style === 'pip' && o.layer !== 'full') E(`overlay ${o.id}: style "pip" (the speaker overlay) needs layer "full"`);
+    if (o.pipPos && !PIP_POSITIONS.includes(o.pipPos)) E(`overlay ${o.id}: pipPos must be one of ${PIP_POSITIONS.join(', ')}`);
+    if (o.pipShape && !PIP_SHAPES.includes(o.pipShape)) E(`overlay ${o.id}: pipShape must be ${PIP_SHAPES.join(' or ')}`);
+    if (o.pipSize != null && !(o.pipSize >= PIP.minSize && o.pipSize <= PIP.maxSize)) E(`overlay ${o.id}: pipSize must be between ${PIP.minSize} and ${PIP.maxSize}`);
     if (o.sync) {
       if (!sources[o.sync.src]) E(`overlay ${o.id}: sync.src "${o.sync.src}" is not a source`);
       if (typeof o.sync.start !== 'number') E(`overlay ${o.id}: sync.start must be the source time the recording starts at (run \`cdedit sync\`)`);
@@ -512,20 +765,27 @@ export function check(edit, { files } = {}) {
     }
     if (files && o.file) {
       const f = files[o.file];
+      const sp = overlaySpeed(o);
       if (f === null) E(`overlay ${o.id}: file not found: ${o.file}`);
-      else if (f && f.duration > 0 && !f.image && !o.sync && (o.trim || 0) + o.dur > f.duration + EPS) {
+      else if (f && f.duration > 0 && !f.image && !o.sync && (o.trim || 0) + o.dur * sp > f.duration + EPS) {
         if (o.scene) E(`overlay ${o.id}: ${o.dur}s is longer than its render (${f.duration.toFixed(2)}s): re-render it with \`cdedit graphic render ${o.id}\``);
+        else if (sp !== 1) E(`overlay ${o.id}: trim ${o.trim || 0} + dur ${o.dur} × speed ${sp} (${((o.trim || 0) + o.dur * sp).toFixed(2)}s) runs past the end of ${o.file} (${f.duration.toFixed(2)}s)`);
         else E(`overlay ${o.id}: trim ${o.trim || 0} + dur ${o.dur} runs past the end of ${o.file} (${f.duration.toFixed(2)}s)`);
       }
     }
   }
   const ovs = resolveOverlays(edit, lay);
+  const fps = edit.fps || 30;
   for (const layer of LAYERS) {
     // Elements made in the editor stack freely on the "over" layer (the person placed them on purpose).
     const xs = ovs.filter((o) => o.layer === layer && !(layer === 'over' && o.user));
     for (let i = 1; i < xs.length; i++) {
       const a = xs[i - 1], b = xs[i];
-      if (b.start < a.end - EPS) E(`overlays ${a.id} and ${b.id} overlap on the "${layer}" layer (${a.start.toFixed(2)}–${a.end.toFixed(2)} and ${b.start.toFixed(2)}–${b.end.toFixed(2)}): move or shorten one`);
+      const allow = layer === 'full' ? allowedFullOverlap(a, b, fps) : EPS;
+      if (b.start < a.end - allow) E(`overlays ${a.id} and ${b.id} overlap on the "${layer}" layer (${a.start.toFixed(2)}–${a.end.toFixed(2)} and ${b.start.toFixed(2)}–${b.end.toFixed(2)}): move or shorten one`);
+      if (layer === 'full' && i >= 2 && b.start < xs[i - 2].end - EPS) {
+        E(`overlays ${xs[i - 2].id}, ${a.id} and ${b.id} stack three-deep on the "full" layer: only two may overlap for a transition`);
+      }
     }
   }
   const texts = ovs.filter((o) => TEXT_KINDS.includes(o.kind));
@@ -540,8 +800,20 @@ export function check(edit, { files } = {}) {
     if (o.start + o.dur > lay.duration + EPS) W(`overlay ${o.id} runs past the end of the video`);
   }
   for (const x of slivers(edit, lay)) {
-    const what = x.other ? `the face shows for ${x.gap.toFixed(2)} s between ${x.id} and ${x.other}` : x.edge === 'end' ? `${x.id} ends ${x.gap.toFixed(2)} s before a cut, so the face shows for ${Math.round(x.gap * (edit.fps || 30))} frames and then jumps` : `${x.id} starts ${x.gap.toFixed(2)} s after a cut, so the face flashes for ${Math.round(x.gap * (edit.fps || 30))} frames first`;
-    W(`${what}: put the edge on ${x.other ? x.other + "'s start" : 'the cut'} (out ${x.to.toFixed(2)}) or at least ${SLIVER} s away`);
+    const frames = x.frames ?? Math.round(x.gap * fps);
+    const frameTxt = frames === 1 ? '1 frame' : frames > 1 ? `${frames} frames` : `${Math.round(x.gap * 1000)} ms`;
+    if (x.kind === 'transition') {
+      const who = x.fade === 'in'
+        ? `${x.other} animates in over A-roll right after ${x.id} (${frameTxt}, ${x.gap.toFixed(2)} s exposed)`
+        : `${x.id} animates out into A-roll right before ${x.other} (${frameTxt}, ${x.gap.toFixed(2)} s exposed)`;
+      E(`${who}: overlap ${x.id} and ${x.other} across the transition (put ${x.other}'s start on out ${x.to.toFixed(2)} or extend ${x.id}) so it animates into ${x.other}, not A-roll`);
+    } else if (x.other) {
+      E(`A-roll flashes for ${frameTxt} (${x.gap.toFixed(2)} s) between ${x.id} and ${x.other}: close the gap onto ${x.other}'s start (out ${x.to.toFixed(2)}) or leave at least ${SLIVER} s of A-roll`);
+    } else if (x.edge === 'end') {
+      E(`${x.id} ends ${x.gap.toFixed(2)} s (${frameTxt}) before a cut, so the face flashes and then jumps: put the edge on the cut (out ${x.to.toFixed(2)}) or at least ${SLIVER} s away`);
+    } else {
+      E(`${x.id} starts ${x.gap.toFixed(2)} s (${frameTxt}) after a cut, so the face flashes first: put the edge on the cut (out ${x.to.toFixed(2)}) or at least ${SLIVER} s away`);
+    }
   }
   const zs = resolveZooms(edit, lay);
   for (const z of edit.zooms || []) {

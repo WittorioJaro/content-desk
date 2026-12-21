@@ -28,6 +28,7 @@ jobs:
           rustup default stable
       - name: Test shared models and player
         run: |
+          make test-storage
           node --test app/bench/*.test.mjs
           swift run ContentDeskChecks
       - name: Build and verify

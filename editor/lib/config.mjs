@@ -127,7 +127,7 @@ export function project(dir) {
     screens: path.join(edit, 'screens'),
     proxies: path.join(edit, 'proxies'),
     luts: path.join(edit, 'luts'),
-    work: path.join(edit, 'work'),
+    work: process.env.CDEDIT_WORK || path.join(edit, 'work'),
     exports: path.join(root, 'Exports'),
     rel: (abs) => (abs.startsWith(root + path.sep) ? path.relative(root, abs) : abs),
     abs: (p) => (path.isAbsolute(p) ? p : path.join(root, p)),

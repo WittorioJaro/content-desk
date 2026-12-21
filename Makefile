@@ -4,6 +4,12 @@
 # needs node) and the Swift server checks.
 test: test-app test-server test-reliability
 
+.PHONY: test-storage
+test-storage: recorder/build/recoverycheck
+	cd app && cargo test --locked -p content-desk-app agent_scratch
+	recorder/build/recoverycheck --scratch-test
+	node --test app/bench/storage.test.mjs editor/test/export-file.test.mjs editor/test/archive.test.mjs
+
 .PHONY: test-reliability
 test-reliability: test-editor test-recorder test-transfer test-media
 	python3 recorder/Tests/verify-ui.py --self-test

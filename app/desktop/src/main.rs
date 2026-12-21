@@ -791,9 +791,9 @@ fn edit_save(core: State<'_, C>, id: String, edit: Value, base_rev: i64) -> Valu
 
 /// Starts the editing agent with this brief (`resume`: a revision of the last edit).
 #[tauri::command]
-fn edit_start(core: State<'_, C>, id: String, brief: String, resume: bool, quick: Option<bool>, model: Option<String>, provider: Option<editjob::Provider>) -> Value {
+fn edit_start(core: State<'_, C>, id: String, brief: String, resume: bool, quick: Option<bool>, model: Option<String>, provider: Option<editjob::Provider>, effort: Option<String>) -> Value {
     let core = core.inner().clone();
-    let r = edit_folder(&core, &id).and_then(|f| core.edit.start(&f, &brief, resume, quick.unwrap_or(false), model, provider.unwrap_or_default()).map(|_| f));
+    let r = edit_folder(&core, &id).and_then(|f| core.edit.start(&f, &brief, resume, quick.unwrap_or(false), model, provider.unwrap_or_default(), effort).map(|_| f));
     match r {
         Ok(f) => json!({ "ok": true, "state": core.edit.state(&f) }),
         Err(e) => json!({ "ok": false, "error": e }),
@@ -802,9 +802,9 @@ fn edit_start(core: State<'_, C>, id: String, brief: String, resume: bool, quick
 
 /// Resumes an interrupted editing session (`Edit/session.json`), keeping the timeline and log intact.
 #[tauri::command]
-fn edit_resume(core: State<'_, C>, id: String, message: Option<String>, model: Option<String>) -> Value {
+fn edit_resume(core: State<'_, C>, id: String, message: Option<String>, model: Option<String>, effort: Option<String>) -> Value {
     let core = core.inner().clone();
-    let r = edit_folder(&core, &id).and_then(|f| core.edit.resume(&f, message, model).map(|_| f));
+    let r = edit_folder(&core, &id).and_then(|f| core.edit.resume(&f, message, model, effort).map(|_| f));
     match r {
         Ok(f) => json!({ "ok": true, "state": core.edit.state(&f) }),
         Err(e) => json!({ "ok": false, "error": e }),

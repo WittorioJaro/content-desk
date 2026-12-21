@@ -6,7 +6,6 @@
 // Creates <out-dir>/home (CONTENT_DESK_HOME) and <out-dir>/projects/Test Project (copied Edit/ + stub Recordings/).
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
 
 const src = process.argv[2] || path.join(process.env.HOME, 'Movies/Content Desk/Test Project');
 const out = path.resolve(process.argv[3] || '/tmp/wd-playback-fixture');
@@ -17,16 +16,17 @@ if (!fs.existsSync(path.join(src, 'Edit/edit.json'))) {
 
 const homeDir = path.join(out, 'home');
 const projDir = path.join(out, 'projects', 'Test Project');
-fs.rmSync(out, { recursive: true, force: true });
+fs.mkdirSync(path.dirname(out), { recursive: true });
+fs.mkdirSync(out, { mode: 0o700 });
 fs.mkdirSync(homeDir, { recursive: true });
 fs.mkdirSync(projDir, { recursive: true });
 
-// Clone Edit/ (APFS copy-on-write on macOS when on the same volume, fast fallback otherwise).
-try {
-  execFileSync('cp', ['-Rc', path.join(src, 'Edit'), path.join(projDir, 'Edit')]);
-} catch {
-  execFileSync('cp', ['-R', path.join(src, 'Edit'), path.join(projDir, 'Edit')]);
-}
+// Playback needs proxies and scene assets. Never bring over render chunks or links to live media.
+const edit = path.join(src, 'Edit');
+fs.cpSync(edit, path.join(projDir, 'Edit'), {
+  recursive: true, mode: fs.constants.COPYFILE_FICLONE,
+  filter: file => file !== path.join(edit, 'work') && !fs.lstatSync(file).isSymbolicLink(),
+});
 if (fs.existsSync(path.join(src, 'Video.md'))) {
   fs.copyFileSync(path.join(src, 'Video.md'), path.join(projDir, 'Video.md'));
 }

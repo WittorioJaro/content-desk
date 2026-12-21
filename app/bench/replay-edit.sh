@@ -7,6 +7,8 @@ bundle="$PWD/app/target/bundle/Content Desk.app"
 codesign --verify --deep --strict "$bundle"
 mkdir -p recorder/build
 run=$(mktemp -d "$PWD/recorder/build/replay-edit-XXXXXX")
+# Keep small reports and screenshots only, including after a failed assertion.
+trap 'rm -rf "$run"/{cut,export}/{home,projects}' EXIT
 echo "Evidence in $run"
 run_ui() {
   local name=$1 script=$2

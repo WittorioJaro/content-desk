@@ -396,11 +396,12 @@ dependencies = [
 
 [[package]]
 name = "content-desk-app"
-version = "3.1.1"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "block2",
  "chrono",
+ "libc",
  "notify",
  "objc2",
  "objc2-app-kit",
@@ -410,6 +411,7 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tauri-plugin-updater",
+ "tempfile",
  "tokio",
  "urlencoding",
  "wd-core",
@@ -4425,7 +4427,7 @@ dependencies = [
 
 [[package]]
 name = "wd-core"
-version = "3.1.1"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "chrono",

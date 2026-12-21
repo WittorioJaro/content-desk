@@ -6,6 +6,7 @@
 // zooms as transforms, so what you see is what exports) and a timeline where you move and resize overlays and
 // zooms and trim or drop A-roll clips. Everything goes through ../shared/timeline.mjs, the same code the toolkit
 // uses, and lands in Edit/edit.json.
+import { archivePanel, archiveProgress } from './archive.js';
 import * as TL from '../shared/timeline.mjs';
 import * as HS from '../shared/house-style.mjs';
 import * as CAP from '../shared/captions.mjs';
@@ -52,8 +53,23 @@ const ICON = {
   check: '<path d="M5 12.5l4.5 4.5L19 7.5"/>',
   x: '<path d="M6.5 6.5l11 11M17.5 6.5l-11 11"/>',
   note: '<path d="M5 5.5h14a1.5 1.5 0 0 1 1.5 1.5v8.5a1.5 1.5 0 0 1-1.5 1.5H10l-4.5 3.5V17H5a1.5 1.5 0 0 1-1.5-1.5V7A1.5 1.5 0 0 1 5 5.5z"/>',
+  arrowUp: '<path d="M12 18.5V5.5M6.5 11L12 5.5 17.5 11"/>',
+  arrowDown: '<path d="M12 5.5v13M6.5 13L12 18.5 17.5 13"/>',
+  stop: '<rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor" stroke="none"/>',
+  chevron: '<path d="M7.5 10l4.5 4.5L16.5 10"/>',
+  copy: '<rect x="9" y="9" width="10" height="10" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/>',
+  pin: '<circle cx="12" cy="12" r="7.5"/><path d="M12 8v4l2.8 1.6"/>',
+  claude: '<path fill="currentColor" stroke="none" d="m4.7144 15.9555 4.7174-2.6471.079-.2307-.079-.1275h-.2307l-.7893-.0486-2.6956-.0729-2.3375-.0971-2.2646-.1214-.5707-.1215-.5343-.7042.0546-.3522.4797-.3218.686.0608 1.5179.1032 2.2767.1578 1.6514.0972 2.4468.255h.3886l.0546-.1579-.1336-.0971-.1032-.0972L6.973 9.8356l-2.55-1.6879-1.3356-.9714-.7225-.4918-.3643-.4614-.1578-1.0078.6557-.7225.8803.0607.2246.0607.8925.686 1.9064 1.4754 2.4893 1.8336.3643.3035.1457-.1032.0182-.0728-.164-.2733-1.3539-2.4467-1.445-2.4893-.6435-1.032-.17-.6194c-.0607-.255-.1032-.4674-.1032-.7285L6.287.1335 6.6997 0l.9957.1336.419.3642.6192 1.4147 1.0018 2.2282 1.5543 3.0296.4553.8985.2429.8318.091.255h.1579v-.1457l.1275-1.706.2368-2.0947.2307-2.6957.0789-.7589.3764-.9107.7468-.4918.5828.2793.4797.686-.0668.4433-.2853 1.8517-.5586 2.9021-.3643 1.9429h.2125l.2429-.2429.9835-1.3053 1.6514-2.0643.7286-.8196.85-.9046.5464-.4311h1.0321l.759 1.1293-.34 1.1657-1.0625 1.3478-.8804 1.1414-1.2628 1.7-.7893 1.36.0729.1093.1882-.0183 2.8535-.607 1.5421-.2794 1.8396-.3157.8318.3886.091.3946-.3278.8075-1.967.4857-2.3072.4614-3.4364.8136-.0425.0304.0486.0607 1.5482.1457.6618.0364h1.621l3.0175.2247.7892.522.4736.6376-.079.4857-1.2142.6193-1.6393-.3886-3.825-.9107-1.3113-.3279h-.1822v.1093l1.0929 1.0686 2.0035 1.8092 2.5075 2.3314.1275.5768-.3218.4554-.34-.0486-2.2039-1.6575-.85-.7468-1.9246-1.621h-.1275v.17l.4432.6496 2.3436 3.5214.1214 1.0807-.17.3521-.6071.2125-.6679-.1214-1.3721-1.9246L14.38 17.959l-1.1414-1.9428-.1397.079-.674 7.2552-.3156.3703-.7286.2793-.6071-.4614-.3218-.7468.3218-1.4753.3886-1.9246.3157-1.53.2853-1.9004.17-.6314-.0121-.0425-.1397.0182-1.4328 1.9672-2.1796 2.9446-1.7243 1.8456-.4128.164-.7164-.3704.0667-.6618.4008-.5889 2.386-3.0357 1.4389-1.882.929-1.0868-.0062-.1579h-.0546l-6.3385 4.1164-1.1293.1457-.4857-.4554.0608-.7467.2307-.2429 1.9064-1.3114Z"/>',
+  codex: '<path fill="currentColor" fill-rule="evenodd" stroke="none" d="M9.205 8.658v-2.26c0-.19.072-.333.238-.428l4.543-2.616c.619-.357 1.356-.523 2.117-.523 2.854 0 4.662 2.212 4.662 4.566 0 .167 0 .357-.024.547l-4.71-2.759a.797.797 0 00-.856 0l-5.97 3.473zm10.609 8.8V12.06c0-.333-.143-.57-.429-.737l-5.97-3.473 1.95-1.118a.433.433 0 01.476 0l4.543 2.617c1.309.76 2.189 2.378 2.189 3.948 0 1.808-1.07 3.473-2.76 4.163zM7.802 12.703l-1.95-1.142c-.167-.095-.239-.238-.239-.428V5.899c0-2.545 1.95-4.472 4.591-4.472 1 0 1.927.333 2.712.928L8.23 5.067c-.285.166-.428.404-.428.737v6.898zM12 15.128l-2.795-1.57v-3.33L12 8.658l2.795 1.57v3.33L12 15.128zm1.796 7.23c-1 0-1.927-.332-2.712-.927l4.686-2.712c.285-.166.428-.404.428-.737v-6.898l1.974 1.142c.167.095.238.238.238.428v5.233c0 2.545-1.974 4.472-4.614 4.472zm-5.637-5.303l-4.544-2.617c-1.308-.761-2.188-2.378-2.188-3.948A4.482 4.482 0 014.21 6.327v5.423c0 .333.143.571.428.738l5.947 3.449-1.95 1.118a.432.432 0 01-.476 0zm-.262 3.9c-2.688 0-4.662-2.021-4.662-4.519 0-.19.024-.38.047-.57l4.686 2.71c.286.167.571.167.856 0l5.97-3.448v2.26c0 .19-.07.333-.237.428l-4.543 2.616c-.619.357-1.356.523-2.117.523zm5.899 2.83a5.947 5.947 0 005.827-4.756C22.287 18.339 24 15.84 24 13.296c0-1.665-.713-3.282-1.998-4.448.119-.5.19-.999.19-1.498 0-3.401-2.759-5.947-5.946-5.947-.642 0-1.26.095-1.88.31A5.962 5.962 0 0010.205 0a5.947 5.947 0 00-5.827 4.757C1.713 5.447 0 7.945 0 10.49c0 1.666.713 3.283 1.998 4.448-.119.5-.19 1-.19 1.499 0 3.401 2.759 5.946 5.946 5.946.642 0 1.26-.095 1.88-.309a5.96 5.96 0 004.162 1.713z"/>',
+  antigravity: (gid) => `<defs><linearGradient id="${gid}" x1="2" y1="22" x2="22" y2="2" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#34A853"/><stop offset="36%" stop-color="#FBBC05"/><stop offset="68%" stop-color="#EA4335"/><stop offset="100%" stop-color="#4285F4"/></linearGradient></defs><path fill="url(#${gid})" stroke="none" d="M21.751 22.607c1.34 1.005 3.35.335 1.508-1.508C17.73 15.74 18.904 1 12.037 1 5.17 1 6.342 15.74.815 21.1c-2.01 2.009.167 2.511 1.507 1.506 5.192-3.517 4.857-9.714 9.715-9.714 4.857 0 4.522 6.197 9.714 9.715z"/>`,
 };
-const icon = (k, cls = '') => { const s = h('span', `ic ${cls}`); s.innerHTML = `<svg viewBox="0 0 24 24">${ICON[k]}</svg>`; return s; };
+let svgUid = 0;
+const icon = (k, cls = '') => {
+  const s = h('span', `ic ${cls}`);
+  const body = typeof ICON[k] === 'function' ? ICON[k](`ev-ic-${++svgUid}`) : ICON[k];
+  s.innerHTML = `<svg viewBox="0 0 24 24">${body}</svg>`;
+  return s;
+};
 function button(cls, label, onClick, { ic, title, disabled } = {}) {
   const b = h('button', cls);
   if (ic) b.append(icon(ic));
@@ -77,7 +93,7 @@ let projectId = null;
 let visible = false;
 let S = null;              // state from editjob.rs
 let edit = null;           // working copy of Edit/edit.json
-let lay = null, ovs = [], zms = [];
+let lay = null, ovs = [], zms = [], fullPlan = { order: [], rank: new Map(), suppressFadeOut: new Set() };
 let undoStack = [], redoStack = [];
 let sel = null;            // { type: 'overlay' | 'zoom' | 'clip', id }
 let T = 0;
@@ -128,18 +144,44 @@ function derive({ preview = false } = {}) {
   lay = TL.layout(edit);
   ovs = TL.resolveOverlays(edit, lay);
   zms = TL.resolveZooms(edit, lay);
+  fullPlan = TL.fullTransitionPlan(ovs, fps());
   T = clamp(T, 0, Math.max(0, lay.duration - 0.001));
   if (!preview) syncEngine();
 }
 
 // ---------- loading ----------
+let lastAssetMtimes = '';
+function assetStamp(o) {
+  if (!o) return '';
+  const mt = S?.assetMtimes || {};
+  const sceneCfg = o.scene ? o.scene.replace(/\/[^/]+$/, '/scene.json') : '';
+  return [
+    o.renderedAt || '',
+    o.rendered ?? '',
+    o.scene ? (mt[o.scene] || '') : '',
+    sceneCfg ? (mt[sceneCfg] || '') : '',
+    o.preview ? (mt[o.preview] || '') : '',
+    o.file ? (mt[o.file] || '') : '',
+  ].join('|');
+}
 async function load(fresh) {
   S = fresh;
   // The agent is changing the timeline: what you could undo no longer applies.
   if (fresh.running) { undoStack = []; redoStack = []; }
   const e = fresh.edit && fresh.edit.version ? fresh.edit : null;
+  const mtimeKey = JSON.stringify(fresh.assetMtimes || null);
+  const assetsChanged = mtimeKey !== lastAssetMtimes;
+  lastAssetMtimes = mtimeKey;
   // Follow changes made elsewhere (the agent, a graphic re-render), never while our own save is in flight.
   if (e && !pendingSaves && (!edit || e.rev !== edit.rev)) { savedRev = e.rev; savedContent = contentKey(e); adopt(e); }
+  else if (e && assetsChanged && built && !pendingSaves) {
+    // Re-rendered graphic or edited scene.mjs on disk (even at the same duration/rev): reload immediately.
+    Host.prune(edit?.overlays || [], assetStamp);
+    buildOverlayEls();
+    gfxDirty = true;
+    syncOverlays(true);
+    frame(true);
+  }
   else if (!e) { edit = null; }
   render();
 }
@@ -149,7 +191,17 @@ function adopt(e) {
   derive();
   if (sel && !findSel()) sel = null;
   loadWords();
-  if (built) { Host.prune(edit.overlays); buildOverlayEls(); renderTimeline(); seek(T); renderSide(); renderExport(); queueRerenders(); }
+  if (built) {
+    E.mapLayout = null;
+    Host.prune(edit.overlays, assetStamp);
+    buildOverlayEls();
+    renderTimeline();
+    gfxDirty = true;
+    seek(T);
+    renderSide();
+    renderExport();
+    queueRerenders();
+  }
 }
 
 // A state read answers for the project and the moment it was asked: one for a project you've left, one overtaken
@@ -250,11 +302,305 @@ function composeBrief(b) {
 let briefDraft = null;
 let resumeDraft = '';
 const AGENT_NAMES = { claude: 'Claude', codex: 'Codex', antigravity: 'Antigravity' };
+const EFFORT_ORDER = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+const EFFORT_META = {
+  low: { label: 'Low', short: 'Low', blurb: 'Fast tweaks & simple passes', bars: 1 },
+  medium: { label: 'Medium', short: 'Med', blurb: 'Balanced speed & depth', bars: 2 },
+  high: { label: 'High', short: 'High', blurb: 'Thorough reasoning', bars: 3 },
+  xhigh: { label: 'Extra High', short: 'XHigh', blurb: 'Deep multi-step planning', bars: 4 },
+  max: { label: 'Max', short: 'Max', blurb: 'Maximum reasoning depth', bars: 4, peak: true },
+  ultra: { label: 'Ultra', short: 'Ultra', blurb: 'Extended frontier deliberation', bars: 4, peak: true },
+};
+const MODEL_FALLBACKS = {
+  claude: [
+    { id: 'opus', label: 'Opus 5.5', blurb: 'Flagship reasoning & complex edits', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], defaultEffort: 'high' },
+    { id: 'fable', label: 'Fable 5.2', blurb: 'Creative pacing & narrative edits', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], defaultEffort: 'high' },
+  ],
+  codex: [
+    { id: 'gpt-6.3-astra', label: 'GPT-6.3 Astra', blurb: 'Frontier editing & motion scripting', efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'], defaultEffort: 'high' },
+    { id: 'gpt-6.2-sol', label: 'GPT-6.2 Sol', blurb: 'Strong all-around editing', efforts: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'], defaultEffort: 'high' },
+  ],
+  antigravity: [
+    { id: 'gemini-4-neon', label: 'Gemini 4 Neon', blurb: 'Flagship Gemini reasoning', efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'high' },
+    { id: 'gemini-4-carbon', label: 'Gemini 4 Carbon', blurb: 'Deep long-horizon reasoning', efforts: ['low', 'medium', 'high'], defaultEffort: 'high' },
+  ],
+};
+function canonicalModelId(providerId, modelId) {
+  if (!modelId) return modelId;
+  if (providerId === 'antigravity') {
+    for (const base of ['gemini-4-neon', 'gemini-4-carbon']) {
+      if (modelId === base || modelId.startsWith(base + '-')) return base;
+    }
+  }
+  return modelId;
+}
+function providerModels(agent) {
+  if (!agent) return [];
+  if (Array.isArray(agent.models) && agent.models.length) return agent.models;
+  const list = (MODEL_FALLBACKS[agent.id] || []).slice();
+  const base = canonicalModelId(agent.id, agent.model);
+  if (base && !list.some((m) => m.id === base)) {
+    list.unshift({ id: base, label: base, blurb: '', efforts: list[0]?.efforts || ['low', 'medium', 'high'], defaultEffort: 'high' });
+  }
+  return list;
+}
+function modelEntry(agent, modelId) {
+  if (!agent) return null;
+  const list = providerModels(agent);
+  const canon = canonicalModelId(agent.id, modelId);
+  return list.find((m) => m.id === canon) || list[0] || null;
+}
+function modelDisplayName(providerId, modelId) {
+  if (!modelId) return '';
+  const canon = canonicalModelId(providerId, modelId);
+  const agent = (S?.toolkit?.providers || []).find((p) => p.id === providerId);
+  const found = providerModels(agent || { id: providerId }).find((m) => m.id === canon);
+  return found?.label || canon;
+}
+function effortLabel(level, short = false) {
+  const m = EFFORT_META[level];
+  if (!m) return level || '';
+  return short ? m.short : m.label;
+}
 function editingAgent() {
-  const providers = S.toolkit?.providers || [];
-  const sameProject = S.session?.folder === S.folder ? S.session?.provider : null;
-  const preferred = store.get('editProvider:'+projectId, sameProject || S.job?.provider || store.get('editProvider',null));
-  return providers.find(agent => agent.id === preferred && agent.installed) || providers.find(agent => agent.installed) || providers[0];
+  const providers = S?.toolkit?.providers || [];
+  const sameProject = S?.session?.folder === S?.folder ? S?.session?.provider : null;
+  const preferred = store.get('editProvider:' + projectId, sameProject || S?.job?.provider || store.get('editProvider', null));
+  return providers.find((agent) => agent.id === preferred && agent.installed) || providers.find((agent) => agent.installed) || providers[0];
+}
+function editingModel(agent = editingAgent(), quick = false) {
+  if (!agent) return null;
+  const list = providerModels(agent);
+  const saved = store.get(`editModel:${projectId}:${agent.id}`, store.get(`editModel:${agent.id}`, null));
+  const fromJob = S?.job?.provider === agent.id ? S?.job?.model : null;
+  const want = canonicalModelId(agent.id, saved || fromJob || (quick ? agent.quickModel : agent.model) || list[0]?.id || null);
+  return list.some((m) => m.id === want) ? want : (list[0]?.id || want);
+}
+function modelEfforts(agent = editingAgent(), modelId = editingModel(agent)) {
+  const entry = modelEntry(agent, modelId);
+  return Array.isArray(entry?.efforts) && entry.efforts.length ? entry.efforts : ['low', 'medium', 'high'];
+}
+function clampEffort(want, allowed, fallback = 'high') {
+  if (want && allowed.includes(want)) return want;
+  if (want) {
+    const rank = EFFORT_ORDER.indexOf(want);
+    if (rank >= 0) {
+      let best = null;
+      for (const lv of allowed) {
+        const r = EFFORT_ORDER.indexOf(lv);
+        if (r >= 0 && r <= rank) best = lv;
+      }
+      if (best) return best;
+    }
+  }
+  return allowed.includes(fallback) ? fallback : (allowed[0] || 'high');
+}
+function editingEffort(agent = editingAgent(), modelId = editingModel(agent)) {
+  if (!agent) return 'high';
+  const entry = modelEntry(agent, modelId);
+  const allowed = modelEfforts(agent, modelId);
+  const saved = store.get(`editEffort:${projectId}`, store.get('editEffort', null));
+  const fromJob = S?.job?.provider === agent.id ? S?.job?.effort : null;
+  return clampEffort(saved || fromJob, allowed, entry?.defaultEffort || 'high');
+}
+function syncAllPickers() {
+  E.providerKey = '';
+  for (const picker of document.querySelectorAll('.ev-mpick, .ev-rpick')) picker._sync?.();
+  if (E.chatSend) updateSend();
+  renderStash();
+  for (const btn of document.querySelectorAll('[data-start-btn]')) {
+    btn.disabled = !editingAgent()?.installed || !!S?.busyElsewhere;
+  }
+}
+function setModelSelection(providerId, modelId) {
+  store.set('editProvider', providerId);
+  store.set('editProvider:' + projectId, providerId);
+  if (modelId) {
+    store.set(`editModel:${providerId}`, modelId);
+    store.set(`editModel:${projectId}:${providerId}`, modelId);
+  }
+  syncAllPickers();
+}
+function setEffortSelection(level) {
+  if (!level) return;
+  store.set('editEffort', level);
+  store.set('editEffort:' + projectId, level);
+  syncAllPickers();
+}
+function effortBars(level) {
+  const meta = EFFORT_META[level] || EFFORT_META.high;
+  const el = h('span', `ev-bars${meta.peak ? ' peak' : ''}`);
+  el.setAttribute('aria-hidden', 'true');
+  for (let i = 1; i <= 4; i++) el.append(h('i', i <= meta.bars ? 'on' : ''));
+  return el;
+}
+let openPickerMenu = null;
+function closePickerMenus() {
+  if (!openPickerMenu) return;
+  openPickerMenu.classList.remove('open');
+  openPickerMenu.querySelector('.ev-mpick-btn')?.setAttribute('aria-expanded', 'false');
+  openPickerMenu = null;
+}
+addEventListener('pointerdown', (e) => { if (openPickerMenu && !openPickerMenu.contains(e.target)) closePickerMenus(); });
+addEventListener('keydown', (e) => { if (e.key === 'Escape' && openPickerMenu) { const btn = openPickerMenu.querySelector('.ev-mpick-btn'); closePickerMenus(); btn?.focus(); } });
+
+function wirePopover(wrap, btn, menu, renderMenu, menuWidth, menuHeight) {
+  btn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const opening = !wrap.classList.contains('open');
+    closePickerMenus();
+    if (!opening) return;
+    renderMenu();
+    const r = btn.getBoundingClientRect();
+    const spaceBelow = window.innerHeight - r.bottom;
+    wrap.classList.toggle('up', spaceBelow < menuHeight && r.top > spaceBelow);
+    wrap.classList.toggle('right', r.left + menuWidth > window.innerWidth);
+    wrap.classList.add('open');
+    btn.setAttribute('aria-expanded', 'true');
+    openPickerMenu = wrap;
+    const activeOpt = menu.querySelector('.ev-mpick-opt.on') || menu.querySelector('.ev-mpick-opt:not(:disabled)');
+    activeOpt?.focus();
+  });
+  menu.addEventListener('keydown', (e) => {
+    const opts = [...menu.querySelectorAll('.ev-mpick-opt:not(:disabled)')];
+    if (!opts.length) return;
+    const idx = opts.indexOf(document.activeElement);
+    if (e.key === 'ArrowDown') { e.preventDefault(); opts[(idx + 1) % opts.length].focus(); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); opts[(idx - 1 + opts.length) % opts.length].focus(); }
+  });
+}
+
+function modelPickerControl(quick = false) {
+  const wrap = h('div', 'ev-mpick');
+  const btn = h('button', 'ev-mpick-btn');
+  btn.type = 'button';
+  btn.setAttribute('aria-haspopup', 'listbox');
+  btn.setAttribute('aria-expanded', 'false');
+  btn.setAttribute('aria-label', 'Choose editing model');
+
+  const menu = h('div', 'ev-mpick-menu');
+  menu.setAttribute('role', 'listbox');
+
+  const renderTrigger = () => {
+    const agent = editingAgent();
+    const mid = editingModel(agent, quick);
+    const label = agent ? modelDisplayName(agent.id, mid) : 'No agent';
+    const glyph = agent && ICON[agent.id] ? agent.id : 'spark';
+    btn.replaceChildren(
+      icon(glyph, `mp-glyph p-${agent?.id || 'none'}`),
+      h('span', 'mp-name', label),
+      icon('chevron', 'mp-chev'),
+    );
+    btn.title = agent ? `${AGENT_NAMES[agent.id] || agent.id} · ${label}` : 'No editing agent installed';
+  };
+
+  const renderMenu = () => {
+    menu.replaceChildren();
+    const curAgent = editingAgent();
+    const curModel = editingModel(curAgent, quick);
+    for (const agent of S?.toolkit?.providers || []) {
+      const group = h('div', `ev-mpick-group${agent.installed ? '' : ' off'}`);
+      const gh = h('div', 'ev-mpick-gh');
+      gh.append(icon(ICON[agent.id] ? agent.id : 'spark', `mp-glyph p-${agent.id}`), h('span', '', AGENT_NAMES[agent.id] || agent.id));
+      if (!agent.installed) gh.append(h('em', '', `Install ${agent.exe}`));
+      group.append(gh);
+      for (const m of providerModels(agent)) {
+        const active = curAgent?.id === agent.id && curModel === m.id;
+        const opt = h('button', `ev-mpick-opt${active ? ' on' : ''}`);
+        opt.type = 'button';
+        opt.setAttribute('role', 'option');
+        opt.setAttribute('aria-selected', String(active));
+        opt.disabled = !agent.installed;
+        const top = h('div', 'mp-opt-top');
+        top.append(h('span', 'mp-opt-label', m.label));
+        if (active) top.append(icon('check', 'mp-check'));
+        opt.append(top);
+        if (m.blurb) opt.append(h('span', 'mp-opt-blurb', m.blurb));
+        opt.addEventListener('click', (e) => {
+          e.stopPropagation();
+          setModelSelection(agent.id, m.id);
+          closePickerMenus();
+          btn.focus();
+        });
+        group.append(opt);
+      }
+      menu.append(group);
+    }
+  };
+
+  wrap._sync = () => { renderTrigger(); if (wrap.classList.contains('open')) renderMenu(); };
+  renderTrigger();
+  wirePopover(wrap, btn, menu, renderMenu, 286, 360);
+  wrap.append(btn, menu);
+  return wrap;
+}
+
+function reasoningPickerControl(quick = false) {
+  const wrap = h('div', 'ev-rpick');
+  const btn = h('button', 'ev-mpick-btn ev-rpick-btn');
+  btn.type = 'button';
+  btn.setAttribute('aria-haspopup', 'listbox');
+  btn.setAttribute('aria-expanded', 'false');
+  btn.setAttribute('aria-label', 'Choose reasoning level');
+
+  const menu = h('div', 'ev-mpick-menu ev-rpick-menu');
+  menu.setAttribute('role', 'listbox');
+
+  const renderTrigger = () => {
+    const agent = editingAgent();
+    const mid = editingModel(agent, quick);
+    const level = editingEffort(agent, mid);
+    btn.disabled = !agent?.installed;
+    btn.replaceChildren(
+      effortBars(level),
+      h('span', 'mp-name', effortLabel(level, true)),
+      icon('chevron', 'mp-chev'),
+    );
+    btn.title = `Reasoning effort: ${effortLabel(level)}`;
+  };
+
+  const renderMenu = () => {
+    menu.replaceChildren();
+    const agent = editingAgent();
+    const mid = editingModel(agent, quick);
+    const allowed = modelEfforts(agent, mid);
+    const current = editingEffort(agent, mid);
+    const gh = h('div', 'ev-mpick-gh');
+    gh.append(h('span', '', 'Reasoning effort'));
+    menu.append(gh);
+    for (const lv of allowed) {
+      const meta = EFFORT_META[lv] || { label: lv, blurb: '', bars: 2 };
+      const active = current === lv;
+      const opt = h('button', `ev-mpick-opt${active ? ' on' : ''}`);
+      opt.type = 'button';
+      opt.setAttribute('role', 'option');
+      opt.setAttribute('aria-selected', String(active));
+      const top = h('div', 'mp-opt-top');
+      top.append(effortBars(lv), h('span', 'mp-opt-label', meta.label));
+      if (active) top.append(icon('check', 'mp-check'));
+      opt.append(top);
+      if (meta.blurb) opt.append(h('span', 'mp-opt-blurb', meta.blurb));
+      opt.addEventListener('click', (e) => {
+        e.stopPropagation();
+        setEffortSelection(lv);
+        closePickerMenus();
+        btn.focus();
+      });
+      menu.append(opt);
+    }
+  };
+
+  wrap._sync = () => { renderTrigger(); if (wrap.classList.contains('open')) renderMenu(); };
+  renderTrigger();
+  wirePopover(wrap, btn, menu, renderMenu, 240, 310);
+  wrap.append(btn, menu);
+  return wrap;
+}
+
+function agentPicker(quick = false) {
+  const row = h('div', 'ev-pickers');
+  row.append(modelPickerControl(quick), reasoningPickerControl(quick));
+  return row;
 }
 function resumableSession() {
   if (!S || S.job?.quick) return null;
@@ -269,7 +615,7 @@ async function resumeJob(btn) {
   if (btn) btn.disabled = true;
   const pid = projectId;
   const note = resumeDraft.trim() || null;
-  const r = await desk.edit.resume(pid, note);
+  const r = await desk.edit.resume(pid, note, editingModel(), editingEffort());
   if (btn) btn.disabled = false;
   if (projectId !== pid) return;
   if (!r.ok) toast(r.error, 'error');
@@ -290,29 +636,6 @@ function resumeNoteInput(onSubmit, compact = false) {
     }
   });
   return ta;
-}
-
-function agentPicker(quick = false) {
-  const picker = h('select', 'ev-btn ev-agent');
-  picker.setAttribute('aria-label', 'Editing agent');
-  for (const agent of S.toolkit?.providers || []) {
-    const model = quick ? agent.quickModel : agent.model;
-    const option = new Option(`${AGENT_NAMES[agent.id] || agent.id} · ${model}${agent.installed ? '' : ` (install ${agent.exe})`}`, agent.id);
-    option.disabled = !agent.installed;
-    picker.add(option);
-  }
-  picker.value = editingAgent()?.id || '';
-  picker.onchange = () => {
-    store.set('editProvider', picker.value);
-    store.set('editProvider:'+projectId, picker.value);
-    for (const other of document.querySelectorAll('.ev-agent')) other.value = picker.value;
-    if (picker.closest('.ev-stash,.ev-chat')) renderStash();
-    else {
-      const startBtn = picker.parentElement.querySelector('[data-start-btn]');
-      if (startBtn) startBtn.disabled = !editingAgent()?.installed || !!S.busyElsewhere;
-    }
-  };
-  return picker;
 }
 
 function renderBrief() {
@@ -372,7 +695,7 @@ function renderBrief() {
     store.set('editBrief', { style: b.style, zooms: b.zooms, graphics: b.graphics, broll: b.broll, screens: b.screens });
     go.disabled = true;
     const pid = projectId;
-    const r = await desk.edit.start(pid, composeBrief(b), false, null, false, editingAgent().id);
+    const r = await desk.edit.start(pid, composeBrief(b), false, editingModel(), false, editingAgent().id, editingEffort());
     go.disabled = false;
     if (projectId !== pid) return;
     if (!r.ok) { toast(r.error, 'error'); return; }
@@ -438,7 +761,7 @@ function renderJob() {
   else {
     const restart = async () => {
       const pid = projectId;
-      const r = await desk.edit.start(pid, S.brief || composeBrief({ style: 'standard', ...STYLES.standard, text: '' }), !!job.revision, null, !!job.quick, editingAgent()?.id);
+      const r = await desk.edit.start(pid, S.brief || composeBrief({ style: 'standard', ...STYLES.standard, text: '' }), !!job.revision, editingModel(editingAgent(), !!job.quick), !!job.quick, editingAgent()?.id, editingEffort());
       if (projectId !== pid) return;
       if (!r.ok) toast(r.error, 'error'); else load(r.state);
     };
@@ -610,49 +933,77 @@ function reviewRail() {
 }
 
 function threadPanel() {
-  const panel = h('aside','ev-chat');
-  const head = h('div','ev-chat-head');
-  head.append(icon('spark'), h('strong','','Edit conversation'));
-  E.stop = button('ev-btn ghost sm','Stop',()=>desk.edit.cancel());
-  E.resume = button('ev-btn ghost sm','Resume',()=>resumeJob(E.resume));
-  head.append(E.stop,E.resume);
-  E.history = h('div','ev-history');
-  E.history.setAttribute('role','log');
-  E.activity = h('div','ev-activity');
-  E.activity.setAttribute('role','status');
-  E.pendingNotes = h('div','ev-pending');
-  const form = h('div','ev-compose');
+  const panel = h('aside', 'ev-chat');
+  const scrollWrap = h('div', 'ev-history-wrap');
+  E.history = h('div', 'ev-history');
+  E.history.setAttribute('role', 'log');
+  E.jumpBottom = button('ev-jump-bottom', '', () => {
+    E.history.scrollTo({ top: E.history.scrollHeight, behavior: 'smooth' });
+  }, { ic: 'arrowDown', title: 'Jump to latest' });
+  E.jumpBottom.setAttribute('aria-label', 'Jump to latest');
+  E.jumpBottom.hidden = true;
+  const syncScrollHint = () => {
+    const gap = E.history.scrollHeight - E.history.scrollTop - E.history.clientHeight;
+    E.jumpBottom.hidden = gap < 96;
+  };
+  E.history.addEventListener('scroll', syncScrollHint, { passive: true });
+  E.syncScrollHint = syncScrollHint;
+  scrollWrap.append(E.history, E.jumpBottom);
+
+  E.statusBar = h('div', 'ev-status-bar');
+  E.statusBar.hidden = true;
+  E.statusDot = h('span', 'ev-status-dot');
+  E.activity = h('span', 'ev-activity');
+  E.activity.setAttribute('role', 'status');
+  E.resume = button('ev-btn sm ev-resume-pill', 'Resume', () => resumeJob(E.resume), { ic: 'play', title: 'Continue the stopped session from where it left off' });
+  E.resume.hidden = true;
+  E.statusBar.append(E.statusDot, E.activity, E.resume);
+
+  const form = h('div', 'ev-compose');
+  E.pendingNotes = h('div', 'ev-pending');
   E.message = h('textarea');
-  E.message.placeholder = 'Ask a question or describe a change…';
-  E.message.setAttribute('aria-label','Message your editor');
-  E.message.rows = 2;
+  E.message.placeholder = 'Ask for an edit or describe a change…';
+  E.message.setAttribute('aria-label', 'Message your editor');
+  E.message.rows = 1;
   E.message.oninput = () => {
-    store.set('editDraft:'+projectId,E.message.value);
+    store.set('editDraft:' + projectId, E.message.value);
     updateSend();
   };
-  E.message.onkeydown = e => {
+  E.message.onkeydown = (e) => {
     if (e.key === 'Escape') E.message.blur();
-    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (!E.chatSend.disabled) sendRevision(); }
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      if (!E.chatSend.disabled && !locked()) sendRevision();
+    }
   };
-  const actions = h('div','ev-compose-actions');
-  E.agentSlot = h('div','ev-provider');
-  E.chatSend = button('ev-btn sm primary','Send',()=>sendRevision(),{title:'Send message and pinned notes (Enter). Shift+Enter for a new line.'});
-  actions.append(E.agentSlot,E.chatSend);
-  form.append(E.message,actions);
-  const mediaBtn = button('ev-btn ghost sm','Include project media',()=>queueMedia(),{ic:'folder',title:'Ask the editor to match B-roll and screen recordings to the cut'});
-  const foot = h('div','ev-chat-foot');
-  foot.append(mediaBtn);
-  panel.append(head,E.history,E.activity,E.pendingNotes,form,foot);
+
+  const actions = h('div', 'ev-compose-actions');
+  E.agentSlot = h('div', 'ev-provider');
+  const right = h('div', 'ev-compose-right');
+  E.pinMoment = button('ev-pin-trigger', '', () => {
+    pause();
+    E.noteIn?.focus();
+  }, { ic: 'pin', title: 'Pin a note at the current playhead (M)' });
+  E.pinMoment.setAttribute('aria-label', 'Pin current moment');
+  E.stop = button('ev-stop-btn', '', () => desk.edit.cancel(), { ic: 'stop', title: 'Stop the editor' });
+  E.stop.setAttribute('aria-label', 'Stop editing');
+  E.stop.hidden = true;
+  E.chatSend = button('ev-send-btn', '', () => sendRevision(), { ic: 'arrowUp', title: 'Send message and pinned notes (Enter). Shift+Enter for a new line.' });
+  E.chatSend.setAttribute('aria-label', 'Send message');
+  right.append(E.pinMoment, E.stop, E.chatSend);
+  actions.append(E.agentSlot, right);
+  form.append(E.pendingNotes, E.message, actions);
+
+  panel.append(scrollWrap, E.statusBar, form);
   return panel;
 }
-function queueMedia() {
-  const request = 'Inspect the project B-roll and screen recordings with cdedit assets and sync. Place relevant files on matching spoken passages, preserving the cuts. Report unused files and why.';
-  if (!E.message.value.includes(request)) E.message.value = [E.message.value.trim(),request].filter(Boolean).join('\n');
-  E.message.oninput();
-  E.message.focus();
-}
 function updateSend() {
-  E.chatSend.disabled = sending || locked() || S?.busyElsewhere || !editingAgent()?.installed || (!notes.length && !E.message.value.trim());
+  const running = locked();
+  const ready = !sending && !running && !S?.busyElsewhere && !!editingAgent()?.installed && (notes.length > 0 || !!E.message.value.trim());
+  E.chatSend.disabled = !ready;
+  E.chatSend.hidden = running;
+  E.chatSend.classList.toggle('ready', ready);
+  E.stop.hidden = !running;
 }
 function jumpNote(n) { pause(); seek(noteT(n)); }
 function renderPending() {
@@ -660,7 +1011,7 @@ function renderPending() {
   updateSend();
   if (!review) return;
   renderOverview();
-  const key = JSON.stringify([projectId,notes,notes.map(noteT),lay.duration]);
+  const key = JSON.stringify([projectId, notes, notes.map(noteT), lay.duration]);
   if (key === E.pendingKey) return;
   E.pendingKey = key;
   E.scrub.max = String(lay.duration);
@@ -669,89 +1020,251 @@ function renderPending() {
   E.pins.replaceChildren();
   for (const n of notes) {
     const t = noteT(n);
-    const pin = button('ev-pin','',()=>jumpNote(n),{title:tc(t)+' · '+n.text});
-    pin.setAttribute('aria-label',pin.title);
-    pin.style.left = (100*t/lay.duration)+'%';
+    const pin = button('ev-pin', '', () => jumpNote(n), { title: tc(t) + ' · ' + n.text });
+    pin.setAttribute('aria-label', pin.title);
+    pin.style.left = (100 * t / lay.duration) + '%';
     E.pins.append(pin);
-    const row = h('div','ev-note-row');
-    row.append(button('ev-note-t',tc(t),()=>jumpNote(n)),button('ev-note-text',n.text,()=>jumpNote(n)),
-      button('ev-icon sm','',()=>removeNote(n.id),{ic:'x',title:'Remove note'}));
+    const row = h('div', 'ev-note-row');
+    row.append(
+      button('ev-note-t', tc(t), () => jumpNote(n), { title: 'Jump to this moment' }),
+      button('ev-note-text', n.text, () => jumpNote(n)),
+      button('ev-icon sm', '', () => removeNote(n.id), { ic: 'x', title: 'Remove note' }),
+    );
     E.pendingNotes.append(row);
   }
-  E.pendingNotes.lastElementChild?.scrollIntoView({block:'nearest'});
+  E.pendingNotes.lastElementChild?.scrollIntoView({ block: 'nearest' });
 }
 
-function appendTurn(job) {
+/** Appends inline markdown (code, bold, italic, clickable video timestamps) to `parent`. */
+function appendInline(parent, text) {
+  const tokenRe = /(`[^`]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*|\b\d{1,2}:[0-5]\d(?:\.\d)?\b)/g;
+  let last = 0, m;
+  while ((m = tokenRe.exec(text)) !== null) {
+    if (m.index > last) parent.append(document.createTextNode(text.slice(last, m.index)));
+    const tok = m[0];
+    if (tok.startsWith('`')) {
+      parent.append(h('code', 'ev-code', tok.slice(1, -1)));
+    } else if (tok.startsWith('**')) {
+      const b = h('strong', '');
+      appendInline(b, tok.slice(2, -2));
+      parent.append(b);
+    } else if (tok.startsWith('*')) {
+      const em = h('em', '');
+      appendInline(em, tok.slice(1, -1));
+      parent.append(em);
+    } else {
+      const [mm, ss] = tok.split(':');
+      const sec = Number(mm) * 60 + Number(ss);
+      const validTs = lay && Number.isFinite(sec) && sec <= lay.duration + 0.5 && !(m.index > 0 && text[m.index - 1] === ':');
+      if (validTs) {
+        parent.append(button('ev-ts-pill', tok, () => { pause(); seek(clamp(sec, 0, Math.max(0, lay.duration - 0.01))); }, { title: `Jump to ${tok}` }));
+      } else {
+        parent.append(document.createTextNode(tok));
+      }
+    }
+    last = m.index + tok.length;
+  }
+  if (last < text.length) parent.append(document.createTextNode(text.slice(last)));
+}
+
+/** Renders structured markdown (paragraphs, bullet/numbered lists, headings, code blocks, inline formatting) cleanly. */
+function renderMarkdown(text) {
+  const frag = document.createDocumentFragment();
+  const lines = String(text || '').replace(/\r\n?/g, '\n').split('\n');
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!line.trim()) { i++; continue; }
+    // Fenced code block
+    if (/^```/.test(line.trim())) {
+      const codeLines = [];
+      i++;
+      while (i < lines.length && !/^```/.test(lines[i].trim())) codeLines.push(lines[i++]);
+      if (i < lines.length) i++;
+      const pre = h('pre', 'ev-pre');
+      pre.append(h('code', '', codeLines.join('\n')));
+      frag.append(pre);
+      continue;
+    }
+    // Heading
+    const hm = line.match(/^(#{1,3})\s+(.+)$/);
+    if (hm) {
+      const hd = h('div', `ev-md-h h${hm[1].length}`);
+      appendInline(hd, hm[2].trim());
+      frag.append(hd);
+      i++;
+      continue;
+    }
+    // Unordered list
+    if (/^\s*[-*•]\s+/.test(line)) {
+      const ul = h('ul', 'ev-md-list');
+      while (i < lines.length && /^\s*[-*•]\s+/.test(lines[i])) {
+        const li = h('li', '');
+        appendInline(li, lines[i].replace(/^\s*[-*•]\s+/, ''));
+        ul.append(li);
+        i++;
+      }
+      frag.append(ul);
+      continue;
+    }
+    // Ordered list
+    if (/^\s*\d+\.\s+/.test(line)) {
+      const ol = h('ol', 'ev-md-list ordered');
+      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+        const li = h('li', '');
+        appendInline(li, lines[i].replace(/^\s*\d+\.\s+/, ''));
+        ol.append(li);
+        i++;
+      }
+      frag.append(ol);
+      continue;
+    }
+    // Paragraph (consecutive non-block lines)
+    const para = [];
+    while (i < lines.length && lines[i].trim() && !/^```/.test(lines[i].trim()) && !/^(#{1,3})\s+/.test(lines[i]) && !/^\s*(?:[-*•]|\d+\.)\s+/.test(lines[i])) {
+      para.push(lines[i++]);
+    }
+    const p = h('p', 'ev-md-p');
+    para.forEach((ln, idx) => {
+      if (idx > 0) p.append(document.createElement('br'));
+      appendInline(p, ln);
+    });
+    frag.append(p);
+  }
+  return frag;
+}
+
+function appendTurn(job, animate = false) {
   const brief = (job.brief || '').split('\n---\nThe original brief:\n\n')[0];
-  const request = h('div','ev-request');
+  const request = h('div', `ev-request${animate ? ' in' : ''}`);
   if (brief.startsWith('**Revision**')) {
     const general = brief.match(/\nMessage:\n([\s\S]*?)(?=\n\n(?:Notes on moments in the video|Current playhead:)|$)/)?.[1];
-    if (general) request.append(h('div','',general));
+    if (general) request.append(h('div', 'ev-req-text', general));
     for (const match of brief.matchAll(/^\d+\. At (\d+:\d+(?:\.\d+)?) \(([^@]+)@([\d.]+)(?:, around .*?)?\): (.*)$/gm)) {
-      const [,stamp,src,t,text] = match;
-      const row = h('div','ev-sent-pin');
-      row.append(button('ev-note-t',stamp,()=>jumpNote({at:{src,t:Number(t)}}),{title:'Jump to the original source moment'}),h('span','',text));
+      const [, stamp, src, t, text] = match;
+      const row = h('div', 'ev-sent-pin');
+      row.append(button('ev-note-t', stamp, () => jumpNote({ at: { src, t: Number(t) } }), { title: 'Jump to the original source moment' }), h('span', '', text));
       request.append(row);
     }
   } else {
     const instructions = parseBrief(brief);
     const style = brief.match(/Style: \*\*(.*?)\*\*/)?.[1];
-    if (style) request.append(h('div','',style[0].toUpperCase()+style.slice(1)+' edit'));
-    if (instructions && instructions !== '(none)') request.append(h('div','',instructions));
+    if (style) request.append(h('div', 'ev-req-tag', style[0].toUpperCase() + style.slice(1) + ' edit'));
+    if (instructions && instructions !== '(none)') request.append(h('div', 'ev-req-text', instructions));
   }
-  for (const msg of job.steering || []) request.append(h('div','',msg));
+  for (const msg of job.steering || []) request.append(h('div', 'ev-req-text', msg));
   if (request.childElementCount) E.history.append(request);
-  const reply = job.state === 'done' ? job.result || job.summary || job.message :
-    job.state === 'failed' || job.state === 'cancelled' ? job.message : '';
+  const failed = job.state === 'failed' || job.state === 'cancelled';
+  const reply = job.state === 'done' ? job.result || job.summary || job.message : failed ? job.message : '';
   if (reply) {
-    const answer = h('div','ev-reply');
-    answer.append(h('strong','',AGENT_NAMES[job.provider] || 'Editor'));
-    const compact = job.quick && job.summary && reply.length > 750 && job.summary.length < reply.length;
-    const body = compact ? h('details','ev-long') : answer;
-    if (compact) {
-      answer.append(document.createTextNode(job.summary));
-      body.append(h('summary','','Full response'));
-      answer.append(body);
+    const answer = h('div', `ev-reply${failed ? ' fail' : ''}${animate ? ' in' : ''}`);
+    const meta = h('div', 'ev-reply-meta');
+    const provId = job.provider || 'claude';
+    meta.append(
+      icon(ICON[provId] ? provId : 'spark', `mp-glyph p-${provId}`),
+      h('span', 'ev-reply-who', AGENT_NAMES[provId] || 'Editor'),
+    );
+    if (job.model) {
+      const tag = job.effort ? `${modelDisplayName(provId, job.model)} · ${effortLabel(job.effort, true)}` : modelDisplayName(provId, job.model);
+      meta.append(h('span', 'ev-reply-model', tag));
     }
-    for (const chunk of reply.split(/(\*\*[^*]+\*\*)/g)) {
-      body.append(chunk.startsWith('**') ? h('b','',chunk.slice(2,-2)) : document.createTextNode(chunk));
+    const copyBtn = button('ev-copy-btn', '', () => {
+      navigator.clipboard?.writeText(reply).then(() => {
+        copyBtn.classList.add('copied');
+        copyBtn.replaceChildren(icon('check'));
+        setTimeout(() => { copyBtn.classList.remove('copied'); copyBtn.replaceChildren(icon('copy')); }, 1400);
+      }).catch(() => {});
+    }, { ic: 'copy', title: 'Copy reply' });
+    copyBtn.setAttribute('aria-label', 'Copy reply');
+    meta.append(copyBtn);
+    answer.append(meta);
+
+    const compact = job.quick && job.summary && reply.length > 750 && job.summary.length < reply.length;
+    if (compact) {
+      const lead = h('div', 'ev-reply-body');
+      lead.append(renderMarkdown(job.summary));
+      const det = h('details', 'ev-long');
+      det.append(h('summary', '', 'Show full response'), renderMarkdown(reply));
+      answer.append(lead, det);
+    } else {
+      const body = h('div', 'ev-reply-body');
+      body.append(renderMarkdown(reply));
+      answer.append(body);
     }
     E.history.append(answer);
   }
 }
+
+const STARTER_PROMPTS = [
+  'Tighten the pacing around pauses',
+  'Make the B-roll clips 0.5× slow motion',
+  'Review cuts and transitions for smoothness',
+];
+
+function emptyChatState() {
+  const wrap = h('div', 'ev-empty-chat');
+  wrap.append(
+    icon('spark', 'ev-empty-ic'),
+    h('p', 'ev-empty-title', 'Ready to refine the cut'),
+    h('p', 'ev-empty-sub', 'Describe a change below, or press M while watching to pin a moment.'),
+  );
+  const chips = h('div', 'ev-starters');
+  for (const text of STARTER_PROMPTS) {
+    chips.append(button('ev-starter', text, () => {
+      E.message.value = text;
+      E.message.oninput();
+      E.message.focus();
+    }));
+  }
+  wrap.append(chips);
+  return wrap;
+}
+
 function renderConversation() {
   if (!built || !review || !S || !lay) return;
   const changed = E.chatProject !== projectId;
   E.chatProject = projectId;
   if (changed) {
-    E.message.value = store.get('editDraft:'+projectId,'');
+    E.message.value = store.get('editDraft:' + projectId, '');
     E.noteIn.value = '';
   }
-  const providerKey = JSON.stringify([projectId,S.toolkit?.providers,editingAgent()?.id]);
+  const curAgent = editingAgent();
+  const providerKey = JSON.stringify([projectId, S.toolkit?.providers, curAgent?.id, editingModel(curAgent), editingEffort(curAgent)]);
   if (E.providerKey !== providerKey) {
     E.providerKey = providerKey;
     E.agentSlot.replaceChildren(agentPicker());
     E.stashBtn.nextElementSibling.replaceWith(agentPicker());
   }
   const job = S.job || {};
-  const historyKey = JSON.stringify([projectId,S.conversation?.length,job.id,job.state,job.result,job.summary,job.message && !locked() ? job.message : '']);
+  const convSig = (S.conversation || []).map((c) => [c.id, c.state, (c.result || c.summary || c.message || '').length, c.steering?.length || 0]);
+  const historyKey = JSON.stringify([projectId, convSig, job.id, job.state, job.result, job.summary, job.steering, job.message && !locked() ? job.message : '']);
   if (historyKey !== E.historyKey) {
     const box = E.history;
-    const stick = changed || E.lastJob !== job.id || box.scrollTop + box.clientHeight >= box.scrollHeight - 36;
+    const stick = changed || E.lastJob !== job.id || box.scrollTop + box.clientHeight >= box.scrollHeight - 48;
     const top = box.scrollTop;
     E.historyKey = historyKey; E.lastJob = job.id;
     box.replaceChildren();
-    for (const turn of S.conversation || []) if (turn.id !== job.id) appendTurn(turn);
-    appendTurn(job);
-    if (!box.childElementCount && !locked()) box.append(h('div','ev-reply','Watch the cut and press M to pin a note. Send several moments together or ask about the whole video.'));
+    const turns = [];
+    for (const turn of S.conversation || []) if (turn.id !== job.id) turns.push(turn);
+    turns.push(job);
+    turns.forEach((t) => appendTurn(t, false));
+    if (!box.childElementCount && !locked()) box.append(emptyChatState());
+    // Force layout flush before scrolling so WKWebView always paints newly appended messages immediately.
+    void box.offsetHeight;
     box.scrollTop = stick ? box.scrollHeight : top;
-    if (stick) requestAnimationFrame(() => { if (E.historyKey === historyKey) box.scrollTop = box.scrollHeight; });
+    if (stick) requestAnimationFrame(() => { if (E.historyKey === historyKey) { box.scrollTop = box.scrollHeight; E.syncScrollHint?.(); } });
+    else E.syncScrollHint?.();
   }
-  E.stop.hidden = !locked();
+  const canResume = !locked() && ['failed', 'cancelled', 'running'].includes(job.state) && !!resumableSession()?.installed;
   E.resume.disabled = false;
-  E.resume.hidden = locked() || !['failed','cancelled','running'].includes(job.state) || !resumableSession()?.installed;
-  E.activity.textContent = locked() ? lastActivity() || job.message || 'Editing…' :
-    S.busyElsewhere ? 'Another project is being edited.' : !editingAgent()?.installed ? 'Choose an installed editing agent.' : '';
+  E.resume.hidden = !canResume;
+  const statusText = locked() ? lastActivity() || job.message || 'Editing…'
+    : S.busyElsewhere ? 'Another project is being edited.'
+    : !editingAgent()?.installed ? 'Choose an installed model to edit.'
+    : canResume ? 'Previous edit stopped early.' : '';
+  E.activity.textContent = statusText;
+  E.statusBar.classList.toggle('working', locked());
+  E.statusBar.hidden = !statusText && !canResume;
   renderPending();
 }
 
@@ -1220,13 +1733,18 @@ function advanceFrame(now) {
   raf = requestAnimationFrame(tick);
 }
 
-/** A scene overlay drawn live in the viewer (not from its preview file): yours, the "over" ones, or stale ones. */
+/** Every JS scene (.mjs) draws live on the viewer canvas (0ms startup, 60fps Retina, instant reload on edit).
+ *  HTML scenes (.html) and B-roll/screen recordings play from their rendered preview videos. */
 function isLive(o) {
-  if (!o.scene || o.scene.endsWith('.html') || !Host.ready() || Host.sceneError(o)) return false;
-  return o.layer === 'over' || !!o.user || TL.needsRender(o) || !o.preview;
+  if (!o.scene || o.scene.endsWith('.html') || !Host.ready() || Host.sceneError(o, assetStamp(o))) return false;
+  return true;
 }
-const liveScene = (o) => (isLive(o) ? Host.scene(o, S.folder, media, onSceneLoaded) : null);
-function onSceneLoaded() { syncOverlays(true); if (!playing) frame(); if (sel?.type === 'overlay') renderSide(); }
+const liveScene = (o) => (isLive(o) ? Host.scene(o, S.folder, media, onSceneLoaded, assetStamp(o)) : null);
+const liveReady = (o) => {
+  const sc = liveScene(o);
+  return !!(sc && (!sc.mod.setup || sc.setupDone));
+};
+function onSceneLoaded() { gfxDirty = true; syncOverlays(true); frame(true); if (sel?.type === 'overlay') renderSide(); }
 
 const ovEls = new Map();
 function dropPlayer(entry) {
@@ -1240,58 +1758,159 @@ function buildOverlayEls() {
   if (!built) return;
   const keep = new Set();
   for (const o of edit.overlays || []) {
+    // Pre-warm JS scenes so full-frame and overlay graphics draw live with zero startup delay.
+    if (isLive(o)) Host.scene(o, S.folder, media, onSceneLoaded, assetStamp(o));
     const f = o.preview || o.file;
     if (!f) continue;
-    const src = media(f, o.rendered ? `${o.rendered}-${o.preview}` : o.preview);
+    const src = media(f, assetStamp(o) || o.preview);
     keep.add(o.id);
     const cur = ovEls.get(o.id);
     if (cur && cur.src === src) continue;
     if (cur) dropPlayer(cur);
     const isImg = /\.(jpe?g|png|webp|heic)(\?|$)/i.test(f);
     const n = isImg ? h('img', 'ov') : h('video', 'ov');
-    if (!isImg) { n.muted = !(o.volume > 0); n.playsInline = true; n.preload = 'none'; n.addEventListener('loadedmetadata', () => { if (n._want != null) { n.currentTime = n._want; n._want = null; } }); }
+    if (!isImg) {
+      n.muted = !(o.volume > 0);
+      n.playsInline = true;
+      n.preload = 'none';
+      n.addEventListener('loadedmetadata', () => { if (n._want != null) { n.currentTime = n._want; n._want = null; } });
+      const onReady = () => { if (ovEls.get(o.id)?.el === n) syncOverlays(false); };
+      n.addEventListener('loadeddata', onReady);
+      n.addEventListener('seeked', onReady);
+    }
     if (isImg) n.src = src;
     E.ovs.append(n);
-    ovEls.set(o.id, { el: n, src, on: false });
+    ovEls.set(o.id, { el: n, src, on: false, preseeked: null, playStart: 0 });
   }
   for (const [id, r] of ovEls) if (!keep.has(id)) { dropPlayer(r); ovEls.delete(id); }
 }
+/** True when resolved overlay `o` is active on export frame `curF` (1:1 with render.mjs). */
+function overlayOnAtFrame(o, curF, curFps) {
+  if (o.sync) {
+    const pieces = TL.syncPieces(o, lay);
+    for (const p of pieces) {
+      const a = Math.round(p.start * curFps), b = Math.round(p.end * curFps);
+      if (curF >= a && curF < b) return { on: true, syncT: Math.max(0, p.media + (curF / curFps - p.start)) };
+    }
+    return { on: false, syncT: null };
+  }
+  const r = TL.overlayFrameRange(o, curFps);
+  return { on: curF >= r.startF && curF < r.endF, syncT: null };
+}
 function syncOverlays(hard) {
+  const curFps = fps();
+  const curF = Math.floor(T * curFps + 1e-6);
+  // First pass: evaluate exact export-aligned frame membership and video pre-roll / pre-seek.
+  const states = [];
+  const activeFull = [];
+  let incomingNotReady = null;
   for (const o of ovs) {
     const r = ovEls.get(o.id);
     if (!r) continue;
-    // Decode only the active clip and its immediate pre-roll. Detached WebKit video
-    // elements otherwise keep their decoders and pending requests until GC.
+    const live = liveReady(o);
+    const { on: frameOn, syncT } = overlayOnAtFrame(o, curF, curFps);
+    const on = frameOn && !live;
+    const oR = TL.overlayFrameRange(o, curFps);
+    const inPreroll = !live && T >= oR.startT - 1.2 && T < oR.endT + 0.3;
     if (r.el.tagName === 'VIDEO') {
-      if (!isLive(o) && T >= o.start - 0.6 && T < o.end + 0.2) {
-        if (!r.el.hasAttribute('src')) { r.el.preload='auto'; r.el.src=r.src; }
+      if (inPreroll) {
+        if (!r.el.hasAttribute('src')) { r.el.preload = 'auto'; r.el.src = r.src; r.preseeked = null; }
+        // Pre-seek and lay out during pre-roll (opacity:0) so WebKit decodes the entry frame before o.start.
+        if (!on && curF < oR.startF) {
+          const entryWant = o.sync ? (TL.syncTime(o, lay, o.start) ?? 0) : (o.trim || 0);
+          if (r.preseeked !== entryWant) { r.preseeked = entryWant; setTime(r.el, entryWant); }
+          r.el.classList.add('preroll');
+          r.el.style.opacity = '';
+          r.el.style.zIndex = '';
+        }
       } else if (r.el.hasAttribute('src')) {
-        r.el.pause(); r.el.removeAttribute('src'); r.el._want=null; r.el.load();
+        r.el.pause(); r.el.removeAttribute('src'); r.el._want = null; r.el.load(); r.preseeked = null;
+        r.el.classList.remove('preroll');
       }
     }
-    const syncT = o.sync ? TL.syncTime(o, lay, T) : null;
-    const on = T >= o.start && T < o.end && (!o.sync || syncT != null) && !isLive(o);
+    if (on && o.layer === 'full') {
+      activeFull.push(o);
+      if (r.el.tagName === 'VIDEO' && (r.el.readyState < 2 || r.el.seeking)) incomingNotReady = { o, oR };
+    }
+    states.push({ o, r, oR, on, syncT, inPreroll });
+  }
+  // Rank active full-frame overlays bottom-to-top using the exact same transition plan as export (render.mjs).
+  activeFull.sort((a, b) => (fullPlan.rank.get(a.id) ?? 0) - (fullPlan.rank.get(b.id) ?? 0));
+  const fullZ = new Map(activeFull.map((o, idx) => [o.id, 2 + Math.min(idx, 2)]));
+  // If an incoming full video is still decoding its first frame right after an adjacent full overlay ended,
+  // hold the outgoing full overlay underneath at z=2 for that 1-frame decode window so A-roll never flashes.
+  let holdPrevId = null;
+  if (incomingNotReady) {
+    for (const s of states) {
+      if (!s.on && s.r.on && s.o.layer === 'full' && s.o.id !== incomingNotReady.o.id) {
+        if (s.oR.endF >= incomingNotReady.oR.startF - 1 && s.oR.startF <= incomingNotReady.oR.startF) {
+          holdPrevId = s.o.id;
+          break;
+        }
+      }
+    }
+  }
+  for (const { o, r, oR, on, syncT, inPreroll } of states) {
+    const v = r.el;
     if (!on) {
-      if (r.on) { r.on = false; r.el.classList.remove('on'); if (r.el.tagName === 'VIDEO') r.el.pause(); }
+      if (o.id === holdPrevId) {
+        v.style.opacity = '1';
+        v.style.zIndex = '2';
+        if (v.tagName === 'VIDEO' && !v.paused) v.pause();
+        continue;
+      }
+      if (r.on) {
+        r.on = false;
+        v.classList.remove('on');
+        if (v.tagName === 'VIDEO') {
+          v.pause();
+          r.playStart = 0;
+        }
+      }
+      v.style.opacity = '';
+      v.style.zIndex = '';
+      if (v.tagName === 'VIDEO') {
+        if (inPreroll && curF < oR.startF) v.classList.add('preroll');
+        else v.classList.remove('preroll');
+      }
       continue;
     }
-    const local = T - o.start;
-    const v = r.el;
+    const ovDur = Math.max(1 / curFps, (oR.endF - oR.startF) / curFps);
+    const local = Math.max(0, (curF - oR.startF) / curFps);
     if (v.tagName === 'VIDEO') {
-      const want = o.sync ? syncT : (o.trim || 0) + local;
-      // Not again while a seek is underway (its currentTime is still the old one): that restarted the seek, and a
-      // new read of the file, every frame.
-      const off = Math.abs(v.currentTime - want) > (o.sync ? 0.08 : 0.12) * Math.max(1, Math.abs(rate));
-      if (!r.on || hard || (off && !v.seeking)) setTime(v, want);
-      if (playing && rate > 0 && v.paused) v.play().catch(() => {});
-      if ((!playing || rate < 0) && !v.paused) v.pause();
+      v.classList.remove('preroll');
+      r.preseeked = null;
+      const sp = o.sync ? 1 : TL.overlaySpeed(o);
+      const want = o.sync ? syncT : (o.trim || 0) + Math.max(0, T - oR.startT) * sp;
+      // During forward playback, smoothly phase-lock small drift via playbackRate instead of periodic hard seeks
+      // (which cause visible micro-stutters or ~0.6-1s frozen starts while AVFoundation restarts decoding).
+      const drift = want - v.currentTime;
+      const absDrift = Math.abs(drift);
+      const baseRate = clamp((Math.abs(rate) || 1) * sp, 0.1, 8);
+      const startingUp = r.playStart > 0 && performance.now() - r.playStart < 550;
+      const entryThresh = playing && rate > 0 ? 0.12 : 0.02;
+      const hardThresh = (startingUp ? 0.75 : (o.sync ? 0.24 : 0.34)) * Math.max(0.5, baseRate);
+      if ((!r.on && absDrift > entryThresh) || hard || (!playing && absDrift > 0.02) || (absDrift > hardThresh && !v.seeking)) {
+        setTime(v, want);
+        if (v.playbackRate !== baseRate) v.playbackRate = baseRate;
+      } else if (playing && rate > 0 && !v.seeking) {
+        const targetRate = absDrift > 0.025 * Math.min(1, sp) ? clamp(baseRate * (1 + (drift / Math.max(0.25, sp)) * 1.6), baseRate * 0.9, baseRate * 1.12) : baseRate;
+        if (Math.abs(v.playbackRate - targetRate) > 0.005) v.playbackRate = targetRate;
+      }
+      if (playing && rate > 0 && v.paused) {
+        r.playStart = performance.now();
+        v.play().catch(() => {});
+      }
+      if ((!playing || rate < 0) && !v.paused) { v.pause(); r.playStart = 0; }
       v.volume = o.sync ? 0 : clamp(o.volume || 0, 0, 1);
     }
+    const fadeIn = o.fadeIn ? Math.min(o.fadeIn, ovDur) : 0;
+    const fadeOut = o.fadeOut && !fullPlan.suppressFadeOut.has(o.id) ? Math.min(o.fadeOut, ovDur) : 0;
     let a = 1;
-    if (o.fadeIn) a = Math.min(a, local / o.fadeIn);
-    if (o.fadeOut) a = Math.min(a, (o.dur - local) / o.fadeOut);
+    if (fadeIn > 0) a = Math.min(a, local / fadeIn);
+    if (fadeOut > 0) a = Math.min(a, Math.max(0, ovDur - local) / fadeOut);
     v.style.opacity = String(clamp(a, 0, 1));
-    v.style.zIndex = o.layer === 'over' ? '4' : '2';
+    v.style.zIndex = o.layer === 'over' ? '6' : String(holdPrevId && incomingNotReady?.o.id === o.id ? 3 : (fullZ.get(o.id) ?? 2));
     v.style.objectFit = o.fit === 'contain' ? 'contain' : 'cover';
     if (o.motion === 'push') v.style.transform = crop(1 + 0.06 * clamp(local / Math.max(0.5, o.dur), 0, 1), o.focus || [0.5, 0.5]);
     else v.style.transform = '';
@@ -1343,12 +1962,15 @@ function captionCues() {
 /** Scene graphics drawn live: "full" ones under the speaker's circle, "over" ones on top of everything; captions last. */
 function drawGfx() {
   // Fast path: skip layout reads and clearing two full-Retina canvases when no live graphics are active.
+  const curFps = fps();
+  const curF = Math.floor(T * curFps + 1e-6);
   let active = null;
   if (Host.ready() && ovs.length) {
     for (const o of ovs) {
-      if (T < o.start || T >= o.end) continue;
+      const oR = TL.overlayFrameRange(o, curFps);
+      if (curF < oR.startF || curF >= oR.endF) continue;
       const sc = liveScene(o);
-      if (sc) (active ||= []).push([o, sc]);
+      if (sc) (active ||= []).push([o, sc, oR]);
     }
   }
   const cues = captionCues();
@@ -1377,8 +1999,17 @@ function drawGfx() {
   }
   if (active && w > 0) {
     const scale = w / 1920;
-    for (const [o, sc] of active) {
-      Host.draw(ctxs[o.layer === 'over' ? 'over' : 'full'], o, sc, T - o.start, scale, media, fps(), () => { if (!playing) frame(true); }, TL.sceneContext(edit, o, lay));
+    active.sort((a, b) => (a[0].layer === 'full' && b[0].layer === 'full'
+      ? (fullPlan.rank.get(a[0].id) ?? 0) - (fullPlan.rank.get(b[0].id) ?? 0)
+      : 0));
+    for (const [o, sc, oR] of active) {
+      Host.draw(ctxs[o.layer === 'over' ? 'over' : 'full'], o, sc, Math.max(0, (curF - oR.startF) / curFps), scale, media, curFps, () => { if (!playing) frame(true); }, TL.sceneContext(edit, o, lay));
+    }
+    // Position live full-layer canvas above or below overlapping full videos to match export rank.
+    const liveFull = active.find(([o]) => o.layer === 'full')?.[0];
+    if (liveFull) {
+      const otherFull = ovs.find((o) => o.layer === 'full' && o.id !== liveFull.id && !liveReady(o) && overlayOnAtFrame(o, curF, curFps).on);
+      E.gfxFull.style.zIndex = otherFull && (fullPlan.rank.get(liveFull.id) ?? 0) > (fullPlan.rank.get(otherFull.id) ?? 0) ? '4' : '2';
     }
     gfxDirty = true;
   } else {
@@ -1390,13 +2021,29 @@ function drawGfx() {
   }
   placeSelBox();
 }
-/** The speaker in a circle over a "pip" overlay: the A-roll that's playing, cropped around the face (as the export). */
+/** The speaker overlaid on top of a "pip" overlay (circle or rounded card, any corner): matches export 1:1. */
 function drawPip(videoChanged = true) {
   if (!E.pip) return;
-  const o = ovs.length ? ovs.find((x) => x.style === 'pip' && T >= x.start && T < x.end && (!x.sync || TL.syncTime(x, lay, T) != null)) : null;
+  const curFps = fps();
+  const curF = Math.floor(T * curFps + 1e-6);
+  const o = ovs.length ? ovs.find((x) => x.style === 'pip' && overlayOnAtFrame(x, curF, curFps).on) : null;
   const on = !!o;
   if (E.pip.classList.contains('on') !== on) E.pip.classList.toggle('on', on);
-  if (!on || (playing && !videoChanged)) return;
+  if (!on) return;
+  const l = TL.pipLayout(1920, 1080, o);
+  const styleKey = `${l.x}:${l.y}:${l.w}:${l.h}:${l.shape}`;
+  if (E.pip._layoutKey !== styleKey) {
+    E.pip._layoutKey = styleKey;
+    E.pip.style.left = `${(l.x / 1920) * 100}%`;
+    E.pip.style.top = `${(l.y / 1080) * 100}%`;
+    E.pip.style.right = 'auto';
+    E.pip.style.bottom = 'auto';
+    E.pip.style.width = `${(l.w / 1920) * 100}%`;
+    E.pip.style.height = `${(l.h / 1080) * 100}%`;
+    E.pip.style.aspectRatio = 'auto';
+    E.pip.style.borderRadius = l.shape === 'circle' ? '50%' : `${(l.radius / l.w) * 100}% / ${(l.radius / l.h) * 100}%`;
+  }
+  if (playing && !videoChanged) return;
   const c = lay.clips[A.clip];
   let src, vw, vh;
   if (wcOn()) {
@@ -1408,11 +2055,14 @@ function drawPip(videoChanged = true) {
     src = v; vw = v.videoWidth; vh = v.videoHeight;
   }
   if (!vw || !vh) return;
-  const cv = E.pipCanvas, px = Math.round(E.pip.clientWidth * (window.devicePixelRatio || 1));
-  if (cv.width !== px) { cv.width = px; cv.height = px; }
-  const k = TL.pipCrop(edit, o, c?.src), q = k.q * vh;
-  const sx = clamp(k.x * vw - q / 2, 0, vw - q), sy = clamp(k.y * vh - q / 2, 0, vh - q);
-  cv.getContext('2d').drawImage(src, sx, sy, q, q, 0, 0, px, px);
+  const cv = E.pipCanvas, dpr = window.devicePixelRatio || 1;
+  const pw = Math.max(2, Math.round(E.pip.clientWidth * dpr));
+  const ph = Math.max(2, Math.round(E.pip.clientHeight * dpr));
+  if (cv.width !== pw || cv.height !== ph) { cv.width = pw; cv.height = ph; }
+  const k = TL.pipCrop(edit, o, c?.src);
+  const qh = Math.min(vh, k.q * vh), qw = Math.min(vw, qh * (l.w / l.h));
+  const sx = clamp(k.x * vw - qw / 2, 0, vw - qw), sy = clamp(k.y * vh - qh / 2, 0, vh - qh);
+  cv.getContext('2d').drawImage(src, sx, sy, qw, qh, 0, 0, pw, ph);
 }
 function renderTransport() {
   if (!built) return;
@@ -1547,9 +2197,29 @@ function addNote(text, t) {
   renderTimeline(); renderStash();
 }
 function removeNote(id) { notes = notes.filter((n) => n.id !== id); saveNotes(); renderTimeline(); renderStash(); }
-/** The words said around output time t, for the agent to find the moment. */
+/** Short snippet right around output time t (kept compact for the marker headline). */
 function wordsAround(t) {
   return words.filter((w) => w.t >= t - 2 && w.t <= t + 3).map((w) => w.w).join(' ');
+}
+/** Full surrounding spoken passage (~±8s) with `▸` marking the exact moment t, so the agent sees the complete sentence/thought. */
+function contextAround(t, pre = 8, post = 9) {
+  const slice = words.filter((w) => w.t >= t - pre && w.t <= t + post);
+  if (!slice.length) return '';
+  let marked = false;
+  const out = [];
+  for (const w of slice) {
+    if (!marked && w.t >= t - 0.05) { out.push('▸'); marked = true; }
+    out.push(w.w);
+  }
+  if (!marked) out.push('▸');
+  return out.join(' ');
+}
+/** Overlays/graphics active on screen at output time t (or within 0.35s if paused right at an edge). */
+function overlaysAt(t) {
+  if (!ovs?.length) return '';
+  const hits = ovs.filter((o) => t >= o.start - 0.15 && t <= o.end + 0.15);
+  if (!hits.length) return '';
+  return hits.map((o) => `${o.id} (${o.kind || 'overlay'}, ${o.layer || 'over'}, ${tc(o.start)}–${tc(o.end)}${o.label ? `, “${o.label}”` : ''})`).join('; ');
 }
 function noteBar() {
   const bar = h('div', 'ev-notebar');
@@ -1625,20 +2295,30 @@ async function sendRevision() {
   if (saveError) { toast(`Not sent: your last change isn’t saved (${saveError})`, 'error'); return false; }
   const batch = notes.slice();
   const lines = batch.map((n, i) => {
-    const t = noteT(n), said = wordsAround(t);
-    return `${i + 1}. At ${tc(t)} (${n.at.src}@${n.at.t}${said ? `, around “${said}”` : ''}): ${n.text}`;
+    const t = noteT(n), said = wordsAround(t), full = contextAround(t), active = overlaysAt(t);
+    const sub = [];
+    if (full && full !== said) sub.push(`   Spoken context (±8s, ▸ = pin): “${full}”`);
+    if (active) sub.push(`   On screen here: ${active}`);
+    return `${i + 1}. At ${tc(t)} (${n.at.src}@${n.at.t}${said ? `, around “${said}”` : ''}): ${n.text}${sub.length ? '\n' + sub.join('\n') : ''}`;
   });
   const parts = ['**Revision** of the existing edit (keep everything else as it is, and keep my own cuts and the elements I made or changed by hand).'];
   if (message) parts.push(`Message:\n${message}`);
   if (lines.length) parts.push(`Notes on moments in the video (time on the current cut, then the source moment, which stays right if cuts change):\n${lines.join('\n')}`);
-  parts.push(`Current playhead: ${tc(T)}${!review && sel ? `, selected: ${sel.type} ${sel.id}` : ''}.`);
+  const phContext = [
+    `Current playhead: ${tc(T)}${!review && sel ? `, selected: ${sel.type} ${sel.id}` : ''}.`,
+  ];
+  const phActive = overlaysAt(T);
+  if (phActive) phContext.push(`On screen at playhead: ${phActive}.`);
+  const phSpoken = contextAround(T);
+  if (phSpoken) phContext.push(`Spoken at playhead (±8s, ▸ = playhead): “${phSpoken}”`);
+  parts.push(phContext.join('\n'));
   const original = (S.job?.brief || S.brief || '').replace(/^\*\*Revision\*\*[\s\S]*?---\nThe original brief:\n\n/, '');
   const brief = `${parts.join('\n\n')}\n\n---\nThe original brief:\n\n${original}`;
   // Continue the full editing session, keeping new drafts and pins added during launch.
   sending = true;
   updateSend();
   try {
-    const r = await desk.edit.start(pid, brief, true, null, false, editingAgent()?.id);
+    const r = await desk.edit.start(pid, brief, true, editingModel(), false, editingAgent()?.id, editingEffort());
     if (!r.ok) { if (projectId === pid) toast(r.error, 'error'); return false; }
     const remaining = store.get('editNotes:'+pid, []).filter(n => !batch.some(sent => sent.id === n.id));
     store.set('editNotes:'+pid,remaining);
@@ -1978,7 +2658,14 @@ function drawAroll() {
 function snapPoints(excludeId) {
   const pts = [T, 0, lay.duration];
   for (const c of lay.clips) pts.push(c.start);
-  for (const o of ovs) if (o.id !== excludeId) pts.push(o.start, o.end);
+  for (const o of ovs) if (o.id !== excludeId) {
+    pts.push(o.start, o.end);
+    if (o.layer === 'full') {
+      const ex = TL.exitAnimDur(o), en = TL.enterAnimDur(o);
+      if (ex > 0) pts.push(o.end - ex);
+      if (en > 0) pts.push(o.start + en);
+    }
+  }
   for (const z of zms) if (z.id !== excludeId) pts.push(z.start, z.end);
   for (const w of words) pts.push(w.t);
   if (marks.in != null) pts.push(marks.in);
@@ -2073,11 +2760,12 @@ function setStart(draft, item, s0) {
   const it = (draft.overlays || []).find((o) => o.id === item.id);
   let s = Math.min(s0, item.end - Math.max(0.3, it?.minDur || 0));
   const isMedia = it && !it.scene && !it.sync && it.kind !== 'image';
-  if (isMedia) s = Math.max(s, item.start - (item.trim || 0));
+  const sp = TL.overlaySpeed(it);
+  if (isMedia) s = Math.max(s, item.start - (item.trim || 0) / sp);
   s = Math.max(0, s);
   TL.moveItem(draft, item.id, s);
   TL.setDuration(draft, item.id, item.end - s);
-  if (isMedia) it.trim = r3(Math.max(0, (item.trim || 0) + (s - item.start)));
+  if (isMedia) it.trim = r3(Math.max(0, (item.trim || 0) + (s - item.start) * sp));
 }
 function mediaDuration(o) {
   if (!o || o.scene || o.sync) return null;
@@ -2133,7 +2821,7 @@ function apply(next, { side = true } = {}) {
   edit = next;
   derive();
   loadWords();
-  Host.prune(edit.overlays);
+  Host.prune(edit.overlays, assetStamp);
   buildOverlayEls();
   renderTimeline();
   seek(T);
@@ -2760,10 +3448,38 @@ function inspector(it) {
   if (!isZoom && it.scene) sec.append(...elementControls(it));
   if (!isZoom && it.layer === 'full' && !it.scene && it.kind !== 'image') {
     const seg = h('div', 'ev-seg');
-    for (const [k, name, tip] of [['full', 'Full screen', 'Only the recording'], ['pip', 'You in a circle', 'The recording, with you in a circle in the corner']]) {
-      seg.append(button((it.style || 'full') === k ? 'on' : '', name, () => editOverlay(it.id, (o) => { if (k === 'full') delete o.style; else o.style = k; }), { title: tip }));
+    for (const [k, name, tip] of [['full', 'Full screen', 'Only the recording'], ['pip', 'A-roll on top', 'The recording, with your A-roll camera overlaid on top']]) {
+      seg.append(button((it.style || 'full') === k ? 'on' : '', name, () => editOverlay(it.id, (o) => { if (k === 'full') { delete o.style; delete o.pipPos; delete o.pipShape; delete o.pipSize; } else o.style = k; }), { title: tip }));
     }
     sec.append(field('Show', seg));
+    if (it.style === 'pip') {
+      const shSeg = h('div', 'ev-seg');
+      for (const [k, name] of [['circle', 'Circle'], ['rounded', 'Card']]) {
+        shSeg.append(button((it.pipShape || 'circle') === k ? 'on' : '', name, () => editOverlay(it.id, (o) => { if (k === 'circle') delete o.pipShape; else o.pipShape = k; })));
+      }
+      sec.append(field('Shape', shSeg));
+      const posSeg = h('div', 'ev-seg');
+      for (const [k, name] of [['bottom-left', 'BL'], ['bottom-right', 'BR'], ['top-left', 'TL'], ['top-right', 'TR']]) {
+        posSeg.append(button((it.pipPos || 'bottom-right') === k ? 'on' : '', name, () => editOverlay(it.id, (o) => { if (k === 'bottom-right') delete o.pipPos; else o.pipPos = k; }), { title: k.replace('-', ' ') }));
+      }
+      sec.append(field('Corner', posSeg));
+      sec.append(field('Size', ...slider(16, 42, 1, Math.round((it.pipSize || TL.PIP.d) * 100), (v) => `${v}%`,
+        (v) => editOverlay(it.id, (o) => { const s = Math.round(v) / 100; if (Math.abs(s - TL.PIP.d) < 0.005) delete o.pipSize; else o.pipSize = s; }, { merge: `pipsize:${it.id}`, side: false }))));
+    }
+    if (!it.sync) {
+      const spSeg = h('div', 'ev-seg');
+      const curSp = TL.overlaySpeed(it);
+      for (const [sp, label] of [[0.5, '0.5×'], [0.75, '0.75×'], [1, '1×'], [1.5, '1.5×'], [2, '2×']]) {
+        spSeg.append(button(Math.abs(curSp - sp) < 0.01 ? 'on' : '', label, () => editOverlay(it.id, (o) => {
+          if (sp === 1) delete o.speed; else o.speed = sp;
+          const cap = mediaDuration(it);
+          if (cap != null && (o.trim || 0) + o.dur * sp > cap) {
+            o.dur = r3(Math.max(0.3, (cap - (o.trim || 0)) / sp));
+          }
+        }), { title: sp === 0.5 ? 'Half speed (60 fps → 30 fps slow-mo)' : `${sp}× playback speed` }));
+      }
+      sec.append(field('Speed', spSeg));
+    }
   }
   if (!isZoom && it.sync) sec.append(h('p', 'ev-hint', 'Recorded with your A-roll, so it stays in sync through every cut. Move or resize it to show a different part.'));
   if (isZoom) {
@@ -2799,13 +3515,14 @@ function slider(min, max, step, value, fmt, onInput) {
 function elementControls(it) {
   const out = [];
   if (it.scene?.endsWith('.html')) return [h('p','ev-hint', TL.needsRender(it) ? 'Preparing animation…' : 'Rendered motion graphic')];
-  const sc = Host.ready() ? Host.scene(it, S.folder, media, () => renderSide()) : null;
+  const st = assetStamp(it);
+  const sc = Host.ready() ? Host.scene(it, S.folder, media, () => renderSide(), st) : null;
   if (!sc) {
-    out.push(h('p', 'ev-hint', Host.error() ? 'Live editing isn’t available (the brand kit or toolkit wasn’t found).' : Host.sceneError(it) ? 'This graphic can’t be edited here.' : 'Loading…'));
+    out.push(h('p', 'ev-hint', Host.error() ? 'Live editing isn’t available (the brand kit or toolkit wasn’t found).' : Host.sceneError(it, st) ? 'This graphic can’t be edited here.' : 'Loading…'));
     return out;
   }
   const props = Host.propsOf(it, sc);
-  if (Host.setupError(it)) out.push(h('p', 'ev-warn', `Can’t draw it: ${String(Host.setupError(it).message || Host.setupError(it)).replace(/^Error: /, '')}`));
+  if (Host.setupError(it, st)) out.push(h('p', 'ev-warn', `Can’t draw it: ${String(Host.setupError(it, st).message || Host.setupError(it, st)).replace(/^Error: /, '')}`));
   const fields = sc.fields || guessFields(props);
   if (fields.length) {
     const g = h('div', 'ev-group');
@@ -2899,10 +3616,17 @@ function propControl(it, f, value) {
 }
 
 // ---------- export (a popover by the transport) ----------
+function projectArchive() {
+  const id = projectId;
+  return archivePanel(id, S.folder, { h, button, desk, toast, afterSave: async () => {
+    await saving;
+    if (id !== projectId || saveError || locked() || rendersPending()) throw Error('Wait for editing and saving to finish, then retry.');
+  } });
+}
 function toggleExport(on) {
   const v = on ?? !E.exportPop.classList.contains('on');
   E.exportPop.classList.toggle('on', v);
-  if (v) renderExport();
+  if (v) { renderExport(); projectArchive().load(); }
 }
 function renderExport() {
   if (!built) return;
@@ -2962,6 +3686,8 @@ function renderExport() {
     if (rendersPending()) p.append(h('p', 'ev-hint', 'Some graphics are still rendering; the export waits for them.'));
     if (exportState?.error) p.append(h('p', 'ev-warn', exportState.error));
   }
+  const archive = projectArchive();
+  p.append(archive.node);
   const xs = (S.exports || []).slice(0, 4);
   if (xs.length) {
     const list = h('div', 'ev-exports');
@@ -2975,6 +3701,7 @@ function renderExport() {
     }
     p.append(list);
   }
+  archive.attach(!!busy || locked() || rendersPending());
 }
 let exportKey = '', exportLive = null;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -3027,6 +3754,7 @@ async function doExport() {
   exportState = r.ok ? { done: true, file } : { done: true, error: (r.error || 'Export failed').split('\n').filter(Boolean).pop() };
   await refresh();
   if (r.ok) {
+    if (built && projectId === pid) projectArchive().load();
     toast('Exported. It’s in the project’s Exports folder.');
     if (file) desk.edit.revealPath(file);
   }
@@ -3182,6 +3910,7 @@ desk.edit.onLog(({ folder, entry }) => {
   }
 });
 desk.edit.onRun(({ folder, tag, line }) => {
+  if (tag?.startsWith('archive-')) return archiveProgress(folder, tag, line);
   if (!S || folder !== S.folder || tag !== 'export' || !exportState) return;
   try {
     const p = JSON.parse(line);
@@ -3225,7 +3954,7 @@ export const editStep = {
       for (const t of renderTimers.values()) clearTimeout(t);
       renderTimers.clear(); failedRenders.clear(); renderQueue.length = 0;
     }
-    if (projectId !== id) { flat = null; flatTried = ''; clearTimeout(flatTimer); edit = null; S = null; undoStack = []; redoStack = []; sel = null; T = 0; briefDraft = null; resumeDraft = ''; forceBrief = false; savedRev = 0; savedContent = null; saveError = null; wordsKey = ''; exportState = null; marks = { in: null, out: null }; library = null; if (built) E.loaded = null; }
+    if (projectId !== id) { flat = null; flatTried = ''; clearTimeout(flatTimer); edit = null; S = null; lastAssetMtimes = ''; undoStack = []; redoStack = []; sel = null; T = 0; briefDraft = null; resumeDraft = ''; forceBrief = false; savedRev = 0; savedContent = null; saveError = null; wordsKey = ''; exportState = null; marks = { in: null, out: null }; library = null; if (built) E.loaded = null; }
     if (projectId !== id) { review = true; if (built) { panes.editor.classList.add("review"); E.loaded = null; } }
     projectId = id;
     loadNotes();

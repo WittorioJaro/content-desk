@@ -81,10 +81,105 @@ impl Provider {
         let (config, fallback) = match self {
             Self::Claude => (settings, "opus"),
             Self::Codex => (&settings["codex"], "gpt-6.3-astra"),
-            Self::Antigravity => (&settings["antigravity"], "gemini-4-neon-medium"),
+            Self::Antigravity => (&settings["antigravity"], "gemini-4-neon"),
         };
         let get = |key: &str| config[key].as_str().filter(|name| !name.trim().is_empty());
         quick.then(|| get("quickModel")).flatten().or_else(|| get("model")).unwrap_or(fallback)
+    }
+
+    fn efforts(self, model: &str) -> &'static [&'static str] {
+        match self {
+            Self::Claude => &["low", "medium", "high", "xhigh", "max"],
+            Self::Codex => &["low", "medium", "high", "xhigh", "max", "ultra"],
+            Self::Antigravity => {
+                if model.starts_with("gemini-4-carbon") {
+                    &["low", "medium", "high"]
+                } else {
+                    &["low", "medium", "high", "xhigh"]
+                }
+            }
+        }
+    }
+
+    fn default_effort(self, _model: &str) -> &'static str {
+        "high"
+    }
+
+    fn resolve_effort(self, model: &str, requested: Option<&str>) -> Option<&'static str> {
+        let allowed = self.efforts(model);
+        let raw = requested.map(str::trim).filter(|s| !s.is_empty())?;
+        if let Some(&exact) = allowed.iter().find(|&&v| v.eq_ignore_ascii_case(raw)) {
+            return Some(exact);
+        }
+        // Gracefully clamp when switching to a model whose max level is lower (e.g. max -> xhigh -> high).
+        const ORDER: &[&str] = &["low", "medium", "high", "xhigh", "max", "ultra"];
+        let want_rank = ORDER.iter().position(|&v| v.eq_ignore_ascii_case(raw))?;
+        allowed.iter()
+            .filter_map(|&v| ORDER.iter().position(|&o| o == v).map(|r| (r, v)))
+            .filter(|(r, _)| *r <= want_rank)
+            .max_by_key(|(r, _)| *r)
+            .map(|(_, v)| v)
+            .or_else(|| allowed.first().copied())
+    }
+
+    fn canonical_model(self, model: &str) -> String {
+        if self == Self::Antigravity {
+            for base in ["gemini-4-neon", "gemini-4-carbon"] {
+                if model == base || model.starts_with(&format!("{base}-")) {
+                    return base.to_string();
+                }
+            }
+        }
+        model.to_string()
+    }
+
+    fn cli_model(self, model: &str, effort: Option<&str>) -> String {
+        if self == Self::Antigravity {
+            let base = self.canonical_model(model);
+            if matches!(base.as_str(), "gemini-4-neon" | "gemini-4-carbon") {
+                let level = effort.unwrap_or_else(|| self.default_effort(&base));
+                return format!("{base}-{level}");
+            }
+        }
+        model.to_string()
+    }
+
+    fn models(self, settings: &Value) -> Vec<Value> {
+        let builtins: &[(&str, &str, &str)] = match self {
+            Self::Claude => &[
+                ("opus", "Opus 5.5", "Flagship reasoning & complex edits"),
+                ("fable", "Fable 5.2", "Creative pacing & narrative edits"),
+            ],
+            Self::Codex => &[
+                ("gpt-6.3-astra", "GPT-6.3 Astra", "Frontier editing & motion scripting"),
+                ("gpt-6.2-sol", "GPT-6.2 Sol", "Strong all-around editing"),
+            ],
+            Self::Antigravity => &[
+                ("gemini-4-neon", "Gemini 4 Neon", "Flagship Gemini reasoning"),
+                ("gemini-4-carbon", "Gemini 4 Carbon", "Deep long-horizon reasoning"),
+            ],
+        };
+        let mut out: Vec<Value> = Vec::new();
+        let configured = self.canonical_model(self.model(settings, false));
+        if !builtins.iter().any(|(id, ..)| *id == configured) {
+            out.push(json!({
+                "id": configured,
+                "label": configured,
+                "blurb": "Configured in editor.json",
+                "efforts": self.efforts(&configured),
+                "defaultEffort": self.default_effort(&configured),
+            }));
+        }
+        for (id, label, blurb) in builtins {
+            out.push(json!({
+                "id": id,
+                "label": label,
+                "blurb": blurb,
+                "efforts": self.efforts(id),
+                "defaultEffort": self.default_effort(id),
+            }));
+        }
+        out
     }
 
     fn session<'a>(self, session: &'a Value, folder: &Path) -> Option<&'a str> {
@@ -303,7 +398,7 @@ fn remember_turn(e: &Path, revision: bool) -> Result<(), String> {
     let prev = read_json(&e.join("job.json"));
     if revision && prev["id"].is_string() && !turns.iter().any(|t| t["id"] == prev["id"]) {
         let mut turn = json!({});
-        for key in ["id","provider","revision","state","summary","result","message","startedAt","steering"] {
+        for key in ["id","provider","model","effort","revision","state","summary","result","message","startedAt","steering"] {
             if let Some(value) = prev.get(key) { turn[key] = value.clone(); }
         }
         let brief = prev["brief"].as_str().unwrap_or_default();
@@ -423,6 +518,84 @@ fn kill_group(pid: u32) {
     let _ = Command::new("/bin/kill").args(["-TERM", &format!("-{pid}")]).status();
 }
 
+fn spawn_editor(cmd: &mut Command, edit: &Path) -> std::io::Result<(std::process::Child, tempfile::TempDir)> {
+    let work = edit.join("work");
+    std::fs::create_dir_all(&work)?;
+    // A force-quit can bypass TempDir::drop. Only collect jobs with a dead provider process.
+    for entry in std::fs::read_dir(&work)?.flatten() {
+        let name = entry.file_name();
+        let Some(token) = name.to_str().and_then(|s| s.strip_prefix(".desk-agent-")) else { continue };
+        if token.len() != 12 || !token.bytes().all(|c| c.is_ascii_alphanumeric())
+            || !entry.file_type()?.is_dir() { continue; }
+        let Ok(owner) = std::fs::read_to_string(entry.path().join(".provider-pid")) else { continue };
+        let Ok(pid) = owner.parse::<i32>() else { continue };
+        // Signal zero checks liveness without sending a signal. Permission failures are live.
+        if pid > 0 && unsafe { libc::kill(pid, 0) } == -1
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            std::fs::remove_dir_all(entry.path())?;
+        }
+    }
+    let scratch = tempfile::Builder::new().prefix(".desk-agent-").rand_bytes(12).tempdir_in(work)?;
+    let child = cmd.env("TMPDIR", scratch.path()).env("CDEDIT_WORK", scratch.path()).spawn()?;
+    let _ = std::fs::write(scratch.path().join(".provider-pid"), child.id().to_string());
+    Ok((child, scratch))
+}
+
+fn file_mtime_ms(p: &Path) -> Option<u64> {
+    let m = std::fs::metadata(p).ok()?.modified().ok()?;
+    let ms = m.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis();
+    Some(ms as u64)
+}
+
+/// Disk mtimes for scene sources and rendered previews referenced by `edit.json`, so the viewer
+/// immediately reloads re-rendered graphics in real time even when duration/filename did not change.
+fn asset_mtimes(folder: &Path, edit: &Value) -> Value {
+    let mut map = serde_json::Map::new();
+    let Some(overlays) = edit.get("overlays").and_then(|v| v.as_array()) else {
+        return Value::Object(map);
+    };
+    let mut record = |rel: &str| {
+        if rel.is_empty() || map.contains_key(rel) {
+            return;
+        }
+        let abs = if Path::new(rel).is_absolute() { PathBuf::from(rel) } else { folder.join(rel) };
+        if let Some(ms) = file_mtime_ms(&abs) {
+            map.insert(rel.to_string(), json!(ms));
+        }
+    };
+    for o in overlays {
+        for key in ["scene", "preview", "file"] {
+            if let Some(rel) = o.get(key).and_then(|v| v.as_str()) {
+                record(rel);
+                if key == "scene" {
+                    if let Some(parent) = Path::new(rel).parent() {
+                        let cfg_rel = parent.join("scene.json").to_string_lossy().into_owned();
+                        record(&cfg_rel);
+                    }
+                }
+            }
+        }
+    }
+    Value::Object(map)
+}
+
+fn watch_key(edit_dir: &Path, path: &Path) -> Option<String> {
+    let rel = path.strip_prefix(edit_dir).ok()?;
+    let comps: Vec<&str> = rel.components().filter_map(|c| c.as_os_str().to_str()).collect();
+    match comps.as_slice() {
+        [name] if matches!(*name, "edit.json" | "job.json" | "brief.md" | "session.json" | "conversation.json") => {
+            Some((*name).to_string())
+        }
+        ["graphics", id, file]
+            if !id.starts_with('.')
+                && matches!(*file, "scene.mjs" | "scene.html" | "scene.json" | "preview.mp4" | "preview.mov") =>
+        {
+            Some(format!("graphics/{id}/{file}"))
+        }
+        _ => None,
+    }
+}
+
 impl EditJobs {
     pub fn new(app: AppHandle, data_root: PathBuf) -> Arc<EditJobs> {
         let allowed = Arc::new(Mutex::new(Vec::new()));
@@ -490,7 +663,8 @@ impl EditJobs {
         let providers = [Provider::Claude, Provider::Codex, Provider::Antigravity].map(|provider| {
             let exe = provider.executable();
             json!({ "id": provider, "exe": exe, "installed": find_in(&path, exe).is_some(),
-                "model": provider.model(&settings, false), "quickModel": provider.model(&settings, true) })
+                "model": provider.model(&settings, false), "quickModel": provider.model(&settings, true),
+                "models": provider.models(&settings) })
         });
         json!({ "ok": true, "editor": editor, "kit": kit, "fonts": self.data_root.join("editor/fonts"), "providers": providers })
     }
@@ -556,10 +730,13 @@ impl EditJobs {
             .into_iter()
             .rev()
             .collect();
+        let edit_val = read_json(&e.join("edit.json"));
+        let mtimes = asset_mtimes(folder, &edit_val);
         json!({
             "folder": folder,
             "takes": takes(folder),
-            "edit": read_json(&e.join("edit.json")),
+            "edit": edit_val,
+            "assetMtimes": mtimes,
             "job": read_json(&e.join("job.json")),
             "brief": std::fs::read_to_string(e.join("brief.md")).ok(),
             "session": read_json(&e.join("session.json")),
@@ -579,29 +756,27 @@ impl EditJobs {
             return;
         }
         let me = self.clone();
+        let edit_dir = dir.to_path_buf();
         let folder = dir.parent().unwrap_or(dir).to_path_buf();
         let pending: Arc<Mutex<HashMap<String, u64>>> = Arc::new(Mutex::new(HashMap::new()));
         let w = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
             let Ok(ev) = res else { return };
             for p in ev.paths {
-                let Some(name) = p.file_name().and_then(|n| n.to_str()) else { continue };
-                if !matches!(name, "edit.json" | "job.json" | "brief.md" | "session.json") {
-                    continue;
-                }
+                let Some(key) = watch_key(&edit_dir, &p) else { continue };
                 let n = me.seq.fetch_add(1, Ordering::SeqCst) + 1;
-                mlock(&pending).insert(name.to_string(), n);
-                let (me, pending, folder, name) = (me.clone(), pending.clone(), folder.clone(), name.to_string());
+                mlock(&pending).insert(key.clone(), n);
+                let (me, pending, folder, key) = (me.clone(), pending.clone(), folder.clone(), key);
                 tauri::async_runtime::spawn(async move {
                     tokio::time::sleep(Duration::from_millis(120)).await;
-                    if mlock(&pending).get(&name) != Some(&n) {
+                    if mlock(&pending).get(&key) != Some(&n) {
                         return;
                     }
-                    let _ = me.app.emit("edit:file", json!({ "folder": folder, "name": name }));
+                    let _ = me.app.emit("edit:file", json!({ "folder": folder, "name": key }));
                 });
             }
         });
         if let Ok(mut w) = w {
-            if w.watch(dir, RecursiveMode::NonRecursive).is_ok() {
+            if w.watch(dir, RecursiveMode::Recursive).is_ok() {
                 *mlock(&self.watcher) = Some((dir.to_path_buf(), w));
             }
         }
@@ -625,12 +800,14 @@ impl EditJobs {
     /// Starts the editing agent on a project with this brief. `resume`: continue the last session (revisions).
     /// `quick`: the person's notes from the editor, done in a fresh, small session with the quick-change protocol
     /// (QUICK.md): only what's asked, no phases, no re-reading the whole project.
-    pub fn start(self: &Arc<Self>, folder: &Path, brief: &str, resume: bool, quick: bool, model: Option<String>, provider: Provider) -> Result<(), String> {
+    pub fn start(self: &Arc<Self>, folder: &Path, brief: &str, resume: bool, quick: bool, model: Option<String>, provider: Provider, effort: Option<String>) -> Result<(), String> {
         let resume = resume || quick;
         let mode = if quick { RunMode::Quick } else if resume { RunMode::Revision } else { RunMode::New };
         self.preflight(folder)?;
         let settings = read_json(&self.data_root.join("editor.json"));
-        let model = model.as_deref().filter(|name| !name.trim().is_empty()).unwrap_or_else(|| provider.model(&settings, quick)).to_string();
+        let raw_model = model.as_deref().filter(|name| !name.trim().is_empty()).unwrap_or_else(|| provider.model(&settings, quick));
+        let model = provider.canonical_model(raw_model);
+        let effort = provider.resolve_effort(&model, effort.as_deref()).unwrap_or_else(|| provider.default_effort(&model));
         let cmd = self.command(provider.executable(), folder)?;
 
         let e = folder.join("Edit");
@@ -646,7 +823,7 @@ impl EditJobs {
         let job = json!({
             "id": job_id, "state": "running", "startedAt": now_iso(), "updatedAt": now_iso(), "brief": brief,
             "revision": resume, "quick": quick, "phase": "prepare", "message": if quick { "Reading your notes" } else { "Starting the editor" },
-            "progress": null, "phases": default_phases(), "log": [], "provider": provider, "model": model,
+            "progress": null, "phases": default_phases(), "log": [], "provider": provider, "model": model, "effort": effort,
         });
         write_atomic(&e.join("job.json"), serde_json::to_vec_pretty(&job).unwrap().as_slice()).map_err(|x| x.to_string())?;
         // A new edit starts from a clean timeline; the old one is kept in Edit/history/ (and put back if the
@@ -664,12 +841,12 @@ impl EditJobs {
             archived
         };
 
-        self.launch(cmd, folder, provider, &model, mode, resume_id.as_deref(), None, archived)
+        self.launch(cmd, folder, provider, &model, Some(effort), mode, resume_id.as_deref(), None, archived)
     }
 
     /// Resumes an interrupted editing session recorded in `Edit/session.json`, preserving `edit.json`, `job.log`,
     /// `brief.md`, and completed phases. Optional `message` steers the agent on the resumed turn.
-    pub fn resume(self: &Arc<Self>, folder: &Path, message: Option<String>, model: Option<String>) -> Result<(), String> {
+    pub fn resume(self: &Arc<Self>, folder: &Path, message: Option<String>, model: Option<String>, effort: Option<String>) -> Result<(), String> {
         self.preflight(folder)?;
         let e = folder.join("Edit");
         let session = read_json(&e.join("session.json"));
@@ -684,7 +861,11 @@ impl EditJobs {
             .or_else(|| prev_job["brief"].as_str().map(String::from))
             .unwrap_or_default();
         let settings = read_json(&self.data_root.join("editor.json"));
-        let model = model.as_deref().filter(|name| !name.trim().is_empty()).unwrap_or_else(|| provider.model(&settings, false)).to_string();
+        let raw_model = model.as_deref().filter(|name| !name.trim().is_empty()).unwrap_or_else(|| provider.model(&settings, false));
+        let model = provider.canonical_model(raw_model);
+        let effort = provider
+            .resolve_effort(&model, effort.as_deref().or_else(|| prev_job["effort"].as_str()))
+            .unwrap_or_else(|| provider.default_effort(&model));
         let (phase, phases) = resumed_phases(&prev_job);
         let mut steering = prev_job["steering"].as_array().cloned().unwrap_or_default();
         if let Some(msg) = message.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -696,12 +877,12 @@ impl EditJobs {
             "revision": was_revision, "steering": steering, "quick": false, "phase": phase, "message": "Resuming the editor",
             "progress": null, "phases": phases,
             "log": prev_job.get("log").cloned().filter(|v| v.is_array()).unwrap_or_else(|| json!([])),
-            "provider": provider, "model": model,
+            "provider": provider, "model": model, "effort": effort,
         });
         write_atomic(&e.join("job.json"), serde_json::to_vec_pretty(&job).unwrap().as_slice()).map_err(|x| x.to_string())?;
 
         let note = message.as_deref().map(str::trim).filter(|s| !s.is_empty());
-        self.launch(cmd, folder, provider, &model, RunMode::Continue { revision: was_revision }, Some(&session_id), note, None)
+        self.launch(cmd, folder, provider, &model, Some(effort), RunMode::Continue { revision: was_revision }, Some(&session_id), note, None)
     }
 
     fn preflight(&self, folder: &Path) -> Result<(), String> {
@@ -718,7 +899,7 @@ impl EditJobs {
         Ok(())
     }
 
-    fn launch(self: &Arc<Self>, mut cmd: Command, folder: &Path, provider: Provider, model: &str, mode: RunMode, resume_id: Option<&str>, note: Option<&str>, archived: Option<PathBuf>) -> Result<(), String> {
+    fn launch(self: &Arc<Self>, mut cmd: Command, folder: &Path, provider: Provider, model: &str, effort: Option<&str>, mode: RunMode, resume_id: Option<&str>, note: Option<&str>, archived: Option<PathBuf>) -> Result<(), String> {
         let editor = editor_root().ok_or("no toolkit")?;
         let settings = read_json(&self.data_root.join("editor.json"));
         let quick = mode == RunMode::Quick;
@@ -735,7 +916,11 @@ impl EditJobs {
         let prompt = build_prompt(mode, &editor, note);
         let task = build_task(mode, &instructions, &prompt, &self.data_root.join("editor/bin/cdedit"), &protocol);
         let executable = cmd.get_program().to_owned();
-        cmd.env("CDEDIT_AGENT", provider.executable()).env("CDEDIT_MODEL", model).env("CDEDIT_AGENT_BIN", executable);
+        let cli_model = provider.cli_model(model, effort);
+        cmd.env("CDEDIT_AGENT", provider.executable()).env("CDEDIT_MODEL", &cli_model).env("CDEDIT_AGENT_BIN", executable);
+        if let Some(level) = effort {
+            cmd.env("CDEDIT_EFFORT", level);
+        }
         match provider {
             Provider::Claude => {
                 cmd.arg("-p").arg(&prompt)
@@ -748,19 +933,24 @@ impl EditJobs {
                     cmd.arg("--add-dir").arg(library);
                 }
                 if let Some(id) = resume_id { cmd.args(["--resume", id]); }
-                cmd.args(["--model", model]);
+                cmd.args(["--model", &cli_model]);
+                if let Some(level) = effort { cmd.args(["--effort", level]); }
             }
             Provider::Codex => {
-                cmd.args(["exec", "--json", "--skip-git-repo-check", "--sandbox", "workspace-write", "--model", model])
-                    .arg("--add-dir").arg(self.data_root.join("editor"));
+                cmd.args(["exec", "--json", "--skip-git-repo-check", "--sandbox", "workspace-write", "--model", &cli_model]);
+                if let Some(level) = effort {
+                    cmd.args(["-c", &format!("model_reasoning_effort={level}")]);
+                }
+                cmd.arg("--add-dir").arg(self.data_root.join("editor"));
                 if let Some(id) = resume_id { cmd.args(["resume", id]); }
                 cmd.arg(task);
             }
             Provider::Antigravity => {
                 // Print mode silently declines interactive shell confirmations. Keep the
                 // terminal sandbox and expose the shim's actual JS imports as well.
-                cmd.args(["--output-format", "stream-json", "--model", model, "--sandbox", "--mode", "auto"])
-                    .args(["--settings", r#"{"permissions":{"allow":["command(cdedit)"]}}"#])
+                cmd.args(["--output-format", "stream-json", "--model", &cli_model, "--sandbox", "--mode", "auto"]);
+                if let Some(level) = effort { cmd.args(["--effort", level]); }
+                cmd.args(["--settings", r#"{"permissions":{"allow":["command(cdedit)"]}}"#])
                     .arg("--add-dir").arg(self.data_root.join("editor"));
                 cmd.arg("--add-dir").arg(&editor);
                 if let Some(root) = editor.parent() {
@@ -777,7 +967,8 @@ impl EditJobs {
                 cmd.arg("-p").arg(format!("{task}\nUse project directory {} for every command and edit.", folder.display()));
             }
         }
-        let mut child = cmd.spawn().map_err(|err| {
+        // Own scratch until the provider exits, including cancellation and nonzero exit.
+        let (mut child, scratch) = spawn_editor(&mut cmd, &e).map_err(|err| {
             if let Some(a) = &archived {
                 if let Ok(_lock) = lock_timeline(&e) { unarchive_edit(&e, a); }
             }
@@ -836,6 +1027,9 @@ impl EditJobs {
                     me.on_stream(&folder, &event, &mut result);
                 }
                 let status = child.wait().ok();
+                if let Err(err) = scratch.close() {
+                    me.log(&folder, "error", &format!("Could not clear agent scratch: {err}"));
+                }
                 let tail = mlock(&err_tail).clone();
                 me.finished(&folder, status.and_then(|s| s.code()), result, cancelled.load(Ordering::SeqCst), &tail);
             })
@@ -1201,12 +1395,37 @@ mod tests {
     }
 
     #[test]
+    fn agent_scratch_is_disposable_even_on_failure() {
+        let edit = tempfile::tempdir().unwrap();
+        let work = edit.path().join("work");
+        let stale = work.join(".desk-agent-123456789abc");
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::write(stale.join(".provider-pid"), "2147483647").unwrap();
+        std::fs::write(work.join("unrelated"), "keep").unwrap();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", r#"test "$TMPDIR" = "$CDEDIT_WORK" && touch "$TMPDIR/draft.mp4" && exit 7"#]);
+        let (mut child, scratch) = spawn_editor(&mut cmd, edit.path()).unwrap();
+        assert_eq!(child.wait().unwrap().code(), Some(7));
+        assert!(scratch.path().join("draft.mp4").exists());
+        drop(scratch);
+        assert!(work.join("unrelated").exists());
+        assert_eq!(std::fs::read_dir(work).unwrap().count(), 1);
+    }
+
+    #[test]
     fn agent_settings_and_sessions_are_isolated() {
         let settings = json!({"model":"legacy", "quickModel":"fast", "codex":{"quickModel":"custom"}});
         assert_eq!(Provider::Claude.model(&settings, true), "fast");
         assert_eq!(Provider::Codex.model(&settings, false), "gpt-6.3-astra");
         assert_eq!(Provider::Codex.model(&settings, true), "custom");
-        assert_eq!(Provider::Antigravity.model(&settings, true), "gemini-4-neon-medium");
+        assert_eq!(Provider::Antigravity.model(&settings, true), "gemini-4-neon");
+        assert_eq!(Provider::Antigravity.resolve_effort("gemini-4-carbon", Some("max")), Some("high"));
+        assert_eq!(Provider::Antigravity.resolve_effort("gemini-4-neon", Some("max")), Some("xhigh"));
+        assert_eq!(Provider::Antigravity.cli_model("gemini-4-neon", Some("xhigh")), "gemini-4-neon-xhigh");
+        assert_eq!(Provider::Antigravity.cli_model("gemini-4-carbon-medium", Some("high")), "gemini-4-carbon-high");
+        assert_eq!(Provider::Claude.resolve_effort("opus", Some("max")), Some("max"));
+        assert_eq!(Provider::Codex.resolve_effort("gpt-6.3-astra", Some("ultra")), Some("ultra"));
+        assert_eq!(Provider::Claude.resolve_effort("opus", Some("invalid")), None);
         let folder = Path::new("/project");
         let mut session = json!({"folder":folder,"sessionId":"one"});
         assert_eq!(Provider::Claude.session(&session, folder), Some("one"));

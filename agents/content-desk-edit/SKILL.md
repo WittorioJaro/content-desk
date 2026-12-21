@@ -5,6 +5,11 @@ description: Edit a Content Desk video project end to end with the cdedit toolki
 
 # Editing a Content Desk video
 
+Keep temporary files in `$CDEDIT_WORK` (removed when the job ends). Never copy a project, recording,
+export or edit for testing or backup. Use the built-in timeline history. Keep permanent scene assets
+outside scratch. For playback checks use only `cdedit render --draft --from 0 --to 15` (30 seconds max).
+
+
 You are the editor. The person recorded talking-head A-roll in the Record step; you turn it into a finished
 YouTube edit that they will only nudge (timing of titles, length of B-roll) in the app and then export.
 Everything you do goes through **`cdedit`** (run `cdedit help`): it validates every change, so the timeline
@@ -147,8 +152,10 @@ URL, title, lower third), plus why. Guidelines:
 A synced recording plays in step with the A-roll through every cut (`--sync`), so place it over the stretch where
 they talk about what's on screen; its contact sheet shows what's on screen at which output time (`out 2:14`).
 Pick a style per placement:
-- `--style pip`: the screen, with the speaker in a circle in the corner. The default for walking through
-  something ("this is my landing page", "you've got this editor"): people see both the thing and the person.
+- `--style pip`: the screen, with the speaker's A-roll camera overlaid on top (`--pip-shape circle|rounded`,
+  `--pip-pos bottom-right|bottom-left|top-right|top-left`, `--pip-size 0.16..0.42`). The default for explainer
+  videos and walkthroughs ("this is my landing page", "you've got this editor"): pick a corner that doesn't cover
+  the active UI, and use `--pip-shape rounded` when a wider camera card reads better than a circle.
 - `--style full`: only the screen. For short moments where the detail matters (reading text, a small UI element),
   a few seconds at a time.
 
@@ -216,8 +223,16 @@ cdedit place g1 --say "it got like 70 views"               # anchor to the words
 - The render enforces determinism: the clock is virtual, `Math.random` is seeded, rAF and timers never fire, and
   it fails on any network request (`NETWORK`), on GSAP tweens outside the registered timeline (`LOOSE_TWEEN`), and
   on a scene whose frame differs when seeked to directly (`NOT_PURE`). Fix the scene; don't `--force` past these.
-  Motion that reads as made, not generated: arrivals on long ease-outs (`expo.out`, `power3.out`), exits 40-50%
-  shorter and accelerating, words 60-120 ms apart, a landed title held dead still (no floating or breathing).
+  Motion that reads as made, not generated: **visible eased motion must start right at `t = 0` (never hold a still
+  or barely-drifting frame for 0.5–1 s before the entrance begins, and never open a full-frame graphic on an empty
+  background-only frame 0 — have the primary element already entering at `t = 0`; `cdedit graphic render` blocks
+  `FROZEN_OPENING` as a hard QA error)**. Arrivals on long ease-outs (`expo.out`, `power3.out`, `outBack` — never
+  linear), exits 40-50% shorter and accelerating, words 60-120 ms apart, a landed title held dead still (no floating
+  or breathing).
+- **Match the literal spoken concept — never shoehorn a generic template.** Read the full spoken passage around the
+  placement (`cdedit script --from ... --to ...`). If the speaker describes a specific interaction (e.g. typing a prompt
+  that kicks off an automated workflow), write a bespoke scene illustrating that exact concept instead of forcing a
+  vague template like `before-after`.
 - **Time sub-beats to the words.** `cdedit script --words --from 1:20 --to 1:30` gives word times on the output
   clock. Pass item times relative to the graphic's start as `beats` (list and system templates).
 - **Name every timed beat** in props `…At` (seconds from the start) or `beats`, also in your own scenes: the app
@@ -260,7 +275,7 @@ the word in `Edit/transcripts/<src>.json`, not the captions.
 ```sh
 cdedit broll scan                         # indexes new clips; lists any not yet described
 cdedit broll search "typing laptop night"
-cdedit place b1 --file "<path from search>" --kind broll --say "writing scripts took so long" --dur 3.5 --trim 2 --motion push
+cdedit place b1 --file "<path from search>" --kind broll --say "writing scripts took so long" --dur 3.5 --trim 2 --speed 0.5 --motion push
 ```
 
 - The index is shared by every video on this Mac. If `scan` lists undescribed clips, describe them now:
@@ -269,20 +284,38 @@ cdedit place b1 --file "<path from search>" --kind broll --say "writing scripts 
   (the usable seconds: no shake, no focus hunting). Do it once and keep it accurate. Later videos depend on it.
 - Prefer clips not used before (search shows the use count) and stay inside their `good` range. 2-5 s per insert.
   Clips longer than 5 s get `--motion push`.
+- **Native slow-motion (`--speed`):** B-roll is often recorded at 60 fps for a 30 fps timeline. Use native
+  `--speed 0.5` (or `--speed auto`, which matches high-fps footage to the timeline fps: 60→30 = `0.5`, 120→30 = `0.25`)
+  directly on `cdedit place` — **never pre-render slow-mo copies with ffmpeg**. Native `speed` plays every captured
+  60 fps frame 1:1 in both preview and 4K export, and `dur` stays in output seconds (consuming `dur × speed` seconds of source).
 - Landscape clips only. HDR clips are tone-mapped automatically.
+- **Never leave 1–2 frame A-roll flashes.** Back-to-back full-frame visuals (B-roll, full graphics, screen recordings)
+  must meet with zero gap, or overlap across any exit/entrance fade so one visual animates directly into the next
+  instead of revealing A-roll. `cdedit` enforces this as a hard error on every edit.
 
 ## 7. screens
 
+Always use the **Rehearse → Perform → Frame** pattern so recordings have zero LLM thinking pauses, fluid cursor motion, and automatic PII redaction:
+
 ```sh
-cdedit screen record s1 --actions '[{"do":"goto","url":"https://example.com"},{"do":"dismiss"},{"do":"scroll","to":"text=Pricing","s":2},{"do":"move","to":"text=Start","s":0.8},{"do":"wait","s":1}]'
-cdedit screen frame s1                    # puts it in the brand's screen block (recommended)
-cdedit place s1 --say "here's their pricing page" --dur 5
+# 1. Rehearse off-camera (discover exact selectors or native AX coordinates before recording)
+cdedit screen windows                                                                 # list macOS windows & displays
+cdedit screen inspect --url "https://example.com"                                     # web interactive elements & selectors
+cdedit screen inspect --app "T3 Code"                                                 # native AXUIElement tree & normalized (x,y)
+
+# 2. Perform in ONE uninterrupted 60 fps take (zero LLM pauses; auto-blur & pause compression ON by default)
+cdedit screen record s1 --actions '[{"do":"goto","url":"https://example.com"},{"do":"dismiss"},{"do":"scroll","to":"text=Pricing","s":1.4},{"do":"click","to":"text=Start","s":0.6}]' --blur-text "secret@me.com"
+cdedit screen native s2 --app "T3 Code" --actions '[{"do":"click","target":"New Thread","s":0.4},{"do":"type","text":"Fix timeline sync","enter":true},{"do":"wait","s":0.8}]' --blur-text "100.125"
+
+# 3. Frame in 10-bit 4:4:4 (applies Apple Vision OCR blur masks, spring cursor, and click auto-zooms)
+cdedit screen frame s1
+cdedit place s1 --say "here's their pricing page" --dur 5 --style pip --pip-pos bottom-right
 ```
 
-Actions: `goto`, `dismiss` (cookie banners), `wait`, `scroll` (to px / selector / `text=`), `move`, `hover`,
-`click`, `type`, `zoom` / `unzoom`. Capture is frame by frame, so take your time. Check a frame of the result
-(`ffmpeg -ss 2 -i screens/s1/framed.mp4 -frames:v 1 /tmp/s.png`, then open it). If the page shows a login wall,
-a captcha or a broken layout, don't use it. Native apps (`cdedit screen native`) only when the brief asks for it.
+- **Web actions (`screen record`)**: `goto`, `dismiss` (cookie banners), `blur` (`{selector, text}`), `wait` (`"live": true` for animations), `scroll`, `move`, `hover`, `click`, `type` (auto-moves to field), `key`, `zoom` / `unzoom`. Auto-blur injects live DOM CSS redaction (`MutationObserver`) over passwords, API keys/JWTs, emails, private/Tailscale IPs, card numbers, plus `--blur-text` / `--blur-selector` (`--no-auto-blur` to disable).
+- **Native actions (`screen native --actions`)**: executes smooth 120 Hz curved Bézier `CGEvent` mouse glides, clicks, natural-cadence Unicode typing, hotkeys (`cmd`/`shift`/`alt`/`ctrl`), and 60 Hz pixel scrolling in real time while Apple ScreenCaptureKit records 60 fps Retina HEVC 10-bit + 120 Hz cursor telemetry. Targets can use `{"target": "Button Label"}` (live AX lookup) or normalized `{"x": 0.42, "y": 0.18}`.
+- **Automatic pause compression & OCR auto-blur**: `screen native` automatically compresses dead stalls (`> 0.55s` with still screen & still cursor) at 5× while remapping `cursor.json` timestamps (`--no-trim-pauses` to disable), and runs Apple Vision OCR (`cdedit screen blur`) to detect and blur sensitive text on frame (`--blur-text` for extra terms, `--blur-boxes` for manual normalized rects).
+- Check a frame (`ffmpeg -ss 2 -i screens/s1/framed.mp4 -frames:v 1 /tmp/s.png`) before placing. If a web page shows a login wall, captcha or broken layout, don't use it.
 
 ## 8. look: color and sound
 
@@ -299,7 +332,7 @@ cdedit check            # must pass: no errors
 cdedit timeline         # everything placed, in order
 ```
 
-Open `Edit/work/review/review.md` and every transition strip (`*-transitions.jpg`) and flagged join waveform
+Open the report printed by `cdedit review` and every transition strip (`*-transitions.jpg`) and flagged join waveform
 (`join-*.png`) it produces. Fix anything that looks or sounds wrong: clipped words at a cut edge, a push zoom
 ending mid-clip, text over a face or PiP circle, a graphic ending right before a cut, a B-roll that contradicts
 the words, or a graphic covering the hook. For a real playback check of a tricky part:

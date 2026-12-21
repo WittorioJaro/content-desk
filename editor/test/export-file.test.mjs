@@ -20,3 +20,17 @@ test('a failed replacement export leaves the playable file untouched', async t =
   await publishExport(target, temp => fs.writeFileSync(temp, 'complete'));
   assert.equal(fs.readFileSync(target, 'utf8'), 'complete');
 });
+
+test('export reclaims a crashed render without disturbing a live job, symlink or unrelated directory', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'export-'));
+  t.after(() => fs.rmSync(dir, {recursive:true, force:true}));
+  const dead = path.join(dir, '.desk-render-2147483647-ABC123');
+  const live = path.join(dir, `.desk-render-${process.pid}-ABC123`);
+  const other = path.join(dir, 'render-ABC123');
+  const link = path.join(dir, '.desk-render-2147483647-ABC124');
+  for (const d of [dead, live, other]) fs.mkdirSync(d);
+  fs.symlinkSync(other, link);
+  await publishExport(path.join(dir, 'final.mp4'), temp => fs.writeFileSync(temp, 'complete'));
+  assert.equal(fs.existsSync(dead), false);
+  for (const d of [live, other, link]) assert.ok(fs.existsSync(d));
+});

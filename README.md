@@ -55,9 +55,38 @@ Full-frame overlays (B-roll, graphics, screen recordings) never leave a few fram
 
 The toolkit is `editor/` (Node: `cdedit help`), the timeline model `app/ui/shared/timeline.mjs` (shared by the toolkit and the window), the job runner `app/desktop/src/editjob.rs`. Needs on the Mac that edits: one signed-in [editing agent](app/README.md#video-editing-agents), Node 22+, Homebrew's `ffmpeg`, `mlx-whisper` (only for takes without a Record-step transcript), `uv` (fonts) and Google Chrome (screen recordings). `cdedit doctor` checks them; `cdedit settings` sets an optional custom brand kit and B-roll library. The default kit includes Rubik and Fira Mono under their respective SIL Open Font Licenses.
 
+### Project archive
+
+Open **Edit → Export → Project archive → Set up**. **Find servers** lists Bonjour SSH and SMB
+services, SSH aliases and mounted volumes. Select an SSH host and complete the destination, for example
+`host:~/backups/videos`. For SMB, connect in Finder, then select the mounted share or type a path such
+as `/Volumes/Video/Archives`. Choose an existing folder. **Save path** stores the setting on this Mac.
+
+After a full export at the timeline resolution, **Send project to archive** copies the project folder
+including recordings, timelines, graphics and exports. Temporary work and Finder metadata are skipped.
+Files referenced outside the project folder are outside the snapshot. Symbolic links stop the transfer.
+The receiver verifies SHA-256 hashes before publishing a folder containing `Project/` and `SHA256.json`.
+Local files stay intact. Keep the project unchanged during transfer. An unchanged snapshot cannot overwrite
+a previous one. Archiving uses Python 3 on the Mac and, for SSH, a trusted host with Python 3 and
+noninteractive key access. Run `bash app/bench/archive.sh` after building to exercise the signed app on a
+disposable fixture.
+
+### Storage and recovery
+
+A Cinematic take keeps the iPhone original with depth, the microphone recording and the synced movie used
+by the timeline. Allow room for one extra full-length blur render during sync. Re-sync regenerates it.
+The recorder discards intermediate video and aligned audio after each attempt and reclaims interrupted
+sync directories when reopening the project. Original media, timeline history, graphics, proxies and
+exports stay in place.
+
+Agent jobs get private scratch under `Edit/work`. The app removes it when the provider exits and checks
+for crashed jobs on the next launch of an edit. Agent `cdedit render` accepts only draft excerpts up to
+30 seconds and reuses a single file. Normal exports keep the selected resolution and codec. A new render
+reclaims abandoned render scratch in the same directory. Run `make test-storage` to check these safeguards.
+
 ## Install on a Mac
 
-[Download Content Desk for Apple silicon](https://github.com/WittorioJaro/content-desk/releases/latest/download/Content-Desk-arm64.zip). Quit any old copy, unzip the download, and drag **Content Desk.app** into Applications. Versions before 3.1 need this one manual upgrade. After that, click the download icon beside Sync or use **Content Desk → Check for Updates…**. Updates are manual and signature-verified. GitHub builds are ad-hoc signed and have no Apple notarization. macOS may ask you to approve the app in Privacy & Security.
+[Download Content Desk for Apple silicon](https://github.com/WittorioJaro/content-desk/releases/latest/download/Content-Desk-arm64.zip). Quit any old copy, unzip the download, and drag **Content Desk.app** into Applications. Earlier builds (including 3.x) need this one manual upgrade. After that, click the download icon beside Sync or use **Content Desk → Check for Updates…**. Updates are manual and signature-verified. GitHub builds are ad-hoc signed and have no Apple notarization. macOS may ask you to approve the app in Privacy & Security.
 
 The download includes the editor and TetherCam project. For video features use macOS 26 or newer. Install Node 22+, ffmpeg, uv, Google Chrome or Playwright Chromium and your editing agent. Recording with an iPhone also needs Xcode and the signing setup above.
 

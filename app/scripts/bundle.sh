@@ -59,6 +59,8 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>CFBundleVersion</key><string>$version</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
+  <key>NSLocalNetworkUsageDescription</key><string>Find nearby file servers when you choose an archive destination.</string>
+  <key>NSBonjourServices</key><array><string>_smb._tcp</string><string>_ssh._tcp</string></array>
   <key>NSMicrophoneUsageDescription</key><string>Content Desk records your microphone (e.g. a DJI Mic 2 receiver) in sync with the iPhone while you film.</string>
   <key>NSSpeechRecognitionUsageDescription</key><string>Content Desk transcribes your takes on this Mac (on-device) so you can follow what you’ve said and cut faster.</string>
   <key>NSHighResolutionCapable</key><true/>

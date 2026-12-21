@@ -118,7 +118,7 @@ export function search(query, { limit = 8, orientation = 'landscape', minDuratio
       if (hit(hay.d)) s += 2;
       if (hit(hay.n)) s += 1.5;
     }
-    if (s > 0) scored.push({ score: s, id: c.id, name: c.rel, path: c.path, duration: c.duration, orientation: c.orientation, hdr: c.hdr, description: c.description || '(not described yet)', tags: c.tags || [], good: c.good || null, uses: c.uses || 0 });
+    if (s > 0) scored.push({ score: s, id: c.id, name: c.rel, path: c.path, duration: c.duration, fps: c.fps || null, orientation: c.orientation, hdr: c.hdr, description: c.description || '(not described yet)', tags: c.tags || [], good: c.good || null, uses: c.uses || 0 });
   }
   return scored.sort((a, b) => b.score - a.score || a.uses - b.uses).slice(0, limit);
 }

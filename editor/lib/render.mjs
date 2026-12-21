@@ -9,15 +9,14 @@
 //   transparent band video rendered for the whole range first (captions.mjs).
 // - Chunks are joined without re-encoding and muxed with the audio.
 import fs from 'node:fs';
-import { exportTitle, publishExport, verifyExport } from './export-file.mjs';
+import { exportTitle, publishExport, renderScratch, verifyExport } from './export-file.mjs';
 import path from 'node:path';
-import os from 'node:os';
 import { FFMPEG, must, run, round3, UserError, writeJSON } from './util.mjs';
 import { probe } from './media.mjs';
 import { lutFile, inputTransformFor, isIdentity } from './color.mjs';
 import { toMono, processVoice, truePeakLimiter } from './audio.mjs';
 import { createCanvas } from '@napi-rs/canvas';
-import { layout, resolveOverlays, resolveZooms, check, syncPieces, faceFocus, pipCrop, PIP } from '../../app/ui/shared/timeline.mjs';
+import { layout, resolveOverlays, resolveZooms, check, syncPieces, faceFocus, pipCrop, pipLayout, PIP, fullTransitionPlan, overlaySpeed } from '../../app/ui/shared/timeline.mjs';
 import { HOUSE_STYLE, resolveStyle } from '../../app/ui/shared/house-style.mjs';
 import { captionSettings } from '../../app/ui/shared/captions.mjs';
 import { cuesFor, captionTrack } from './captions.mjs';
@@ -44,6 +43,14 @@ function escapeFilterPath(p) {
     .replace(/\]/g, '\\]');
 }
 const audioStream = (inputIdx, pr) => (pr?.audio?.index != null ? `${inputIdx}:${pr.audio.index}` : `${inputIdx}:a:0`);
+function atempoChain(speed) {
+  const parts = [];
+  let s = speed;
+  while (s < 0.5) { parts.push('atempo=0.5'); s /= 0.5; }
+  while (s > 2.0) { parts.push('atempo=2.0'); s /= 2.0; }
+  if (Math.abs(s - 1) > 1e-4) parts.push(`atempo=${s.toFixed(5)}`);
+  return parts.join(',');
+}
 
 export const ENCODERS = {
   hevc: (W) => ['-c:v', 'hevc_videotoolbox', '-profile:v', 'main10', '-b:v', W >= 3000 ? '40M' : '14M', '-maxrate', W >= 3000 ? '60M' : '20M', '-tag:v', 'hvc1', '-pix_fmt', 'p010le'],
@@ -78,39 +85,58 @@ export async function context(P, edit, { W = edit.width, H = edit.height } = {})
     overlays[o.id] = { file, probe: pr, lut };
   }
   const fpsR = fpsRational(edit.fps);
-  const pip = ovs.some((o) => o.style === 'pip') ? pipAssets(P.luts, W, H) : null;
+  const pipCache = new Map();
+  for (const o of ovs) {
+    if (o.style !== 'pip') continue;
+    const g = pipGeometry(W, H, pipCrop(edit, o), o);
+    const k = `${g.shape}-${g.w}x${g.h}`;
+    if (!pipCache.has(k)) pipCache.set(k, pipAssets(P.luts, W, H, o));
+  }
+  const pip = pipCache.size ? pipCache.values().next().value : null;
   const cap = captionSettings(edit);
   const captions = cap ? { style: cap.style, cues: cuesFor(P, edit, lay) } : null;
-  return { P, edit, lay, ovs, zs, sources, overlays, W, H, fpsR, fps: fpsValue(fpsR), pip, captions, capTrack: null };
+  return { P, edit, lay, ovs, zs, sources, overlays, W, H, fpsR, fps: fpsValue(fpsR), pip, pipCache, captions, capTrack: null };
 }
 
 // ---- picture in picture ---------------------------------------------------------------------------------
 
-/** Where the speaker's circle goes: diameter D at the bottom right, cut from a q-sized square around the face. */
-export function pipGeometry(W, H, crop = { x: 0.5, y: 0.45, q: 0.62 }) {
+/** Where the speaker's PiP overlay goes (circle or rounded card, any corner, configurable size). */
+export function pipGeometry(W, H, crop = { x: 0.5, y: 0.45, q: 0.62 }, o = {}) {
   const even = (v) => Math.max(2, Math.round(v / 2) * 2);
   const side = Math.min(W, H);
-  const D = Math.min(side, even(side * PIP.d)), m = even(side * PIP.margin), q = Math.min(W, H, even(side * crop.q)), pad = even(side * 0.012);
-  const cx = Math.round(Math.min(W - q, Math.max(0, crop.x * W - q / 2))), cy = Math.round(Math.min(H - q, Math.max(0, crop.y * H - q / 2)));
-  return { D, q, cx, cy, x: W - D - m, y: H - D - m, pad, R: D + 2 * pad };
+  const l = pipLayout(W, H, o);
+  const pad = even(side * 0.012);
+  const qh = Math.min(H, even(side * crop.q));
+  const qw = Math.min(W, even(qh * (l.w / l.h)));
+  const cx = Math.round(Math.min(W - qw, Math.max(0, crop.x * W - qw / 2)));
+  const cy = Math.round(Math.min(H - qh, Math.max(0, crop.y * H - qh / 2)));
+  return { D: l.h, w: l.w, h: l.h, q: qh, qw, qh, cx, cy, x: l.x, y: l.y, pad, R: l.h + 2 * pad, rw: l.w + 2 * pad, rh: l.h + 2 * pad, radius: l.radius, shape: l.shape, pos: l.pos };
 }
 
-/** The circle's mask (white disc) and its ring (a thin cream line with a soft shadow), drawn once per size. */
-export function pipAssets(dir, W, H) {
-  const g = pipGeometry(W, H);
+/** The PiP mask (white shape) and ring (thin cream border with soft shadow), drawn once per shape & size. */
+export function pipAssets(dir, W, H, o = {}) {
+  const g = pipGeometry(W, H, undefined, o);
   fs.mkdirSync(dir, { recursive: true });
-  const mask = path.join(dir, `pip-mask-${g.D}.png`), ring = path.join(dir, `pip-ring-${g.D}.png`);
+  const tag = g.shape === 'circle' ? `${g.D}` : `${g.shape}-${g.w}x${g.h}`;
+  const mask = path.join(dir, `pip-mask-${tag}.png`), ring = path.join(dir, `pip-ring-${tag}.png`);
   if (!fs.existsSync(mask)) {
-    const c = createCanvas(g.D, g.D), x = c.getContext('2d');
-    x.fillStyle = '#000'; x.fillRect(0, 0, g.D, g.D);
-    x.fillStyle = '#fff'; x.beginPath(); x.arc(g.D / 2, g.D / 2, g.D / 2 - 1, 0, Math.PI * 2); x.fill();
+    const c = createCanvas(g.w, g.h), x = c.getContext('2d');
+    x.fillStyle = '#000'; x.fillRect(0, 0, g.w, g.h);
+    x.fillStyle = '#fff';
+    x.beginPath();
+    if (g.shape === 'circle') x.arc(g.w / 2, g.h / 2, g.D / 2 - 1, 0, Math.PI * 2);
+    else x.roundRect(1, 1, g.w - 2, g.h - 2, g.radius);
+    x.fill();
     fs.writeFileSync(mask, c.toBuffer('image/png'));
   }
   if (!fs.existsSync(ring)) {
-    const c = createCanvas(g.R, g.R), x = c.getContext('2d'), r = g.D / 2, lw = Math.max(2, H / 360);
+    const c = createCanvas(g.rw, g.rh), x = c.getContext('2d'), lw = Math.max(2, H / 360);
     x.shadowColor = 'rgba(0,0,0,0.55)'; x.shadowBlur = g.pad * 1.6;
     x.strokeStyle = 'rgba(243,239,230,0.92)'; x.lineWidth = lw;
-    x.beginPath(); x.arc(g.R / 2, g.R / 2, r - lw / 2, 0, Math.PI * 2); x.stroke();
+    x.beginPath();
+    if (g.shape === 'circle') x.arc(g.rw / 2, g.rh / 2, g.D / 2 - lw / 2, 0, Math.PI * 2);
+    else x.roundRect(g.pad + lw / 2, g.pad + lw / 2, g.w - lw, g.h - lw, Math.max(2, g.radius - lw / 2));
+    x.stroke();
     fs.writeFileSync(ring, c.toBuffer('image/png'));
   }
   return { mask, ring };
@@ -210,18 +236,24 @@ export function chunkArgs(ctx, F0, F1, outFile, encoder) {
   }
   if (!segs.length) throw new Error(`chunk ${F0}-${F1} has no clips`);
   graph.push(`${segs.join('')}concat=n=${segs.length}:v=1:a=0,settb=${tb},setpts=N[base]`);
-  const active = ovs.filter((o) => o.start < T1 && o.end > T0).sort((a, b) => (a.layer === b.layer ? a.start - b.start : a.layer === 'full' ? -1 : 1));
+  const fullPlan = fullTransitionPlan(ovs, fps);
+  const active = ovs.filter((o) => o.start < T1 && o.end > T0).sort((a, b) => {
+    if (a.layer !== b.layer) return a.layer === 'full' ? -1 : 1;
+    if (a.layer === 'full') return (fullPlan.rank.get(a.id) ?? 0) - (fullPlan.rank.get(b.id) ?? 0);
+    return a.start - b.start;
+  });
   // Every overlay is played as pieces: one for a normal overlay, one per run of A-roll for a synced recording
   // (its picture follows the A-roll through the cuts).
   const plan = [];
   for (const o of active) {
+    const sp = o.sync ? 1 : overlaySpeed(o);
     const all = o.sync ? syncPieces(o, lay) : [{ start: o.start, end: o.end, media: o.trim || 0 }];
     for (const p of all) {
       // On whole frames, rounded like the clips, so pieces meet the cuts exactly.
       const fa = Math.max(F0, Math.round(p.start * fps)), fb = Math.min(F1, Math.round(p.end * fps));
       if (fb <= fa) continue;
       const a = fa / fps;
-      plan.push({ o, a, b: fb / fps, fa, fb, media: Math.max(0, p.media + (a - p.start)), first: Math.round(o.start * fps) === fa, last: Math.round(o.end * fps) === fb });
+      plan.push({ o, a, b: fb / fps, fa, fb, media: Math.max(0, p.media + (a - p.start) * sp), speed: sp, first: Math.round(o.start * fps) === fa, last: Math.round(o.end * fps) === fb });
     }
   }
   const pips = plan.filter((x) => x.o.style === 'pip');
@@ -243,15 +275,17 @@ export function chunkArgs(ctx, F0, F1, outFile, encoder) {
     const into = intoF / fps;
     const ovDur = Math.max(1 / fps, (oEndF - oStartF) / fps);
     const fadeIn = o.fadeIn ? Math.min(o.fadeIn, ovDur) : 0;
-    const fadeOut = o.fadeOut ? Math.min(o.fadeOut, ovDur) : 0;
+    const fadeOut = o.fadeOut && !fullPlan.suppressFadeOut.has(o.id) ? Math.min(o.fadeOut, ovDur) : 0;
     const fadeOutSt = Math.max(0, ovDur - fadeOut);
     const needFadeIn = fadeIn > 0 && into < fadeIn - 1e-6;
     const needFadeOut = fadeOut > 0 && into + len > fadeOutSt + 1e-6;
     if (info.probe.image) args.push('-loop', '1', '-framerate', fpsR, '-t', (len + 0.2).toFixed(4), '-i', info.file);
-    else args.push(...(info.probe.video?.alpha ? [] : ['-hwaccel', 'videotoolbox']), '-ss', x.media.toFixed(4), '-t', (len + 0.25).toFixed(4), '-i', info.file);
+    else args.push(...(info.probe.video?.alpha ? [] : ['-hwaccel', 'videotoolbox']), '-ss', x.media.toFixed(4), '-t', (len * x.speed + 0.25).toFixed(4), '-i', info.file);
     const i = n++;
     const alpha = o.layer === 'over' || needFadeIn || needFadeOut || !!info.probe.video?.alpha;
-    const f = [`[${i}:v]fps=${fpsR},tpad=stop_mode=clone:stop_duration=0.3,trim=end_frame=${nF},settb=${tb},setpts=N`];
+    // Scale PTS *before* fps= so 60 fps B-roll at speed=0.5 plays every single captured frame 1:1 at 30 fps.
+    const ptsScale = x.speed !== 1 ? `setpts=(PTS-STARTPTS)/${x.speed.toFixed(6)},` : '';
+    const f = [`[${i}:v]${ptsScale}fps=${fpsR},tpad=stop_mode=clone:stop_duration=0.3,trim=end_frame=${nF},settb=${tb},setpts=N`];
     const v = info.probe.video;
     if (o.motion === 'push') {
       const p = `clip((${into.toFixed(4)}+in/${fps.toFixed(6)})/${Math.max(0.5, o.dur).toFixed(4)},0,1)`;
@@ -275,8 +309,9 @@ export function chunkArgs(ctx, F0, F1, outFile, encoder) {
     graph.push(`${cur}[o${i}]overlay=format=yuv444p10:eof_action=pass:repeatlast=0:${enable}[v${i}]`);
     cur = `[v${i}]`;
     if (o.style === 'pip') {
-      // The speaker in a circle, bottom right: a square around the face from the (framed, graded) A-roll.
-      const g = pipGeometry(W, H, pipCrop(ctx.edit, o));
+      // The speaker overlaid on top of the screen recording: circle or rounded card, any corner, cropped around the face.
+      const g = pipGeometry(W, H, pipCrop(ctx.edit, o), o);
+      const pa = ctx.pipCache?.get(`${g.shape}-${g.w}x${g.h}`) || ctx.pip || pipAssets(ctx.P.luts, W, H, o);
       const k = pipN++;
       const pipFade = Math.min(0.25, ovDur / 2);
       const pipOutSt = Math.max(0, ovDur - pipFade);
@@ -287,14 +322,14 @@ export function chunkArgs(ctx, F0, F1, outFile, encoder) {
           + (needPipIn ? `,fade=t=in:st=0:d=${pipFade.toFixed(5)}:alpha=1` : '')
           + (needPipOut ? `,fade=t=out:st=${pipOutSt.toFixed(5)}:d=${pipFade.toFixed(5)}:alpha=1` : '')
         : '';
-      args.push('-loop', '1', '-framerate', fpsR, '-t', (len + 0.2).toFixed(4), '-i', ctx.pip.mask);
+      args.push('-loop', '1', '-framerate', fpsR, '-t', (len + 0.2).toFixed(4), '-i', pa.mask);
       const mi = n++;
-      args.push('-loop', '1', '-framerate', fpsR, '-t', (len + 0.2).toFixed(4), '-i', ctx.pip.ring);
+      args.push('-loop', '1', '-framerate', fpsR, '-t', (len + 0.2).toFixed(4), '-i', pa.ring);
       const ri = n++;
-      graph.push(`${baseCopies[k]}trim=start_frame=${startFrame}:end_frame=${startFrame + nF},settb=${tb},setpts=N,crop=${g.q}:${g.q}:${g.cx}:${g.cy},scale=${g.D}:${g.D}:flags=lanczos,format=yuva444p10le[pf${k}]`);
-      graph.push(`[${mi}:v]scale=${g.D}:${g.D},format=gray,trim=end_frame=${nF},settb=${tb},setpts=N[pm${k}]`);
+      graph.push(`${baseCopies[k]}trim=start_frame=${startFrame}:end_frame=${startFrame + nF},settb=${tb},setpts=N,crop=${g.qw}:${g.qh}:${g.cx}:${g.cy},scale=${g.w}:${g.h}:flags=lanczos,format=yuva444p10le[pf${k}]`);
+      graph.push(`[${mi}:v]scale=${g.w}:${g.h},format=gray,trim=end_frame=${nF},settb=${tb},setpts=N[pm${k}]`);
       graph.push(`[pf${k}][pm${k}]alphamerge${fadeC},settb=${tb},setpts=N+${startFrame}[pc${k}]`);
-      graph.push(`[${ri}:v]scale=${g.R}:${g.R}:out_color_matrix=bt709:out_range=tv,format=yuva444p10le,trim=end_frame=${nF},settb=${tb},setpts=N${fadeC},settb=${tb},setpts=N+${startFrame}[pr${k}]`);
+      graph.push(`[${ri}:v]scale=${g.rw}:${g.rh}:out_color_matrix=bt709:out_range=tv,format=yuva444p10le,trim=end_frame=${nF},settb=${tb},setpts=N${fadeC},settb=${tb},setpts=N+${startFrame}[pr${k}]`);
       graph.push(`${cur}[pc${k}]overlay=x=${g.x}:y=${g.y}:format=yuv444p10:eof_action=pass:repeatlast=0:${enable}[vp${k}]`);
       graph.push(`[vp${k}][pr${k}]overlay=x=${g.x - g.pad}:y=${g.y - g.pad}:format=yuv444p10:eof_action=pass:repeatlast=0:${enable}[vr${k}]`);
       cur = `[vr${k}]`;
@@ -381,10 +416,12 @@ export async function renderAudio(ctx, outWav, { log } = {}) {
     const g = [];
     withSound.forEach((o, i) => {
       const dur = o.end - o.start;
+      const sp = overlaySpeed(o);
       const fi = Math.min(0.15, dur / 3), fo = Math.min(0.2, dur / 3);
-      a.push('-ss', String(o.trim || 0), '-t', dur.toFixed(5), '-i', ctx.overlays[o.id].file);
+      a.push('-ss', String(o.trim || 0), '-t', (dur * sp).toFixed(5), '-i', ctx.overlays[o.id].file);
       const ms = Math.round(o.start * 1000);
-      g.push(`[${audioStream(i + 1, ctx.overlays[o.id].probe)}]aresample=48000,aformat=channel_layouts=stereo,volume=${o.volume},afade=t=in:d=${fi.toFixed(5)},afade=t=out:st=${Math.max(0, dur - fo).toFixed(5)}:d=${fo.toFixed(5)},adelay=${ms}|${ms}[m${i}]`);
+      const tempo = sp !== 1 ? `,${atempoChain(sp)},atrim=end=${dur.toFixed(5)}` : '';
+      g.push(`[${audioStream(i + 1, ctx.overlays[o.id].probe)}]aresample=48000,aformat=channel_layouts=stereo${tempo},volume=${o.volume},afade=t=in:d=${fi.toFixed(5)},afade=t=out:st=${Math.max(0, dur - fo).toFixed(5)}:d=${fo.toFixed(5)},adelay=${ms}|${ms}[m${i}]`);
     });
     g.push(`[0:a]${withSound.map((_, i) => `[m${i}]`).join('')}amix=inputs=${withSound.length + 1}:duration=first:normalize=0,${truePeakLimiter(audio.truePeak)}[out]`);
     a.push('-filter_complex', g.join(';'), '-map', '[out]', '-c:a', 'pcm_s24le', mixed);
@@ -409,8 +446,7 @@ export async function render(P, edit, { quality = 'final', codec = 'hevc', out, 
   const W = draft ? 1280 : edit.width, H = draft ? Math.round(1280 * edit.height / edit.width / 2) * 2 : edit.height;
   const encoder = draft ? 'draft' : codec;
   const ctx = await context(P, edit, { W, H });
-  fs.mkdirSync(P.work, { recursive: true });
-  const work = fs.mkdtempSync(path.join(P.work, 'render-'));
+  const work = renderScratch(P.work);
   try {
     const t0 = Date.now();
     onProgress({ phase: 'audio', done: 0, total: 1, message: 'Processing the voice' });
@@ -453,8 +489,10 @@ export async function render(P, edit, { quality = 'final', codec = 'hevc', out, 
     fs.writeFileSync(list, chunks.map((c) => `file '${c.file.replace(/'/g, "'\\''")}'`).join('\n') + '\n');
     const target = out || path.join(P.exports, `${exportTitle(edit.title || P.title)}${draft ? ' (draft)' : ''}${partial ? ` ${Math.round(Fa / ctx.fps)}-${Math.round(Fb / ctx.fps)}s` : ''}.${encoder === 'prores' ? 'mov' : 'mp4'}`);
     await publishExport(target, async temp => {
-      await must(FFMPEG(), ['-hide_banner', '-nostdin', '-y', '-v', 'error', '-f', 'concat', '-safe', '0', '-i', list, ...(partial ? ['-ss', (Fa / ctx.fps).toFixed(5), '-t', (total / ctx.fps).toFixed(5)] : []), '-i', wav, '-map', '0:v', '-map', '1:a',
-      '-c:v', 'copy', ...(encoder === 'prores' ? ['-c:a', 'pcm_s24le'] : ['-c:a', 'aac', '-b:a', draft ? '192k' : HOUSE_STYLE.render.audioBitrate]), '-shortest', '-movflags', '+faststart', temp]);
+      // Bound the WAV input only. -shortest can discard the last HEVC frame
+      // when sample rounding ends the audio a few microseconds before the video.
+      await must(FFMPEG(), ['-hide_banner', '-nostdin', '-y', '-v', 'error', '-f', 'concat', '-safe', '0', '-i', list, ...(partial ? ['-ss', (Fa / ctx.fps).toFixed(5)] : []), '-t', (total / ctx.fps).toFixed(6), '-i', wav, '-map', '0:v', '-map', '1:a',
+      '-c:v', 'copy', ...(encoder === 'prores' ? ['-c:a', 'pcm_s24le'] : ['-c:a', 'aac', '-b:a', draft ? '192k' : HOUSE_STYLE.render.audioBitrate]), '-movflags', '+faststart', temp]);
       await verifyExport(temp, total, ctx.fps);
     });
     const result = { file: target, duration: round3(total / ctx.fps), seconds: round3((Date.now() - t0) / 1000), loudness: loud, width: W, height: H, codec: encoder };
@@ -470,14 +508,18 @@ export async function renderFrame(P, edit, T, outPng, { width = 1920 } = {}) {
   const H = Math.round(width * edit.height / edit.width / 2) * 2;
   const ctx = await context(P, edit, { W: width, H });
   const F = Math.min(Math.max(0, Math.round(ctx.lay.duration * ctx.fps) - 1), Math.max(0, Math.round(T * ctx.fps)));
-  const tmp = path.join(os.tmpdir(), `cdedit-frame-${process.pid}-${Date.now()}.mov`);
-  const capDir = path.join(os.tmpdir(), `cdedit-cap-${process.pid}-${Date.now()}`);
-  if (ctx.captions?.cues.length) ctx.capTrack = await captionTrack({ cues: ctx.captions.cues, style: ctx.captions.style, W: ctx.W, H: ctx.H, fps: ctx.fps, fpsR: ctx.fpsR, F0: F, F1: F + 1, dir: capDir });
-  const args = chunkArgs(ctx, F, F + 1, tmp, 'prores');
-  try { await runFfmpeg(args); } finally { fs.rmSync(capDir, { recursive: true, force: true }); }
-  fs.mkdirSync(path.dirname(outPng), { recursive: true });
-  await must(FFMPEG(), ['-v', 'error', '-y', '-i', tmp, '-frames:v', '1', '-vf', 'scale=out_color_matrix=bt709:in_range=tv:out_range=pc,format=rgb24', outPng]);
-  fs.rmSync(tmp, { force: true });
+  const scratch = renderScratch(P.work);
+  const tmp = path.join(scratch, 'frame.mov');
+  const capDir = path.join(scratch, 'captions');
+  try {
+    if (ctx.captions?.cues.length) ctx.capTrack = await captionTrack({ cues: ctx.captions.cues, style: ctx.captions.style, W: ctx.W, H: ctx.H, fps: ctx.fps, fpsR: ctx.fpsR, F0: F, F1: F + 1, dir: capDir });
+    const args = chunkArgs(ctx, F, F + 1, tmp, 'prores');
+    await runFfmpeg(args);
+    fs.mkdirSync(path.dirname(outPng), { recursive: true });
+    await must(FFMPEG(), ['-v', 'error', '-y', '-i', tmp, '-frames:v', '1', '-vf', 'scale=out_color_matrix=bt709:in_range=tv:out_range=pc,format=rgb24', outPng]);
+  } finally {
+    fs.rmSync(scratch, { recursive: true, force: true });
+  }
   return outPng;
 }
 

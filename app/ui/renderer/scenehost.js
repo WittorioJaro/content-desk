@@ -64,19 +64,19 @@ function apiFor(media, duration, fps, scale, extra = {}) {
   return apis.get(k);
 }
 
-export function prune(overlays = []) {
-  const active = new Set(overlays.filter(o => o.scene).map(keyOf));
+export function prune(overlays = [], stampOf = null) {
+  const active = new Set(overlays.filter(o => o.scene).map((o) => keyOf(o, stampOf?.(o))));
   for (const key of scenes.keys()) if (!active.has(key)) scenes.delete(key);
 }
-const keyOf = (o) => `${o.scene}|${o.rendered ?? ''}|${o.file ?? ''}`;
+const keyOf = (o, stamp = '') => `${o.scene}|${o.rendered ?? ''}|${o.renderedAt ?? ''}|${o.file ?? ''}|${stamp || ''}`;
 
 /**
  * The scene of an overlay, loading it if needed: { mod, cfg, dir, fields, defaults } or null while loading.
  * `folder` is the project folder (o.scene is relative to it). `onLoad` is called once it's there.
  */
-export function scene(o, folder, media, onLoad) {
+export function scene(o, folder, media, onLoad, stamp = '') {
   if (!core || !o.scene) return null;
-  const k = keyOf(o);
+  const k = keyOf(o, stamp);
   const cur = scenes.get(k);
   if (cur) return cur.mod ? cur : null;
   const entry = { mod: null, boxes: new Map() };
@@ -84,7 +84,8 @@ export function scene(o, folder, media, onLoad) {
   (async () => {
     const file = o.scene.startsWith('/') ? o.scene : `${folder}/${o.scene}`;
     const dir = file.replace(/\/[^/]+$/, '');
-    const [src, cfgText] = await Promise.all([text(media(file)), text(media(`${dir}/scene.json`)).catch(() => '{}')]);
+    const bust = stamp || o.renderedAt || o.rendered || '';
+    const [src, cfgText] = await Promise.all([text(media(file, bust)), text(media(`${dir}/scene.json`, bust)).catch(() => '{}')]);
     const mod = await importText(src);
     if (typeof mod.default !== 'function') throw new Error(`${o.scene} has no render function`);
     let cfg = {}; try { cfg = JSON.parse(cfgText); } catch {}
@@ -93,9 +94,9 @@ export function scene(o, folder, media, onLoad) {
   })().catch((e) => { entry.error = e; console.warn('scene', o.id, e); });
   return null;
 }
-export function sceneError(o) { return scenes.get(keyOf(o))?.error || null; }
+export function sceneError(o, stamp = '') { return scenes.get(keyOf(o, stamp))?.error || null; }
 /** Why a scene can't draw its current props (an image that isn't there), or null. */
-export function setupError(o) { return scenes.get(keyOf(o))?.setupError || null; }
+export function setupError(o, stamp = '') { return scenes.get(keyOf(o, stamp))?.setupError || null; }
 
 /** The props a scene draws an overlay with: its defaults, its scene.json, then the editor's changes. */
 export function propsOf(o, sc) { return { ...(sc.defaults || {}), ...(sc.cfg?.props || {}), ...(o.props || {}) }; }

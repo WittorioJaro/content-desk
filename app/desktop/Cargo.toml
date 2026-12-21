@@ -19,6 +19,8 @@ serde_json.workspace = true
 anyhow.workspace = true
 tauri = { version = "2.13", features = ["custom-protocol"] }
 tokio = { version = "1", features = ["time", "sync", "rt", "macros"] }
+libc = "0.2"
+tempfile = "3"
 notify = { version = "8", default-features = false, features = ["macos_fsevent"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 urlencoding = "2"

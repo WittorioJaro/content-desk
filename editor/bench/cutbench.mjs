@@ -49,6 +49,7 @@ function sh(cmd, argv, opts = {}) {
 
 // The agent calls `cdedit`: a shim on its PATH, like the app's.
 const SHIM = fs.mkdtempSync(path.join((await import('node:os')).tmpdir(), 'cdbench-'));
+process.on('exit', () => fs.rmSync(SHIM, { recursive: true, force: true }));
 fs.writeFileSync(path.join(SHIM, 'cdedit'), `#!/bin/sh\nexec node "${CDEDIT}" "$@"\n`, { mode: 0o755 });
 
 async function runAgent(proj, n) {
@@ -56,9 +57,10 @@ async function runAgent(proj, n) {
   if (!fs.existsSync(path.join(E, 'brief.md'))) fs.writeFileSync(path.join(E, 'brief.md'), BRIEF);
   fs.rmSync(path.join(E, 'cut-plan.json'), { force: true });
   const t0 = Date.now();
+  const scratch = fs.mkdtempSync(path.join(SHIM, 'job-'));
   const r = await sh('claude', ['-p', PROMPT, '--output-format', 'json', '--permission-mode', 'bypassPermissions', '--append-system-prompt-file', SKILL, '--add-dir', ROOT, '--model', model], {
-    cwd: proj, env: { ...process.env, PATH: `${SHIM}:${process.env.PATH}` },
-  });
+    cwd: proj, env: { ...process.env, CDEDIT_AGENT: 'claude', CDEDIT_WORK: scratch, TMPDIR: scratch, PATH: `${SHIM}:${process.env.PATH}` },
+  }).finally(() => fs.rmSync(scratch, { recursive: true, force: true }));
   let cost = null, turns = null;
   try { const j = JSON.parse(r.out); cost = j.total_cost_usd; turns = j.num_turns; } catch {}
   const plan = path.join(E, 'cut-plan.json');
