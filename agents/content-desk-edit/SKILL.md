@@ -374,3 +374,7 @@ even after you change cuts (`--at A1@243.1`). Each note is about that moment and
 overlay that covers it, the cut, a zoom): look at it (`cdedit frame --t 2:16`, `cdedit timeline`) before acting.
 Run `cdedit assets` again too: they may have added files to the folder for it. In the finish summary, say what
 you did for each note.
+
+A message can come with **Attached media**: files they pasted or dropped into the chat, already in the project's
+`Media/` folder. Open every one before acting. Use them for what the message asks: place them, or treat a
+screenshot as a reference when that's how they talk about it. If one can't be used, say so in the summary.

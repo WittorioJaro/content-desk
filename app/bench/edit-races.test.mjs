@@ -26,7 +26,7 @@ function fakeNode() {
   });
 }
 globalThis.document = fakeNode();
-document.querySelector = (sel) => (sel === '#edit-view' ? fakeNode() : null);
+document.querySelector = (sel) => (/^#(edit-view|overlay-files)/.test(sel) ? fakeNode() : null);
 globalThis.addEventListener = () => {};
 globalThis.localStorage = { getItem: () => null, setItem() {} };
 globalThis.requestAnimationFrame = () => 0;

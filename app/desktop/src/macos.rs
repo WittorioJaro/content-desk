@@ -8,7 +8,7 @@ use objc2::runtime::{NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{define_class, msg_send, AnyThread, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSApp, NSDragOperation, NSDraggingContext, NSDraggingItem, NSDraggingSession, NSDraggingSource, NSEvent, NSEventModifierFlags,
-    NSEventType, NSImage, NSModalResponseOK, NSOpenPanel, NSPasteboard, NSPasteboardTypeHTML, NSPasteboardTypePNG, NSPasteboardTypeString,
+    NSEventType, NSImage, NSModalResponseOK, NSOpenPanel, NSPasteboard, NSPasteboardNameDrag, NSPasteboardTypeFileURL, NSPasteboardTypeHTML, NSPasteboardTypePNG, NSPasteboardTypeString,
     NSSavePanel, NSView, NSWindow,
 };
 use objc2_foundation::{NSArray, NSData, NSMutableArray, NSPoint, NSRect, NSSize, NSString, NSURL};
@@ -38,6 +38,40 @@ pub fn copy_png(bytes: &[u8]) -> bool {
         pb.clearContents();
         pb.setData_forType(Some(&NSData::with_bytes(bytes)), NSPasteboardTypePNG)
     }
+}
+
+/// Files copied (or being dropped) in Finder. Empty when the pasteboard holds something else.
+pub fn pasteboard_files(drag: bool) -> Vec<PathBuf> {
+    // UI tests bring their own pasteboard and leave the person's alone.
+    let pb = match std::env::var("WD_TEST_PASTEBOARD") {
+        Ok(name) => NSPasteboard::pasteboardWithName(&NSString::from_str(&name)),
+        Err(_) if drag => NSPasteboard::pasteboardWithName(unsafe { NSPasteboardNameDrag }),
+        Err(_) => NSPasteboard::generalPasteboard(),
+    };
+    let Some(items) = pb.pasteboardItems() else { return vec![] };
+    items
+        .iter()
+        .filter_map(|i| i.stringForType(unsafe { NSPasteboardTypeFileURL }))
+        // Finder writes file ids (file:///.file/id=…), which only NSURL can turn into a path.
+        .filter_map(|s| NSURL::URLWithString(&s)?.filePathURL()?.path().map(|p| PathBuf::from(p.to_string())))
+        .collect()
+}
+
+/// A file name in the form people type ("ż" as one character). Paths from AppKit come decomposed.
+pub fn composed(name: &str) -> String {
+    NSString::from_str(name).precomposedStringWithCanonicalMapping().to_string()
+}
+
+pub fn pick_files(mtm: MainThreadMarker) -> Vec<PathBuf> {
+    let panel = NSOpenPanel::openPanel(mtm);
+    panel.setCanChooseFiles(true);
+    panel.setCanChooseDirectories(false);
+    panel.setAllowsMultipleSelection(true);
+    panel.setMessage(Some(&NSString::from_str("Add files to the project")));
+    if panel.runModal() != NSModalResponseOK {
+        return vec![];
+    }
+    panel.URLs().iter().filter_map(|u| u.path().map(|p| PathBuf::from(p.to_string()))).collect()
 }
 
 // ---- Panels (main thread) ---------------------------------------------------------------------------

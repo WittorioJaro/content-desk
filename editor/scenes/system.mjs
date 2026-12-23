@@ -1,5 +1,5 @@
 // Build a system (full frame): a hub pops in, satellites pop in around it, links draw, pulses flow.
-// props: { hub: "server", satellites: ["laptop", "phone", "film", "house"], label?: "my *homeserver*", beats?: [seconds when each satellite appears] }
+// props: { hub: "server", satellites: ["laptop", "phone", "film", "house"], label?: "my *server*", beats?: [seconds when each satellite appears] }
 export const meta = { duration: 6, layer: 'full', label: 'system' };
 
 export default function render(ctx, t, api, p) {

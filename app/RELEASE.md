@@ -1,9 +1,9 @@
-## What’s new in 0.2.0
+## What’s new in 0.3.0
 
-- Edit remotely over Tailscale with local media caching.
-- Remote animations load earlier and retry stalled requests. Playback pauses if a graphic is still unavailable, and the cache badge flags missing overlays.
-- Standard edits preserve natural pauses by default. The agent can review three seconds of speech on either side of a short pause and tighten individual gaps.
-- Full-frame graphics now cover the bottom edge of the preview.
+- **Publish**, a fourth step: draft up to three titles and three thumbnails for YouTube’s A/B test, and have your editing agent write the description and timestamps from the finished cut. Timestamps follow the cut when you change it. You upload in YouTube Studio.
+- **Paste media into the chat.** Images, screenshots and videos go to the project’s Media folder and are attached to your message. Dropping files and the paper clip work too.
+- **Project files on another Mac.** While you edit remotely, the folder button shows that Mac’s project: look at files, add some, or save one here. Thumbnails stay on that Mac. Update both Macs.
+- **Archive and free up space.** The archive moved to Publish. It can now move local media to the Trash after comparing every file with the archive, bring it back, and run when you mark a video as posted. All of it is off until you choose a folder.
 
 ## Install on an Apple silicon Mac
 

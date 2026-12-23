@@ -10,14 +10,17 @@ import { layout } from '../../app/ui/shared/timeline.mjs';
 import { readJSON, writeJSON, UserError } from './util.mjs';
 
 const settings = () => path.join(dataRoot(), 'archive.json');
-const configured = () => readJSON(settings(), {}).destination || '';
+const config = () => readJSON(settings(), {});
+/** What marking the video posted does: nothing unless you ask for it. */
+export const ON_POSTED = ['off', 'archive', 'offload'];
+const onPosted = () => (ON_POSTED.includes(config().onPosted) ? config().onPosted : 'off');
 const hostPattern = /^(?:[\w][\w.-]*@)?[a-zA-Z0-9][a-zA-Z0-9._-]*$/;
 
 export function destination(value) {
   const text = String(value || '').trim();
   if (!/[\x00-\x1f]/.test(text) && (/^(?:~)?\//.test(text) ||
       (hostPattern.test(text.split(':')[0]) && /^[^:]+:~?\//.test(text)))) return text;
-  throw new UserError('Enter an existing folder such as /Volumes/Video or homeserver:~/backups.');
+  throw new UserError('Enter an existing folder such as /Volumes/Video or my-server:~/backups.');
 }
 
 // Bonjour browse and lookup stay open until stopped. Bound both the wait and fan-out.
@@ -81,6 +84,63 @@ export async function exportInfo(P, edit) {
   return results;
 }
 
+// The project's own record of its last snapshot. It travels with the folder and stays out of snapshots.
+const recordFile = P => path.join(P.root, '.desk-archive.json');
+export const archiveRecord = P => readJSON(recordFile(P), null);
+
+/** Puts back media a killed offload had gathered but not moved to the Trash yet. */
+export function recoverOffload(root) {
+  if (!fs.existsSync(root)) return;
+  for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+    const pid = /^\.desk-offload-([1-9]\d{0,9})-/.exec(entry.name)?.[1];
+    if (!pid || !entry.isDirectory()) continue;
+    try { process.kill(Number(pid), 0); continue; } catch (error) { if (error.code !== 'ESRCH') continue; }
+    const staging = path.join(root, entry.name);
+    for (const bundle of fs.readdirSync(staging)) {
+      const from = path.join(staging, bundle);
+      for (const name of fs.readdirSync(from)) {
+        if (!fs.existsSync(path.join(root, name))) fs.renameSync(path.join(from, name), path.join(root, name));
+      }
+      try { fs.rmdirSync(from); } catch { /* Something is still inside. Leave it for the person. */ }
+    }
+    try { fs.rmdirSync(staging); } catch {}
+  }
+}
+
+/** Runs archive.py, passing its progress on. Resolves with its last line. */
+function transfer(args, failure) {
+  return new Promise((resolve, reject) => {
+    const child = spawn('python3', [path.join(EDITOR_ROOT, 'native/archive.py'), ...args], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let rest = '', last = '', err = '';
+    child.stdout.setEncoding('utf8').on('data', data => {
+      const lines = (rest + data).split('\n');
+      rest = lines.pop();
+      for (const line of lines) { last = line; if (line.includes('"percent"')) console.log(line); }
+    });
+    child.stderr.setEncoding('utf8').on('data', data => { err += data; });
+    for (const signal of ['SIGTERM', 'SIGINT']) process.once(signal, () => child.kill(signal));
+    child.on('error', reject);
+    child.on('close', code => {
+      if (code === 0) try { return resolve(JSON.parse(last)); } catch {}
+      reject(new UserError(err.trim().split('\n').pop() || failure));
+    });
+  });
+}
+
+async function send(P, target) {
+  const result = await transfer(['send', P.root, target], 'Archive transfer failed. Local files are unchanged.');
+  writeJSON(recordFile(P), { destination: target, path: result.path, count: result.count, bytes: result.bytes, at: new Date().toISOString(), offloaded: null });
+  return result;
+}
+
+async function offload(P) {
+  const record = archiveRecord(P);
+  if (!record?.path) throw new UserError('Archive the project first.');
+  const result = await transfer(['offload', P.root, record.destination, record.path], 'Local files are unchanged.');
+  if (result.moved) writeJSON(recordFile(P), { ...record, offloaded: { at: new Date().toISOString(), freed: result.freed } });
+  return result;
+}
+
 export async function archive(P, action, flags) {
   if (process.env.CDEDIT_AGENT) throw new UserError('Only the user can configure or send project archives.');
   if (action === 'discover') return { choices: await discover() };
@@ -90,19 +150,39 @@ export async function archive(P, action, flags) {
     return { opened: true };
   }
   if (action === 'save') {
-    const config = { destination: destination(flags.destination) };
-    writeJSON(settings(), config);
-    return config;
+    const next = config();
+    if (flags.destination != null) next.destination = destination(flags.destination);
+    if (flags['on-posted'] != null) {
+      if (!ON_POSTED.includes(flags['on-posted'])) throw new UserError('--on-posted is off, archive or offload.');
+      if (flags['on-posted'] !== 'off' && !next.destination) throw new UserError('Set an archive destination first.');
+      next.onPosted = flags['on-posted'];
+    }
+    writeJSON(settings(), next);
+    return { destination: next.destination || '', onPosted: onPosted() };
   }
-  const exports = await exportInfo(P, readJSON(P.timeline));
-  if (action === 'status') return { destination: configured(), exports };
-  if (action !== 'send') throw new UserError('Use archive status, discover, save or send.');
+  recoverOffload(P.root);
+  if (action === 'offload') return offload(P);
+  if (action === 'restore') {
+    const record = archiveRecord(P);
+    if (!record?.path) throw new UserError('This project has no archive on record.');
+    const result = await transfer(['restore', P.root, record.destination, record.path], 'Restore failed. The archive is unchanged.');
+    writeJSON(recordFile(P), { ...record, offloaded: null });
+    return result;
+  }
+  const edit = readJSON(P.timeline, null);
+  const exports = edit ? await exportInfo(P, edit) : [];
+  if (action === 'status') return { destination: config().destination || '', onPosted: onPosted(), record: archiveRecord(P), exports };
+  if (action !== 'send' && action !== 'posted') throw new UserError('Use archive status, discover, save, send, offload, restore or posted.');
+  if (action === 'posted') {
+    if (onPosted() === 'off' || !config().destination) return { skipped: 'off' };
+    if (archiveRecord(P)?.offloaded) return { skipped: 'offloaded' };
+    // Marking it posted is always allowed. Without a finished export there is just nothing to archive yet.
+    if (!exports.some(e => e.final)) return { skipped: 'no-export' };
+  }
   if (!exports.some(e => e.final)) throw new UserError('Export the full video at timeline resolution first.');
-  const target = destination(configured());
-  if (target !== flags.destination) throw new UserError('Archive destination changed. Reopen Export to check it.');
-  await new Promise((resolve, reject) => {
-    const child = spawn('python3', [path.join(EDITOR_ROOT, 'native/archive.py'), P.root, target], { stdio: ['ignore', 'inherit', 'inherit'] });
-    child.on('error', reject);
-    child.on('close', code => code === 0 ? resolve() : reject(new UserError('Archive transfer failed. Local files are unchanged.')));
-  });
+  const target = destination(config().destination);
+  if (action === 'send' && target !== flags.destination) throw new UserError('Archive destination changed. Reopen the project archive to check it.');
+  const result = await send(P, target);
+  if (action === 'posted' && onPosted() === 'offload') return { ...result, ...await offload(P) };
+  return result;
 }

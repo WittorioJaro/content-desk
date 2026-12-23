@@ -101,6 +101,15 @@
       onRun: on('edit:run'),
       onResync: on('edit:resync'),
     },
+    // Files in the project folder (projectfiles.rs), here or on the Mac this one edits on.
+    files: {
+      list: (id, dir = '') => invoke('files_list', { id, dir }),
+      /** from: 'clipboard' | 'drop' | 'pick'. `files` comes back empty when the pasteboard holds no files. */
+      add: (id, dir, from) => invoke('files_add', { id, dir, from }),
+      addBytes: (id, dir, name, bytes) => raw('files_add_bytes', bytes, { 'x-id': encodeURIComponent(id), 'x-dir': encodeURIComponent(dir), 'x-name': encodeURIComponent(name) }),
+      stop: () => invoke('files_stop'),
+      onProgress: on('files:progress'),
+    },
     remoteEdit: {
       status: () => invoke('remote_edit_status'),
       setHost: ({ enabled, port = null, rotateToken = false, allowLan = null }) => invoke('remote_edit_set_host', { enabled: !!enabled, port, rotateToken: !!rotateToken, allowLan }),

@@ -5,6 +5,8 @@ import { Editor } from './editor.js';
 import { parseBody, plainText, clipboardForms, plainCopy, mimeOf } from '../shared/doc.mjs';
 import { record } from './record.js';
 import { editStep } from './edit.js';
+import { publishStep } from './publish.js';
+import { showProjectFolder } from './files.js';
 import { rebuild, invalidate, onSettle } from './stable.js';
 
 const $ = (s) => document.querySelector(s);
@@ -316,6 +318,7 @@ function switchTo(id, { focus = true, mode = null, instant = true } = {}) {
     renderProjectName();
     if (step === 'record' && !home) record.enter(id);
     if (step === 'edit' && !home) editStep.enter(id);
+    if (step === 'publish' && !home) publishStep.enter(id);
     el.scroller.scrollTop = 0;
     el.page.classList.remove('leaving');
     if (!instant) {
@@ -1441,9 +1444,11 @@ async function togglePosted(id = currentId, mode = currentMode) {
     const now = article(id);
     if (now && isSettled(now, 'all')) toast('Posted. It’s settled, out of your list.');
     else toast(`Posted on ${isYT(mode) ? 'YouTube' : 'X'}. It stays in your list until the ${isYT(mode) ? 'article' : 'video'} is posted too.`);
+    if (isYT(mode)) publishStep.posted(id).catch((e) => toast(`Not archived: ${e?.message || e}`, 'error'));
   }
   renderArticles();
 }
+publishStep.setup({ toast, posted: (id) => isPosted(article(id), 'youtube'), togglePosted: (id) => togglePosted(id, 'youtube'), title: (id) => { const a = article(id); return a?.youtube?.title?.trim() || a?.title?.trim() || ''; } });
 
 // ---------- Sync ----------
 function renderSync(s) {
@@ -1598,10 +1603,11 @@ $('#re-copy')?.addEventListener('click', async () => {
   toast('Pairing link copied');
 });
 
-// ---------- Steps: 1 Write · 2 Record · 3 Edit ----------
-// Every piece is a project that moves through three steps. Write is the desk (article, script, covers);
-// Record is the camera and mic (record.js); Edit & export is the editing agent and a small editor (edit.js).
-const STEPS = ['write', 'record', 'edit'];
+// ---------- Steps: 1 Write · 2 Record · 3 Edit · 4 Publish ----------
+// Every piece is a project that moves through four steps. Write is the desk (article, script, covers);
+// Record is the camera and mic (record.js); Edit & export is the editing agent and a small editor (edit.js);
+// Publish is what goes with the video on YouTube, and its archive (publish.js).
+const STEPS = ['write', 'record', 'edit', 'publish'];
 let step = STEPS.includes(store.get('step', 'write')) ? store.get('step', 'write') : 'write';
 function projectTitle(a = article()) {
   if (!a) return '';
@@ -1629,6 +1635,7 @@ async function setStep(next, { initial = false } = {}) {
   renderProjectName();
   if (prev === 'record' && step !== 'record') record.leave();
   if (prev === 'edit' && step !== 'edit') editStep.leave();
+  if (prev === 'publish' && step !== 'publish') publishStep.leave();
   if (step === 'record' && !home) {
     if (!snap.writable) { toast('Editing is off, so recording is too.', 'error'); return; }
     if (pendingSwitch) return; // switchTo opens the project in the recorder once it lands
@@ -1640,15 +1647,20 @@ async function setStep(next, { initial = false } = {}) {
     const id = await ensureArticle();
     if (step === 'edit' && !home && id) editStep.enter(id);
   }
+  if (step === 'publish' && !home) {
+    if (pendingSwitch) return;
+    const id = await ensureArticle();
+    if (step === 'publish' && !home && id) publishStep.enter(id);
+  }
   if (step === 'write' && !home && !initial) restoreWriting();
 }
 document.querySelectorAll('#steps .step').forEach((b) => b.addEventListener('click', () => setStep(b.dataset.step)));
 $('#project-folder').addEventListener('click', async () => {
   const id = await ensureArticle();
-  if (id) await desk.revealProject(id);
+  showProjectFolder(id);
 });
 $('#motion-gallery').addEventListener('click', () => editStep.openGallery());
-$('#project-name').addEventListener('click', () => currentId && desk.revealProject(currentId));
+$('#project-name').addEventListener('click', () => showProjectFolder(currentId));
 record.onChange(() => $('#steps').classList.toggle('recording', record.recording));
 desk.onProject(({ id, folder }) => { if (id === currentId) record.setFolder(folder); });
 
@@ -1661,7 +1673,7 @@ function renderHomeHead() {
     : `${plural(open, 'project')} in progress${all.length > open ? ` · ${all.length - open} posted` : ''}`;
 }
 function showHome(on, { step: want } = {}) {
-  if (on && !home) { record.leave(); editStep.leave(); }
+  if (on && !home) { record.leave(); editStep.leave(); publishStep.leave(); }
   if (!on && selecting) setSelecting(false);
   if (on && !home && step === 'write') rememberWriting();
   home = on;
@@ -1797,6 +1809,7 @@ updateInstall.onclick = async () => {
   try {
     await queue;
     await editStep.prepareUpdate();
+    await publishStep.settle();
     await window.__TAURI__.core.invoke('app_update', { install: updateInstall.dataset.version });
     updateStatus.textContent = 'No newer version available.';
   } catch (e) { updateStatus.textContent = 'Update stopped. ' + e; }
@@ -1813,10 +1826,10 @@ desk.onCommand((c) => {
      'format-p': () => blockCommand('p'), 'format-h1': () => blockCommand('h1'), 'format-h2': () => blockCommand('h2'),
      'insert-hr': () => blockCommand('hr'), 'insert-image': () => blockCommand('img'),
      focus: () => { closeAll(); el.body.classList.toggle('writing'); el.text.focus(); },
-     'step-write': () => setStep('write'), 'step-record': () => setStep('record'), 'step-edit': () => setStep('edit'),
+     'step-write': () => setStep('write'), 'step-record': () => setStep('record'), 'step-edit': () => setStep('edit'), 'step-publish': () => setStep('publish'),
      'record-toggle': () => (step === 'record' && !home ? record.toggle() : setStep('record')),
      'mark-mistake': () => { if (step === 'record' && !home) record.markMistake(); },
-     'show-project': async () => { const id = await ensureArticle(); if (id) desk.revealProject(id); } }[c] || (() => {}))();
+     'show-project': async () => { const id = await ensureArticle(); showProjectFolder(id); } }[c] || (() => {}))();
 });
 
 // ---------- State from main (sync, inbox) ----------
@@ -1921,4 +1934,4 @@ async function boot() {
 boot();
 
 // Exposed for the end-to-end test.
-window.__desk = { record, editStep, setStep, showHome, get home() { return home; }, get step() { return step; }, editor, copyArticle, copyCover, copyTitle, togglePosted, blockCommand, loadImage, get lib() { return lib; }, get dragReady() { return lastDragFile; }, celebrate, openOverlay, closeAll, switchTo, setMode, useCover, genChoice, showCoverNotice, get coversState() { return coversState; }, get snap() { return snap; }, get currentId() { return currentId; }, get currentMode() { return currentMode; }, seedFrom, renderCover, exportCover, op };
+window.__desk = { record, editStep, publishStep, setStep, showHome, get home() { return home; }, get step() { return step; }, editor, copyArticle, copyCover, copyTitle, togglePosted, blockCommand, loadImage, get lib() { return lib; }, get dragReady() { return lastDragFile; }, celebrate, openOverlay, closeAll, switchTo, setMode, useCover, genChoice, showCoverNotice, get coversState() { return coversState; }, get snap() { return snap; }, get currentId() { return currentId; }, get currentMode() { return currentMode; }, seedFrom, renderCover, exportCover, op };

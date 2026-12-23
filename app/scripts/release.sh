@@ -17,6 +17,13 @@ case "${1:-}" in
     test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$bundle/Contents/Info.plist")" = "$version"
     grep -Fxq "version = \"$version\"" app/Cargo.toml
     codesign --verify --deep --strict "$bundle"
+    # Settings belong to a person's Mac, never to a release (archive destination, paired Macs, tokens, data folder).
+    if find "$bundle" -path '*/node_modules' -prune -o \( -name archive.json -o -name .desk-archive.json -o -name remote-edit.json -o -name sync.json \
+        -o -name projects.json -o -name editor.json -o -name bridge.json -o -name '.env' \) -print | grep . \
+        || /usr/libexec/PlistBuddy -c 'Print :LSEnvironment' "$bundle/Contents/Info.plist" >/dev/null 2>&1; then
+      echo 'The bundle carries local settings. Not packaging it.' >&2
+      exit 1
+    fi
     mkdir -p "$out"
     ditto -c -k --keepParent --norsrc "$bundle" "$out/Content-Desk-arm64.zip"
     COPYFILE_DISABLE=1 tar -czf "$out/$asset" -C app/target/bundle 'Content Desk.app'
