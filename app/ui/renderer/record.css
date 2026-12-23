@@ -1,10 +1,10 @@
 /* Steps (header) and step 2, Record: a dark, camera-first view. No boxed cards: flat surfaces, hairlines,
    big monospaced readouts and the app's ember for accents. */
 
-/* ---------- Header: 1 Write · 2 Record · 3 Edit ---------- */
-.steps { position: absolute; left: 50%; transform: translateX(-50%); display: grid; grid-template-columns: repeat(3, 1fr);
+/* ---------- Header: 1 Write · 2 Record · 3 Edit · 4 Publish ---------- */
+.steps { position: absolute; left: 50%; transform: translateX(-50%); display: grid; grid-template-columns: repeat(4, 1fr);
   height: 32px; padding: 3px; border-radius: 16px; background: var(--line); border: 1px solid var(--line); -webkit-app-region: no-drag; --i: 0; }
-.step-pill { position: absolute; top: 3px; bottom: 3px; left: 3px; width: calc((100% - 6px) / 3); border-radius: 13px; background: var(--paper);
+.step-pill { position: absolute; top: 3px; bottom: 3px; left: 3px; width: calc((100% - 6px) / 4); border-radius: 13px; background: var(--paper);
   box-shadow: 0 1px 3px rgba(0,0,0,.12), 0 0 0 1px var(--line); transform: translateX(calc(var(--i) * 100%)); transition: transform .45s var(--spring); pointer-events: none; }
 @media (prefers-color-scheme: dark) { .step-pill { background: var(--paper-2); box-shadow: 0 2px 8px rgba(0,0,0,.45), 0 0 0 1px var(--line-2); } }
 .step { position: relative; z-index: 1; height: 26px; padding: 0 14px; border-radius: 13px; font-size: 12.5px; font-weight: 500; color: var(--ink-3);
@@ -29,14 +29,14 @@ body.is-recording .rec-dot { display: block; animation: rv-blink 1.1s ease-in-ou
 #record-view, #edit-view { display: none; }
 body.step-record #record-view { display: grid; }
 body.step-edit #edit-view { display: grid; }
-body.step-record .chrome.bottom, body.step-edit .chrome.bottom,
-body.step-record #goal-line, body.step-edit #goal-line,
-body.step-record #mode-switch, body.step-edit #mode-switch,
-body.step-record #btn-copy, body.step-edit #btn-copy,
-body.step-record #btn-covers, body.step-edit #btn-covers,
-body.step-record #btn-sparks, body.step-edit #btn-sparks,
-body.step-record #blk-handle, body.step-edit #blk-handle { display: none !important; }
-body.step-record .chrome, body.step-edit .chrome { opacity: 1 !important; filter: none !important; transform: none !important; pointer-events: auto !important; }
+body.step-record .chrome.bottom, body.step-edit .chrome.bottom, body.step-publish .chrome.bottom,
+body.step-record #goal-line, body.step-edit #goal-line, body.step-publish #goal-line,
+body.step-record #mode-switch, body.step-edit #mode-switch, body.step-publish #mode-switch,
+body.step-record #btn-copy, body.step-edit #btn-copy, body.step-publish #btn-copy,
+body.step-record #btn-covers, body.step-edit #btn-covers, body.step-publish #btn-covers,
+body.step-record #btn-sparks, body.step-edit #btn-sparks, body.step-publish #btn-sparks,
+body.step-record #blk-handle, body.step-edit #blk-handle, body.step-publish #blk-handle { display: none !important; }
+body.step-record .chrome, body.step-edit .chrome, body.step-publish .chrome { opacity: 1 !important; filter: none !important; transform: none !important; pointer-events: auto !important; }
 
 /* The Record step is always dark, header and drawers included. */
 body.step-record:not(.home) {

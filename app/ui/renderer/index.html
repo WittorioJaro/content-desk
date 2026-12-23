@@ -8,6 +8,7 @@
   <link rel="stylesheet" href="styles.css">
   <link rel="stylesheet" href="record.css">
   <link rel="stylesheet" href="edit.css">
+  <link rel="stylesheet" href="publish.css">
 </head>
 <body class="booting">
   <svg width="0" height="0" style="position:absolute" aria-hidden="true">
@@ -45,6 +46,7 @@
       <button class="step" data-step="write" role="tab" title="Write (⌘1)"><b>1</b>Write</button>
       <button class="step" data-step="record" role="tab" title="Record (⌘2)"><b>2</b>Record<span class="rec-dot" aria-hidden="true"></span></button>
       <button class="step" data-step="edit" role="tab" title="Edit &amp; export (⌘3)"><b>3</b>Edit</button>
+      <button class="step" data-step="publish" role="tab" title="Publish (⌘4)"><b>4</b>Publish</button>
     </nav>
     <div class="mode-switch" id="mode-switch" role="tablist" aria-label="Mode">
       <span class="mode-pill" aria-hidden="true"></span>
@@ -164,6 +166,7 @@
   </section>
 
   <section id="edit-view" aria-label="Edit and export"></section>
+  <section id="publish-view" aria-label="Publish"></section>
 
   <footer class="chrome bottom">
     <div class="meta" id="piece-meta"><span id="piece-words">0 words</span><span class="dot">·</span><span id="piece-read">under a minute</span></div>
@@ -275,6 +278,13 @@
         <label class="switch"><input type="checkbox" id="smart-toggle"><span class="knob"></span></label>
         <div><b>Smart suggestions with Codex</b><p class="caption" id="smart-note"></p></div>
       </div>
+    </div>
+  </section>
+
+  <section class="overlay" id="overlay-files" aria-label="Project files">
+    <div class="sheet files-sheet">
+      <button class="close icon" data-close aria-label="Close"><svg viewBox="0 0 24 24"><path d="M7 7l10 10M17 7L7 17"/></svg></button>
+      <div class="fl-body"></div>
     </div>
   </section>
 

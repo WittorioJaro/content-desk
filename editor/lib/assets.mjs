@@ -11,7 +11,7 @@ import { syncFile, isGood } from './sync.mjs';
 import { FFMPEG, must, tc, hashKey } from './util.mjs';
 import { layout, srcToOut } from '../../app/ui/shared/timeline.mjs';
 
-const SKIP_DIRS = new Set(['Edit', 'Exports', 'node_modules', '.git']);
+const SKIP_DIRS = new Set(['Edit', 'Exports', 'Publish', 'node_modules', '.git']);
 const AUDIO = /\.(mp3|m4a|wav|aiff?|flac|aac)$/i;
 const DOCS = /\.(md|txt|pdf|docx?)$/i;
 const SCREEN_NAME = /screen ?(recording|shot|capture)|nagranie ekranu|bildschirmaufnahme|enregistrement|screencast|obs|cleanshot/i;

@@ -14,6 +14,7 @@
 use crate::editjob::Provider;
 use crate::mediaserver::{serve_stream, write_empty, RemoteUpstream};
 use crate::mlock;
+use crate::projectfiles::persist_unique;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs::{self, File};
@@ -30,11 +31,12 @@ use wd_core::store::write_atomic_mode;
 pub const DEFAULT_PORT: u16 = 8767;
 const MAX_JSON_BODY: usize = 16 << 20;
 const MAX_HEADER_BYTES: usize = 16 << 10;
+const UPLOAD_DRAIN: u64 = 64 << 20;
 const MAX_HOST_CONNS: usize = 64;
 const SSE_KEEPALIVE: Duration = Duration::from_secs(15);
 
 const ALLOWED_REMOTE_RUN_CMDS: &[&str] = &[
-    "flat", "strip", "graphic", "proxy", "assets", "render", "gallery", "archive",
+    "flat", "strip", "graphic", "proxy", "assets", "render", "gallery", "archive", "publish",
 ];
 
 // ---- Config ------------------------------------------------------------------------------------------------
@@ -172,7 +174,15 @@ fn tailscale_bin() -> Option<PathBuf> {
     None
 }
 
+/// UI tests run a second host on this Mac: loopback only, and the person's Tailscale settings stay as they are.
+fn loopback_only() -> bool {
+    std::env::var_os("WD_REMOTE_LOOPBACK").is_some()
+}
+
 fn tailscale_serve_on(port: u16) -> bool {
+    if loopback_only() {
+        return true;
+    }
     let Some(ts) = tailscale_bin() else { return false };
     std::process::Command::new(ts)
         .args(["serve", "--bg", "--tcp", &port.to_string(), &format!("tcp://127.0.0.1:{port}")])
@@ -184,6 +194,9 @@ fn tailscale_serve_on(port: u16) -> bool {
 }
 
 fn tailscale_serve_off(port: u16) {
+    if loopback_only() {
+        return;
+    }
     let Some(ts) = tailscale_bin() else { return };
     let _ = std::process::Command::new(ts)
         .args(["serve", &format!("--tcp={port}"), "off"])
@@ -298,6 +311,10 @@ pub trait RemoteEditBackend: Send + Sync + 'static {
     fn cancel(&self, id: Option<&str>) -> bool;
     fn run(&self, id: &str, args: Vec<String>, tag: String) -> Value;
     fn cancel_run(&self, id: Option<&str>, tag: &str) -> bool;
+    /// The files in a folder of the project.
+    fn files(&self, id: &str, dir: &str) -> Value;
+    /// Adds a file of `len` bytes to a folder of the project.
+    fn add_file(&self, id: &str, dir: &str, name: &str, src: &mut dyn Read, len: u64) -> Value;
     fn allowed_roots(&self) -> Arc<Mutex<Vec<PathBuf>>>;
     fn subscribe(&self) -> broadcast::Receiver<(String, Value)>;
 }
@@ -553,6 +570,24 @@ fn handle_host_conn(
             let _ = write_json(&mut writer, "400 Bad Request", &json!({ "ok": false, "error": "Unsupported request framing" }), "close");
             return;
         }
+        // An upload goes straight to disk, so it isn't held to the size of a JSON request.
+        if method == "POST" && target.starts_with("/v1/files/add?") {
+            let q: std::collections::HashMap<String, String> =
+                url::form_urlencoded::parse(target.split_once('?').map_or("", |(_, q)| q).as_bytes()).into_owned().collect();
+            let get = |k: &str| q.get(k).map(String::as_str).unwrap_or("");
+            let resp = match content_len {
+                Some(len) => {
+                    let mut src = (&mut reader).take(len as u64);
+                    let resp = backend.add_file(get("id"), get("dir"), get("name"), &mut src, len as u64);
+                    // Refused early: read a little more, so the reason arrives before the connection closes.
+                    let _ = std::io::copy(&mut src.take(UPLOAD_DRAIN), &mut std::io::sink());
+                    resp
+                }
+                None => json!({ "ok": false, "error": "Missing upload size" }),
+            };
+            let _ = write_json(&mut writer, "200 OK", &resp, "close");
+            return;
+        }
         let body_len = content_len.unwrap_or(0);
         if body_len > MAX_JSON_BODY {
             let _ = write_json(&mut writer, "413 Payload Too Large", &json!({ "ok": false, "error": "Request body too large" }), "close");
@@ -611,7 +646,7 @@ fn handle_host_conn(
         }
 
         // Edit RPC endpoints: POST /v1/edit/*
-        if method == "POST" && path_only.starts_with("/v1/edit/") {
+        if method == "POST" && (path_only.starts_with("/v1/edit/") || path_only == "/v1/files/list") {
             let payload: Value = if body.is_empty() {
                 json!({})
             } else {
@@ -629,6 +664,7 @@ fn handle_host_conn(
             let opt_id = payload["id"].as_str().filter(|s| !s.is_empty());
             let resp = match path_only {
                 "/v1/edit/open" => backend.open(id),
+                "/v1/files/list" => backend.files(id, payload["dir"].as_str().unwrap_or("")),
                 "/v1/edit/state" => backend.state(id),
                 "/v1/edit/save" => {
                     let base_rev = payload["baseRev"].as_i64().unwrap_or(0);
@@ -770,7 +806,7 @@ impl RemoteClient {
                 .build(),
             run_agent: ureq::AgentBuilder::new()
                 .timeout_connect(Duration::from_secs(5))
-                .timeout_read(Duration::from_secs(3600))
+                .timeout_read(Duration::from_secs(12 * 3600))
                 .timeout_write(Duration::from_secs(30))
                 .build(),
         }
@@ -919,6 +955,33 @@ impl RemoteClient {
             .unwrap_or(false)
     }
 
+    pub fn files(&self, id: &str, dir: &str) -> Value {
+        files_reply(self.post(&self.rpc_agent, "/v1/files/list", &json!({ "id": id, "dir": dir })), &self.host_label())
+    }
+
+    /// Streams a file on this Mac into the project on the other one. `on` hears how many bytes went, and stops
+    /// the upload by answering false.
+    pub fn add_file(&self, id: &str, dir: &str, name: &str, from: &Path, on: &dyn Fn(u64) -> bool) -> Value {
+        let send = || -> Result<Value, String> {
+            let file = File::open(from).map_err(|e| format!("{name}: {e}"))?;
+            let meta = file.metadata().map_err(|e| e.to_string())?;
+            if !meta.is_file() {
+                return Err(format!("{name} is a folder. Add the files in it instead."));
+            }
+            let query = url::form_urlencoded::Serializer::new(String::new())
+                .append_pair("id", id).append_pair("dir", dir).append_pair("name", name).finish();
+            let resp = self
+                .run_agent
+                .post(&format!("{}/v1/files/add?{query}", self.base_url))
+                .set("Authorization", &format!("Bearer {}", self.token))
+                .set("Content-Type", "application/octet-stream")
+                .set("Content-Length", &meta.len().to_string())
+                .send(Counted { inner: file.take(meta.len()), sent: 0, on });
+            decode_response(resp)
+        };
+        files_reply(send(), &self.host_label())
+    }
+
     /// Streams a remote export file into `dest_dir` atomically using `persist_noclobber`.
     pub fn download_export(&self, remote_path: &str, dest_dir: &Path) -> Result<PathBuf, String> {
         let file_name = Path::new(remote_path)
@@ -954,32 +1017,37 @@ impl RemoteClient {
                 return Err(format!("Incomplete download ({copied} of {want} bytes)."));
             }
         }
-        persist_unique(tmp, dest_dir, file_name)
+        persist_unique(tmp.into_temp_path(), dest_dir, file_name)
     }
 }
 
-fn persist_unique(mut tmp: tempfile::NamedTempFile, dir: &Path, name: &str) -> Result<PathBuf, String> {
-    let stem = Path::new(name).file_stem().and_then(|s| s.to_str()).unwrap_or(name);
-    let ext = Path::new(name).extension().and_then(|s| s.to_str());
-    for n in 1..=1000u32 {
-        let candidate = if n == 1 {
-            dir.join(name)
-        } else {
-            match ext {
-                Some(e) => dir.join(format!("{stem} ({n}).{e}")),
-                None => dir.join(format!("{stem} ({n})")),
-            }
-        };
-        match tmp.persist_noclobber(&candidate) {
-            Ok(_) => return Ok(candidate),
-            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
-                tmp = e.file;
-                continue;
-            }
-            Err(e) => return Err(e.error.to_string()),
+/// A reader that reports what it has read.
+struct Counted<'a, R> {
+    inner: R,
+    sent: u64,
+    on: &'a dyn Fn(u64) -> bool,
+}
+
+impl<R: Read> Read for Counted<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.sent += n as u64;
+        if !(self.on)(self.sent) {
+            return Err(std::io::Error::other("Stopped"));
         }
+        Ok(n)
     }
-    Err("Too many copies of this export already exist in Downloads.".into())
+}
+
+/// A host from before 0.3 has no file access. Say what to do about it.
+fn files_reply(r: Result<Value, String>, host: &str) -> Value {
+    match r {
+        Ok(v) => v,
+        Err(e) if matches!(e.as_str(), "Unknown endpoint" | "Not found") => {
+            json!({ "ok": false, "error": format!("Update Content Desk on {host} to use its files from here.") })
+        }
+        Err(e) => json!({ "ok": false, "error": e }),
+    }
 }
 
 fn decode_response(resp: Result<ureq::Response, ureq::Error>) -> Result<Value, String> {
@@ -1490,6 +1558,14 @@ mod tests {
         fn resume(&self, id: &str, message: Option<String>, _model: Option<String>, _effort: Option<String>) -> Value {
             json!({ "ok": true, "state": { "id": id, "message": message, "folder": self.folder } })
         }
+        fn files(&self, id: &str, dir: &str) -> Value {
+            if id != "p1" { return json!({ "ok": false, "error": "No such project" }); }
+            crate::projectfiles::list(&self.folder, dir).unwrap_or_else(|e| json!({ "ok": false, "error": e }))
+        }
+        fn add_file(&self, id: &str, dir: &str, name: &str, src: &mut dyn Read, len: u64) -> Value {
+            if id != "p1" { return json!({ "ok": false, "error": "No such project" }); }
+            crate::projectfiles::add_stream(&self.folder, dir, name, src, len).unwrap_or_else(|e| json!({ "ok": false, "error": e }))
+        }
         fn cancel(&self, _id: Option<&str>) -> bool {
             self.cancelled.store(true, Ordering::SeqCst);
             true
@@ -1681,6 +1757,52 @@ mod tests {
         }
         assert!(got_ev, "expected _remote edit:file over SSE, got {:?}", *mlock(&seen));
         mgr.shutdown();
+        host.stop();
+    }
+
+    #[test]
+    fn project_files_over_remote() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("Project");
+        fs::create_dir_all(proj.join("Media")).unwrap();
+        fs::write(proj.join("Media/old.png"), b"old").unwrap();
+        // Larger than the cap on JSON requests: an upload is streamed, not held in memory.
+        let big = tmp.path().join("Ujęcie 1 & 2.mov");
+        let bytes: Vec<u8> = (0..(MAX_JSON_BODY + 3_000_000)).map(|i| (i % 251) as u8).collect();
+        fs::write(&big, &bytes).unwrap();
+
+        let token = generate_token();
+        let host = RemoteHost::start(0, token.clone(), false, MockBackend::new(proj.clone())).unwrap();
+        let url = format!("http://127.0.0.1:{}", host.port());
+        let client = RemoteClient::new(url.clone(), token);
+        let go = |_: u64| true;
+
+        let r = client.add_file("p1", "Media", "Ujęcie 1 & 2.mov", &big, &go);
+        assert_eq!(r["file"]["rel"], "Media/Ujęcie 1 & 2.mov", "{r}");
+        assert!(fs::read(proj.join("Media/Ujęcie 1 & 2.mov")).unwrap() == bytes);
+        // The same name again is kept next to the first.
+        fs::write(tmp.path().join("old.png"), b"new").unwrap();
+        let r = client.add_file("p1", "Media", "old.png", &tmp.path().join("old.png"), &go);
+        assert_eq!(r["file"]["rel"], "Media/old (2).png");
+        assert_eq!(fs::read(proj.join("Media/old.png")).unwrap(), b"old");
+
+        let l = client.files("p1", "Media");
+        let names: Vec<&str> = l["entries"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["old (2).png", "old.png", "Ujęcie 1 & 2.mov"]);
+
+        // Refusals say why, also for a large file, and write nothing.
+        let r = client.add_file("p1", "../..", "x.mov", &big, &go);
+        assert_eq!(r["error"], "That folder isn’t in this project.", "{r}");
+        assert_eq!(client.add_file("nope", "Media", "x.mov", &big, &go)["ok"], false);
+        assert_eq!(client.files("p1", "../")["ok"], false);
+        // Stopping part-way leaves no half file.
+        assert_eq!(client.add_file("p1", "Media", "stopped.mov", &big, &|n| n < 1_000_000)["ok"], false);
+        // Nobody without the token.
+        let stranger = RemoteClient::new(url, "wrong".into());
+        assert_eq!(stranger.files("p1", "")["ok"], false);
+        assert_eq!(stranger.add_file("p1", "Media", "x.png", &tmp.path().join("old.png"), &go)["ok"], false);
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(fs::read_dir(proj.join("Media")).unwrap().count(), 3);
         host.stop();
     }
 }

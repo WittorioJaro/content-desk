@@ -7,7 +7,8 @@
 // zooms and trim or drop A-roll clips. Everything goes through ../shared/timeline.mjs, the same code the toolkit
 // uses, and lands in Edit/edit.json.
 import { watchOverlay } from './overlay-recovery.mjs';
-import { archivePanel, archiveProgress } from './archive.js';
+import { store, h, icon, ICON, button } from './dom.js';
+import { addFiles, hasFiles, showProjectFolder, fileSize, FILE_ICON } from './files.js';
 import * as TL from '../shared/timeline.mjs';
 import * as HS from '../shared/house-style.mjs';
 import * as CAP from '../shared/captions.mjs';
@@ -17,16 +18,6 @@ import { createPlayer, webCodecsSupported } from './player.js';
 
 const desk = window.desk;
 const $ = (s, r = document) => r.querySelector(s);
-const store = {
-  get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch { return d; } },
-  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} },
-};
-function h(tag, cls, text) {
-  const n = document.createElement(tag);
-  if (cls) n.className = cls;
-  if (text != null) n.textContent = text;
-  return n;
-}
 const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
 const r3 = (x) => Math.round(x * 1000) / 1000;
 function tc(t, frac = true) {
@@ -41,46 +32,6 @@ function ago(iso) {
   if (s < 3600) return `${Math.floor(s / 60)} min ${Math.round(s % 60)} s`;
   return `${Math.floor(s / 3600)} h ${Math.round((s % 3600) / 60)} min`;
 }
-const ICON = {
-  play: '<path d="M8 5.5v13l10.5-6.5z"/>',
-  pause: '<path d="M7.5 5.5h3v13h-3zM13.5 5.5h3v13h-3z"/>',
-  start: '<path d="M7 5.5v13M18 5.5v13L9 12z"/>',
-  folder: '<path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2.2h7a2 2 0 0 1 2 2v7.8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/>',
-  trash: '<path d="M5 7h14M10 7V5h4v2M7 7l1 12h8l1-12"/>',
-  spark: '<path d="M12 3.5l1.9 5.6 5.6 1.9-5.6 1.9L12 18.5l-1.9-5.6-5.6-1.9 5.6-1.9z"/>',
-  undo: '<path d="M9 7L4.5 11.5 9 16M5 11.5h9a5 5 0 0 1 0 10h-2"/>',
-  redo: '<path d="M15 7l4.5 4.5L15 16M19 11.5h-9a5 5 0 0 0 0 10h2"/>',
-  export: '<path d="M12 15V4M7.5 8.5L12 4l4.5 4.5M5 14v4.5a1.5 1.5 0 0 0 1.5 1.5h11a1.5 1.5 0 0 0 1.5-1.5V14"/>',
-  check: '<path d="M5 12.5l4.5 4.5L19 7.5"/>',
-  x: '<path d="M6.5 6.5l11 11M17.5 6.5l-11 11"/>',
-  note: '<path d="M5 5.5h14a1.5 1.5 0 0 1 1.5 1.5v8.5a1.5 1.5 0 0 1-1.5 1.5H10l-4.5 3.5V17H5a1.5 1.5 0 0 1-1.5-1.5V7A1.5 1.5 0 0 1 5 5.5z"/>',
-  arrowUp: '<path d="M12 18.5V5.5M6.5 11L12 5.5 17.5 11"/>',
-  arrowDown: '<path d="M12 5.5v13M6.5 13L12 18.5 17.5 13"/>',
-  stop: '<rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor" stroke="none"/>',
-  chevron: '<path d="M7.5 10l4.5 4.5L16.5 10"/>',
-  copy: '<rect x="9" y="9" width="10" height="10" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/>',
-  pin: '<circle cx="12" cy="12" r="7.5"/><path d="M12 8v4l2.8 1.6"/>',
-  claude: '<path fill="currentColor" stroke="none" d="m4.7144 15.9555 4.7174-2.6471.079-.2307-.079-.1275h-.2307l-.7893-.0486-2.6956-.0729-2.3375-.0971-2.2646-.1214-.5707-.1215-.5343-.7042.0546-.3522.4797-.3218.686.0608 1.5179.1032 2.2767.1578 1.6514.0972 2.4468.255h.3886l.0546-.1579-.1336-.0971-.1032-.0972L6.973 9.8356l-2.55-1.6879-1.3356-.9714-.7225-.4918-.3643-.4614-.1578-1.0078.6557-.7225.8803.0607.2246.0607.8925.686 1.9064 1.4754 2.4893 1.8336.3643.3035.1457-.1032.0182-.0728-.164-.2733-1.3539-2.4467-1.445-2.4893-.6435-1.032-.17-.6194c-.0607-.255-.1032-.4674-.1032-.7285L6.287.1335 6.6997 0l.9957.1336.419.3642.6192 1.4147 1.0018 2.2282 1.5543 3.0296.4553.8985.2429.8318.091.255h.1579v-.1457l.1275-1.706.2368-2.0947.2307-2.6957.0789-.7589.3764-.9107.7468-.4918.5828.2793.4797.686-.0668.4433-.2853 1.8517-.5586 2.9021-.3643 1.9429h.2125l.2429-.2429.9835-1.3053 1.6514-2.0643.7286-.8196.85-.9046.5464-.4311h1.0321l.759 1.1293-.34 1.1657-1.0625 1.3478-.8804 1.1414-1.2628 1.7-.7893 1.36.0729.1093.1882-.0183 2.8535-.607 1.5421-.2794 1.8396-.3157.8318.3886.091.3946-.3278.8075-1.967.4857-2.3072.4614-3.4364.8136-.0425.0304.0486.0607 1.5482.1457.6618.0364h1.621l3.0175.2247.7892.522.4736.6376-.079.4857-1.2142.6193-1.6393-.3886-3.825-.9107-1.3113-.3279h-.1822v.1093l1.0929 1.0686 2.0035 1.8092 2.5075 2.3314.1275.5768-.3218.4554-.34-.0486-2.2039-1.6575-.85-.7468-1.9246-1.621h-.1275v.17l.4432.6496 2.3436 3.5214.1214 1.0807-.17.3521-.6071.2125-.6679-.1214-1.3721-1.9246L14.38 17.959l-1.1414-1.9428-.1397.079-.674 7.2552-.3156.3703-.7286.2793-.6071-.4614-.3218-.7468.3218-1.4753.3886-1.9246.3157-1.53.2853-1.9004.17-.6314-.0121-.0425-.1397.0182-1.4328 1.9672-2.1796 2.9446-1.7243 1.8456-.4128.164-.7164-.3704.0667-.6618.4008-.5889 2.386-3.0357 1.4389-1.882.929-1.0868-.0062-.1579h-.0546l-6.3385 4.1164-1.1293.1457-.4857-.4554.0608-.7467.2307-.2429 1.9064-1.3114Z"/>',
-  codex: '<path fill="currentColor" fill-rule="evenodd" stroke="none" d="M9.205 8.658v-2.26c0-.19.072-.333.238-.428l4.543-2.616c.619-.357 1.356-.523 2.117-.523 2.854 0 4.662 2.212 4.662 4.566 0 .167 0 .357-.024.547l-4.71-2.759a.797.797 0 00-.856 0l-5.97 3.473zm10.609 8.8V12.06c0-.333-.143-.57-.429-.737l-5.97-3.473 1.95-1.118a.433.433 0 01.476 0l4.543 2.617c1.309.76 2.189 2.378 2.189 3.948 0 1.808-1.07 3.473-2.76 4.163zM7.802 12.703l-1.95-1.142c-.167-.095-.239-.238-.239-.428V5.899c0-2.545 1.95-4.472 4.591-4.472 1 0 1.927.333 2.712.928L8.23 5.067c-.285.166-.428.404-.428.737v6.898zM12 15.128l-2.795-1.57v-3.33L12 8.658l2.795 1.57v3.33L12 15.128zm1.796 7.23c-1 0-1.927-.332-2.712-.927l4.686-2.712c.285-.166.428-.404.428-.737v-6.898l1.974 1.142c.167.095.238.238.238.428v5.233c0 2.545-1.974 4.472-4.614 4.472zm-5.637-5.303l-4.544-2.617c-1.308-.761-2.188-2.378-2.188-3.948A4.482 4.482 0 014.21 6.327v5.423c0 .333.143.571.428.738l5.947 3.449-1.95 1.118a.432.432 0 01-.476 0zm-.262 3.9c-2.688 0-4.662-2.021-4.662-4.519 0-.19.024-.38.047-.57l4.686 2.71c.286.167.571.167.856 0l5.97-3.448v2.26c0 .19-.07.333-.237.428l-4.543 2.616c-.619.357-1.356.523-2.117.523zm5.899 2.83a5.947 5.947 0 005.827-4.756C22.287 18.339 24 15.84 24 13.296c0-1.665-.713-3.282-1.998-4.448.119-.5.19-.999.19-1.498 0-3.401-2.759-5.947-5.946-5.947-.642 0-1.26.095-1.88.31A5.962 5.962 0 0010.205 0a5.947 5.947 0 00-5.827 4.757C1.713 5.447 0 7.945 0 10.49c0 1.666.713 3.283 1.998 4.448-.119.5-.19 1-.19 1.499 0 3.401 2.759 5.946 5.946 5.946.642 0 1.26-.095 1.88-.309a5.96 5.96 0 004.162 1.713z"/>',
-  antigravity: (gid) => `<defs><linearGradient id="${gid}" x1="2" y1="22" x2="22" y2="2" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#34A853"/><stop offset="36%" stop-color="#FBBC05"/><stop offset="68%" stop-color="#EA4335"/><stop offset="100%" stop-color="#4285F4"/></linearGradient></defs><path fill="url(#${gid})" stroke="none" d="M21.751 22.607c1.34 1.005 3.35.335 1.508-1.508C17.73 15.74 18.904 1 12.037 1 5.17 1 6.342 15.74.815 21.1c-2.01 2.009.167 2.511 1.507 1.506 5.192-3.517 4.857-9.714 9.715-9.714 4.857 0 4.522 6.197 9.714 9.715z"/>`,
-};
-let svgUid = 0;
-const icon = (k, cls = '') => {
-  const s = h('span', `ic ${cls}`);
-  const body = typeof ICON[k] === 'function' ? ICON[k](`ev-ic-${++svgUid}`) : ICON[k];
-  s.innerHTML = `<svg viewBox="0 0 24 24">${body}</svg>`;
-  return s;
-};
-function button(cls, label, onClick, { ic, title, disabled } = {}) {
-  const b = h('button', cls);
-  if (ic) b.append(icon(ic));
-  if (label) b.append(h('span', '', label));
-  if (title) b.title = title;
-  if (disabled) b.disabled = true;
-  b.addEventListener('click', onClick);
-  return b;
-}
-
 const KIND_NAME = { graphic: 'Graphic', title: 'Title', 'lower-third': 'Lower third', broll: 'B-roll', screen: 'Screen recording', image: 'Image' };
 const STYLES = {
   raw: { name: 'Raw', blurb: 'Only clear mistakes cut, natural pauses. Little or nothing on top.', zooms: false, graphics: false, broll: false, screens: false },
@@ -149,6 +100,8 @@ function derive({ preview = false } = {}) {
   T = clamp(T, 0, Math.max(0, lay.duration - 0.001));
   if (!preview) syncEngine();
 }
+
+const goTo = (step) => document.querySelector(`#steps .step[data-step="${step}"]`)?.click();
 
 // ---------- loading ----------
 let lastAssetMtimes = '';
@@ -357,17 +310,27 @@ function renderEmpty() {
     p.append(card);
     return;
   }
+  if (S?.archived?.offloaded) {
+    card.append(h('span', 'ev-kicker', 'Step 3'), h('h2', '', 'This project is archived'),
+      h('p', '', `Its recordings and edit are in ${S.archived.destination}. Restore them to edit or export again.`));
+    const back = h('div', 'ev-row');
+    back.append(button('ev-btn', 'Go to Publish to restore', () => goTo('publish')));
+    card.append(back);
+    p.append(card);
+    return;
+  }
   card.append(h('span', 'ev-kicker', rem ? `Step 3 · Remote (${rem.host})` : 'Step 3'), h('h2', '', 'Edit & export'),
     h('p', '', rem
       ? `Connected to ${rem.host}, but this project has no takes on that Mac yet. Record takes on ${rem.host} or switch back to local editing.`
       : 'Record some takes first. Once they’re in, an editor cuts the pauses and bad takes, adds zooms, graphics, B-roll and screen recordings, grades the picture and levels the sound. You nudge what it made, then export.'));
   const row = h('div', 'ev-row');
   if (rem) {
-    row.append(button('ev-btn', 'Remote Edit settings', () => window.__desk?.openOverlay?.('sync')));
+    row.append(button('ev-btn', 'Remote Edit settings', () => window.__desk?.openOverlay?.('sync')),
+      button('ev-btn ghost', 'Show project files', () => showProjectFolder(projectId), { ic: 'folder' }));
   } else {
-    row.append(button('ev-btn', 'Go to Record', () => document.querySelector('#steps .step[data-step="record"]')?.click()),
+    row.append(button('ev-btn', 'Go to Record', () => goTo('record')),
       button('ev-btn ghost', 'Edit on another Mac…', () => window.__desk?.openOverlay?.('sync')),
-      button('ev-btn ghost', 'Show project folder', () => desk.revealProject(projectId), { ic: 'folder' }));
+      button('ev-btn ghost', 'Show project folder', () => showProjectFolder(projectId), { ic: 'folder' }));
   }
   card.append(row);
   p.append(card);
@@ -376,7 +339,7 @@ function renderEmpty() {
 // ---------- brief ----------
 function parseBrief(md) {
   const m = (md || '').match(/## Instructions\n([\s\S]*)$/);
-  return m ? m[1].trim() : '';
+  return m ? m[1].split(/\n+Attached media \(/)[0].trim() : '';
 }
 function composeBrief(b) {
   const st = STYLES[b.style];
@@ -446,17 +409,17 @@ function effortLabel(level, short = false) {
   if (!m) return level || '';
   return short ? m.short : m.label;
 }
-function editingAgent() {
-  const providers = S?.toolkit?.providers || [];
-  const sameProject = S?.session?.folder === S?.folder ? S?.session?.provider : null;
-  const preferred = store.get('editProvider:' + projectId, sameProject || S?.job?.provider || store.get('editProvider', null));
+function editingAgent(st = S, pid = projectId) {
+  const providers = st?.toolkit?.providers || [];
+  const sameProject = st?.session?.folder === st?.folder ? st?.session?.provider : null;
+  const preferred = store.get('editProvider:' + pid, sameProject || st?.job?.provider || store.get('editProvider', null));
   return providers.find((agent) => agent.id === preferred && agent.installed) || providers.find((agent) => agent.installed) || providers[0];
 }
-function editingModel(agent = editingAgent(), quick = false) {
+function editingModel(agent = editingAgent(), quick = false, st = S, pid = projectId) {
   if (!agent) return null;
   const list = providerModels(agent);
-  const saved = store.get(`editModel:${projectId}:${agent.id}`, store.get(`editModel:${agent.id}`, null));
-  const fromJob = S?.job?.provider === agent.id ? S?.job?.model : null;
+  const saved = store.get(`editModel:${pid}:${agent.id}`, store.get(`editModel:${agent.id}`, null));
+  const fromJob = st?.job?.provider === agent.id ? st?.job?.model : null;
   const want = canonicalModelId(agent.id, saved || fromJob || (quick ? agent.quickModel : agent.model) || list[0]?.id || null);
   return list.some((m) => m.id === want) ? want : (list[0]?.id || want);
 }
@@ -479,12 +442,19 @@ function clampEffort(want, allowed, fallback = 'high') {
   }
   return allowed.includes(fallback) ? fallback : (allowed[0] || 'high');
 }
-function editingEffort(agent = editingAgent(), modelId = editingModel(agent)) {
+/** The agent, model and effort picked for a project, for the other steps. Null when none is installed. */
+export function agentFor(st, pid) {
+  const agent = editingAgent(st, pid);
+  if (!agent?.installed) return null;
+  const model = editingModel(agent, false, st, pid);
+  return { id: agent.id, model, effort: editingEffort(agent, model, st, pid), name: modelDisplayName(agent.id, model) };
+}
+function editingEffort(agent = editingAgent(), modelId = editingModel(agent), st = S, pid = projectId) {
   if (!agent) return 'high';
   const entry = modelEntry(agent, modelId);
   const allowed = modelEfforts(agent, modelId);
-  const saved = store.get(`editEffort:${projectId}`, store.get('editEffort', null));
-  const fromJob = S?.job?.provider === agent.id ? S?.job?.effort : null;
+  const saved = store.get(`editEffort:${pid}`, store.get('editEffort', null));
+  const fromJob = st?.job?.provider === agent.id ? st?.job?.effort : null;
   return clampEffort(saved || fromJob, allowed, entry?.defaultEffort || 'high');
 }
 function syncAllPickers() {
@@ -731,7 +701,7 @@ function renderBrief() {
   const b = briefDraft;
   if (held(p)) return;
   p.innerHTML = '';
-  const card = h('div', 'ev-card wide');
+  const card = h('div', 'ev-card wide ev-drop');
   card.append(h('span', 'ev-kicker', `Step 3 · ${S.takes.length} take${S.takes.length === 1 ? '' : 's'}`), h('h2', '', hasClips() ? 'Edit again' : 'How should it be edited?'));
   const styles = h('div', 'ev-styles');
   for (const [k, st] of Object.entries(STYLES)) {
@@ -749,12 +719,10 @@ function renderBrief() {
     extras.append(t);
   }
   card.append(extras);
-  if (!S?.remote) {
-    const mediaRow=h('div','ev-row');
-    mediaRow.append(button('ev-btn ghost sm','Open project folder',()=>desk.revealProject(projectId),{ic:'folder'}),
-      h('span','ev-hint','Add B-roll and screen recordings here before starting. The editor will check them against the transcript.'));
-    card.append(mediaRow);
-  }
+  const mediaRow = h('div', 'ev-row');
+  mediaRow.append(button('ev-btn ghost sm', 'Open project folder', () => showProjectFolder(projectId), { ic: 'folder' }),
+    h('span', 'ev-hint', 'Add B-roll and screen recordings here before starting, or paste them below. The editor will check them against the transcript.'));
+  card.append(mediaRow);
   // Your own picks update the buttons in place (a rebuild waits while the text box has focus).
   function paint() {
     [...styles.children].forEach((c, i) => c.classList.toggle('on', Object.keys(STYLES)[i] === b.style));
@@ -765,7 +733,10 @@ function renderBrief() {
   ta.value = b.text;
   ta.rows = 4;
   ta.addEventListener('input', () => { b.text = ta.value; });
-  card.append(ta);
+  takePastes(ta, attach);
+  takeDrops(card, attach);
+  card.append(ta, briefAttached = h('div', 'ev-attached'));
+  renderAttached();
   const row = h('div', 'ev-row end');
   if (S.toolkit && !S.toolkit.ok) row.append(h('span', 'ev-warn', S.toolkit.error));
   else if (S.busyElsewhere) row.append(h('span', 'ev-warn', 'Another project is being edited right now.'));
@@ -781,7 +752,10 @@ function renderBrief() {
     store.set('editBrief', { style: b.style, zooms: b.zooms, graphics: b.graphics, broll: b.broll, screens: b.screens });
     go.disabled = true;
     const pid = projectId;
-    const r = await desk.edit.start(pid, composeBrief(b), false, editingModel(), false, editingAgent().id, editingEffort());
+    const files = attached();
+    const brief = composeBrief(b).trimEnd() + (files.length ? `\n\n${attachedBrief(files)}` : '') + '\n';
+    const r = await desk.edit.start(pid, brief, false, editingModel(), false, editingAgent().id, editingEffort());
+    if (r.ok) store.set(attachKey(pid), []);
     go.disabled = false;
     if (projectId !== pid) return;
     if (!r.ok) { toast(r.error, 'error'); return; }
@@ -871,7 +845,7 @@ function renderJob() {
     row.append(again);
     row.append(button('ev-btn ghost', 'Change the brief', () => { forceBrief = true; render(); }));
   }
-  if (!S?.remote) row.append(button('ev-btn ghost', 'Project folder', () => desk.revealProject(projectId), { ic: 'folder' }));
+  if (!S?.remote) row.append(button('ev-btn ghost', 'Project folder', () => showProjectFolder(projectId), { ic: 'folder' }));
   left.append(row);
   if (res) {
     const name = AGENT_NAMES[res.provider] || res.provider;
@@ -1018,6 +992,81 @@ function reviewRail() {
   return rail;
 }
 
+// Media pasted, dropped or picked for the next message. It's in the project's Media folder already (on the Mac
+// that has the project); the message only names it.
+const MEDIA_DIR = 'Media';
+const attachKey = (pid = projectId) => 'editAttach:' + pid;
+const attached = () => store.get(attachKey(), []);
+let attaching = null; // { pid, text } while files are being added
+/** Adds what was pasted, dropped or picked ('clipboard' | 'drop' | 'pick'). Returns the new files. */
+async function attach(from, data) {
+  if (attaching) { toast('Still adding the last files.', 'error'); return []; }
+  const pid = projectId;
+  attaching = { pid, text: 'Adding…' };
+  renderAttached();
+  let r;
+  try { r = await addFiles(pid, MEDIA_DIR, from, data); }
+  catch (e) { r = { files: [], error: e?.message || String(e) }; }
+  attaching = null;
+  if (r.files.length) {
+    store.set(attachKey(pid), [...store.get(attachKey(pid), []), ...r.files.map(({ rel, name, size }) => ({ rel, name, size }))]);
+    if (projectId === pid) { library = null; if (built && !sel && visible) renderSide(); }
+  }
+  if (r.error) toast(r.error, 'error');
+  if (projectId === pid) renderAttached();
+  return r.files;
+}
+desk.files?.onProgress?.((p) => {
+  if (!attaching || p.id !== attaching.pid) return;
+  attaching.text = `Sending ${p.name} · ${Math.round(100 * p.done / Math.max(1, p.total))}%`;
+  for (const line of el.view.querySelectorAll('.ev-attach.busy span')) line.textContent = attaching.text;
+});
+/** Pasted files go to `add`; pasted text goes in as text, as always. */
+function takePastes(input, add) {
+  input.addEventListener('paste', (e) => {
+    const data = e.clipboardData;
+    if (!hasFiles(data)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    // Some apps put a picture of the text next to the text. A copied file never comes with rich text.
+    const text = data.getData('text/html') && data.getData('text/plain');
+    if (text) { document.execCommand('insertText', false, text); return; }
+    add('clipboard', data);
+  });
+}
+function takeDrops(zone, add) {
+  let depth = 0;
+  const hover = (on) => zone.classList.toggle('dropping', on);
+  zone.addEventListener('dragenter', (e) => { if (hasFiles(e.dataTransfer)) { e.preventDefault(); depth++; hover(true); } });
+  zone.addEventListener('dragover', (e) => { if (hasFiles(e.dataTransfer)) { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; } });
+  zone.addEventListener('dragleave', () => { depth = Math.max(0, depth - 1); if (!depth) hover(false); });
+  zone.addEventListener('drop', (e) => { depth = 0; hover(false); if (hasFiles(e.dataTransfer)) { e.preventDefault(); add('drop', e.dataTransfer); } });
+}
+let briefAttached = null; // the same list under the first brief
+function renderAttached() {
+  const mine = attaching?.pid === projectId ? attaching : null;
+  for (const box of [E.attached, briefAttached]) {
+    if (!box) continue;
+    box.replaceChildren();
+    for (const f of attached()) {
+      const chip = h('div', 'ev-attach');
+      chip.title = f.rel;
+      chip.append(icon(FILE_ICON(f.name)), h('span', '', f.name), h('i', '', fileSize(f.size)),
+        button('ev-icon sm', '', () => { store.set(attachKey(), attached().filter((x) => x.rel !== f.rel)); renderAttached(); }, { ic: 'x', title: 'Leave out of this message (the file stays in the project)' }));
+      box.append(chip);
+    }
+    if (mine) {
+      const chip = h('div', 'ev-attach busy');
+      chip.append(h('span', '', mine.text), button('ev-icon sm', '', () => desk.files.stop(), { ic: 'x', title: 'Stop' }));
+      box.append(chip);
+    }
+  }
+  if (!E.message) return;
+  E.message.placeholder = attached().length ? 'What should the editor do with this?' : 'Ask for an edit or describe a change…';
+  updateSend();
+}
+const attachedBrief = (files) => `Attached media (already in the project folder, use it for this change):\n${files.map((f) => `- ${f.rel}`).join('\n')}`;
+
 function threadPanel() {
   const panel = h('aside', 'ev-chat');
   const scrollWrap = h('div', 'ev-history-wrap');
@@ -1047,7 +1096,10 @@ function threadPanel() {
 
   const form = h('div', 'ev-compose');
   E.pendingNotes = h('div', 'ev-pending');
+  E.attached = h('div', 'ev-attached');
   E.message = h('textarea');
+  takePastes(E.message, attach);
+  takeDrops(panel, attach);
   E.message.placeholder = 'Ask for an edit or describe a change…';
   E.message.setAttribute('aria-label', 'Message your editor');
   E.message.rows = 1;
@@ -1076,16 +1128,18 @@ function threadPanel() {
   E.stop.hidden = true;
   E.chatSend = button('ev-send-btn', '', () => sendRevision(), { ic: 'arrowUp', title: 'Send message and pinned notes (Enter). Shift+Enter for a new line.' });
   E.chatSend.setAttribute('aria-label', 'Send message');
-  right.append(E.pinMoment, E.stop, E.chatSend);
+  E.attach = button('ev-pin-trigger', '', () => attach('pick'), { ic: 'clip', title: 'Add media to the project and this message. You can also paste or drop it here.' });
+  E.attach.setAttribute('aria-label', 'Add media');
+  right.append(E.attach, E.pinMoment, E.stop, E.chatSend);
   actions.append(E.agentSlot, right);
-  form.append(E.pendingNotes, E.message, actions);
+  form.append(E.pendingNotes, E.attached, E.message, actions);
 
   panel.append(scrollWrap, E.statusBar, form);
   return panel;
 }
 function updateSend() {
   const running = locked();
-  const ready = !sending && !running && !S?.busyElsewhere && !!editingAgent()?.installed && (notes.length > 0 || !!E.message.value.trim());
+  const ready = !sending && !attaching && !running && !S?.busyElsewhere && !!editingAgent()?.installed && (notes.length > 0 || !!E.message.value.trim());
   E.chatSend.disabled = !ready;
   E.chatSend.hidden = running;
   E.chatSend.classList.toggle('ready', ready);
@@ -1220,12 +1274,25 @@ function renderMarkdown(text) {
   return frag;
 }
 
+function appendSentFiles(request, brief) {
+  const list = brief.match(/(?:^|\n)Attached media \([^\n]*\n((?:- .+(?:\n|$))+)/)?.[1];
+  if (!list) return;
+  const row = h('div', 'ev-attached');
+  for (const line of list.trim().split('\n')) {
+    const rel = line.slice(2), chip = h('div', 'ev-attach');
+    chip.title = rel;
+    chip.append(icon(FILE_ICON(rel)), h('span', '', rel.split('/').pop()));
+    row.append(chip);
+  }
+  request.append(row);
+}
 function appendTurn(job, animate = false) {
   const brief = (job.brief || '').split('\n---\nThe original brief:\n\n')[0];
   const request = h('div', `ev-request${animate ? ' in' : ''}`);
   if (brief.startsWith('**Revision**')) {
-    const general = brief.match(/\nMessage:\n([\s\S]*?)(?=\n\n(?:Notes on moments in the video|Current playhead:)|$)/)?.[1];
+    const general = brief.match(/\nMessage:\n([\s\S]*?)(?=\n\n(?:Attached media \(|Notes on moments in the video|Current playhead:)|$)/)?.[1];
     if (general) request.append(h('div', 'ev-req-text', general));
+    appendSentFiles(request, brief);
     for (const match of brief.matchAll(/^\d+\. At (\d+:\d+(?:\.\d+)?) \(([^@]+)@([\d.]+)(?:, around .*?)?\): (.*)$/gm)) {
       const [, stamp, src, t, text] = match;
       const row = h('div', 'ev-sent-pin');
@@ -1236,7 +1303,8 @@ function appendTurn(job, animate = false) {
     const instructions = parseBrief(brief);
     const style = brief.match(/Style: \*\*(.*?)\*\*/)?.[1];
     if (style) request.append(h('div', 'ev-req-tag', style[0].toUpperCase() + style.slice(1) + ' edit'));
-    if (instructions && instructions !== '(none)') request.append(h('div', 'ev-req-text', instructions));
+    if (instructions && instructions !== '(none)') request.append(h('div', 'ev-req-text', instructions.split('\n\nAttached media (')[0]));
+    appendSentFiles(request, brief);
   }
   for (const msg of job.steering || []) request.append(h('div', 'ev-req-text', msg));
   if (request.childElementCount) E.history.append(request);
@@ -1313,6 +1381,7 @@ function renderConversation() {
   if (changed) {
     E.message.value = store.get('editDraft:' + projectId, '');
     E.noteIn.value = '';
+    renderAttached();
   }
   const curAgent = editingAgent();
   const providerKey = JSON.stringify([projectId, S.toolkit?.providers, curAgent?.id, editingModel(curAgent), editingEffort(curAgent)]);
@@ -2449,7 +2518,7 @@ function renderNotesPop() {
 let notesPopKey = '';
 /** Sends every note as a revision to the same editing session. */
 async function sendRevision() {
-  if (sending || S?.busyElsewhere) return false;
+  if (sending || attaching || S?.busyElsewhere) return false;
   const message = review ? E.message.value.trim() : '';
   if (!notes.length && !message) return false;
   if (!editingAgent()?.installed) { toast('Select an installed editing agent first.', 'error'); return false; }
@@ -2461,6 +2530,7 @@ async function sendRevision() {
   if (projectId !== pid || sending || locked()) return false;
   if (saveError) { toast(`Not sent: your last change isn’t saved (${saveError})`, 'error'); return false; }
   const batch = notes.slice();
+  const files = review ? attached() : [];
   const lines = batch.map((n, i) => {
     const t = noteT(n), said = wordsAround(t), full = contextAround(t), active = overlaysAt(t);
     const sub = [];
@@ -2470,6 +2540,7 @@ async function sendRevision() {
   });
   const parts = ['**Revision** of the existing edit (keep everything else as it is, and keep my own cuts and the elements I made or changed by hand).'];
   if (message) parts.push(`Message:\n${message}`);
+  if (files.length) parts.push(attachedBrief(files));
   if (lines.length) parts.push(`Notes on moments in the video (time on the current cut, then the source moment, which stays right if cuts change):\n${lines.join('\n')}`);
   const phContext = [
     `Current playhead: ${tc(T)}${!review && sel ? `, selected: ${sel.type} ${sel.id}` : ''}.`,
@@ -2489,10 +2560,12 @@ async function sendRevision() {
     if (!r.ok) { if (projectId === pid) toast(r.error, 'error'); return false; }
     const remaining = store.get('editNotes:'+pid, []).filter(n => !batch.some(sent => sent.id === n.id));
     store.set('editNotes:'+pid,remaining);
+    store.set(attachKey(pid), store.get(attachKey(pid), []).filter((f) => !files.some((sent) => sent.rel === f.rel)));
     if (message && store.get('editDraft:'+pid,'').trim() === message) store.set('editDraft:'+pid,'');
     if (projectId !== pid) return true;
     if (message && E.message.value.trim() === message) E.message.value = '';
     notes = remaining;
+    renderAttached();
     E.notesPop.classList.remove('on');
     await load(r.state);
     toast('Sent. The editor is on it.');
@@ -3784,17 +3857,10 @@ function propControl(it, f, value) {
 }
 
 // ---------- export (a popover by the transport) ----------
-function projectArchive() {
-  const id = projectId;
-  return archivePanel(id, S.folder, { h, button, desk, toast, afterSave: async () => {
-    await saving;
-    if (id !== projectId || saveError || locked() || rendersPending()) throw Error('Wait for editing and saving to finish, then retry.');
-  } });
-}
 function toggleExport(on) {
   const v = on ?? !E.exportPop.classList.contains('on');
   E.exportPop.classList.toggle('on', v);
-  if (v) { renderExport(); projectArchive().load(); }
+  if (v) renderExport();
 }
 function renderExport() {
   if (!built) return;
@@ -3816,7 +3882,7 @@ function renderExport() {
     const msg = exportState.message || 'Exporting…';
     if (exportLive.line.textContent !== msg) exportLive.line.textContent = msg;
   }
-  const key = JSON.stringify([!!busy, codec, edit.captions || null, edit.width, edit.height, lay.duration, fps(), effStyle, styleInfo, locked(), rendersPending(), exportState?.error, (S.exports || []).slice(0, 4)]);
+  const key = JSON.stringify([!!busy, codec, edit.captions || null, edit.width, edit.height, lay.duration, fps(), effStyle, styleInfo, locked(), rendersPending(), exportState?.error, exportState?.file, (S.exports || []).slice(0, 4)]);
   if (key === exportKey || held(p)) return;
   exportKey = key;
   exportLive = null;
@@ -3849,13 +3915,15 @@ function renderExport() {
     p.append(button('ev-btn ghost sm', 'Stop', () => { exportState.cancelled = true; desk.edit.cancelRun('export', projectId); }, { ic: 'x' }));
   } else {
     const row = h('div', 'ev-row');
-    row.append(button('ev-btn primary', 'Export video', doExport, { ic: 'export', disabled: locked(), title: locked() ? 'The editor is working on the video' : '' }));
+    row.append(button(`ev-btn${exportState?.file ? '' : ' primary'}`, 'Export video', doExport, { ic: 'export', disabled: locked(), title: locked() ? 'The editor is working on the video' : '' }));
     p.append(row);
     if (rendersPending()) p.append(h('p', 'ev-hint', 'Some graphics are still rendering; the export waits for them.'));
     if (exportState?.error) p.append(h('p', 'ev-warn', exportState.error));
   }
-  const archive = projectArchive();
-  p.append(archive.node);
+  const next = h('div', 'ev-next');
+  next.append(button(`ev-btn sm${exportState?.file ? ' primary' : ''}`, 'Next: publish', () => goTo('publish'), { ic: 'arrowRight' }),
+    h('p', 'ev-hint', 'Titles and thumbnails to test, a description with timestamps, and the archive.'));
+  p.append(next);
   const xs = (S.exports || []).slice(0, 4);
   if (xs.length) {
     const list = h('div', 'ev-exports');
@@ -3884,7 +3952,6 @@ function renderExport() {
     }
     p.append(list);
   }
-  archive.attach(!!busy || locked() || rendersPending());
 }
 let exportKey = '', exportLive = null;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -3937,7 +4004,6 @@ async function doExport() {
   exportState = r.ok ? { done: true, file } : { done: true, error: (r.error || 'Export failed').split('\n').filter(Boolean).pop() };
   await refresh();
   if (r.ok) {
-    if (built && projectId === pid) projectArchive().load();
     if (S?.remote) {
       toast(`Exported on ${S.remote.host}. Click it in Recent to download to this Mac.`);
     } else {
@@ -4120,7 +4186,6 @@ desk.edit.onLog((ev) => {
 desk.edit.onRun((ev) => {
   if (!isMatchingEventSource(ev)) return;
   const { folder, tag, line } = ev;
-  if (tag?.startsWith('archive-')) return archiveProgress(folder, tag, line);
   if (!S || folder !== S.folder || tag !== 'export' || !exportState) return;
   try {
     const p = JSON.parse(line);

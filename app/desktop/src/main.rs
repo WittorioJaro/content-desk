@@ -15,6 +15,7 @@ mod harness;
 mod macos;
 mod mediacache;
 mod mediaserver;
+mod projectfiles;
 mod recorder;
 mod remote_edit;
 
@@ -872,6 +873,20 @@ impl remote_edit::RemoteEditBackend for RemoteBackend {
             Err(e) => json!({ "ok": false, "error": e }),
         }
     }
+    fn files(&self, id: &str, dir: &str) -> Value {
+        let r = self.resolve_folder(id).and_then(|f| {
+            self.core.edit.ensure_allowed(&f);
+            projectfiles::list(&f, dir)
+        });
+        r.unwrap_or_else(|e| json!({ "ok": false, "error": e }))
+    }
+    fn add_file(&self, id: &str, dir: &str, name: &str, src: &mut dyn std::io::Read, len: u64) -> Value {
+        let r = self.resolve_folder(id).and_then(|f| {
+            self.core.edit.ensure_allowed(&f);
+            projectfiles::add_stream(&f, dir, name, src, len)
+        });
+        r.unwrap_or_else(|e| json!({ "ok": false, "error": e }))
+    }
     fn cancel_run(&self, id: Option<&str>, tag: &str) -> bool {
         let folder = id.and_then(|pid| self.resolve_folder(pid).ok());
         if id.is_some() && folder.is_none() {
@@ -1068,6 +1083,115 @@ async fn edit_download_export(core: State<'_, C>, path: String) -> Result<Value,
         }
         Err(e) => Ok(json!({ "ok": false, "error": e })),
     }
+}
+
+// ---- Project files (projectfiles.rs): here, or on the Mac this one edits on -------------------------------
+
+/// What's in a folder of the project, with the address the window loads the files from.
+#[tauri::command]
+async fn files_list(core: State<'_, C>, id: String, dir: String) -> Result<Value, String> {
+    let core = core.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(client) = core.remote_client() {
+            let mut v = client.files(&id, &dir);
+            v["mediaBase"] = json!(core.edit.remote_media_base());
+            v["host"] = json!(client.host_label());
+            return v;
+        }
+        let r = edit_folder(&core, &id).and_then(|f| {
+            core.edit.ensure_allowed(&f);
+            projectfiles::list(&f, &dir)
+        });
+        match r {
+            Ok(mut v) => {
+                v["mediaBase"] = json!(core.edit.media_base());
+                v
+            }
+            Err(e) => json!({ "ok": false, "error": e }),
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// Set by `files_stop`, read by the upload that is running.
+static STOP_UPLOAD: AtomicBool = AtomicBool::new(false);
+
+/// Adds files to the project, one after another. One that fails doesn't stop the rest.
+fn add_files(core: &C, id: &str, dir: &str, files: &[(String, PathBuf)]) -> Value {
+    let client = core.remote_client();
+    let local = if client.is_none() { Some(edit_folder(core, id)) } else { None };
+    STOP_UPLOAD.store(false, Ordering::SeqCst);
+    let (mut added, mut errors) = (vec![], vec![]);
+    for (name, from) in files {
+        if STOP_UPLOAD.load(Ordering::SeqCst) {
+            break;
+        }
+        let r = match (&client, &local) {
+            (Some(c), _) => {
+                let total = std::fs::metadata(from).map(|m| m.len()).unwrap_or(0);
+                let last = std::cell::Cell::new(std::time::Instant::now());
+                c.add_file(id, dir, name, from, &|done| {
+                    if last.get().elapsed() > Duration::from_millis(200) {
+                        last.set(std::time::Instant::now());
+                        let _ = core.app.emit("files:progress", json!({ "id": id, "name": name, "done": done, "total": total }));
+                    }
+                    !STOP_UPLOAD.load(Ordering::SeqCst)
+                })
+            }
+            (None, Some(Ok(f))) => {
+                core.edit.ensure_allowed(f);
+                projectfiles::add_copy(f, dir, name, from).unwrap_or_else(|e| json!({ "ok": false, "error": e }))
+            }
+            (_, Some(Err(e))) => json!({ "ok": false, "error": e }),
+            _ => unreachable!("either remote or local"),
+        };
+        if r["ok"] == json!(true) {
+            added.push(r["file"].clone());
+        } else if !STOP_UPLOAD.load(Ordering::SeqCst) {
+            errors.push(r["error"].clone());
+        }
+    }
+    json!({ "ok": errors.is_empty(), "files": added, "error": errors.first(), "stopped": STOP_UPLOAD.load(Ordering::SeqCst) })
+}
+
+fn named(files: Vec<PathBuf>) -> Vec<(String, PathBuf)> {
+    files.into_iter().map(|p| (p.file_name().map(|n| macos::composed(&n.to_string_lossy())).unwrap_or_default(), p)).collect()
+}
+
+/// Adds the files the person just copied, dropped, or now picks. The paths come from the system, never from the
+/// page. No files (an image copied in a browser has no file): the page sends the bytes with `files_add_bytes`.
+#[tauri::command]
+async fn files_add(core: State<'_, C>, id: String, dir: String, from: String) -> Result<Value, String> {
+    let core = core.inner().clone();
+    let files = match from.as_str() {
+        "clipboard" | "drop" => {
+            let drag = from == "drop";
+            on_main(&core.app, move |_| macos::pasteboard_files(drag)).await.unwrap_or_default()
+        }
+        "pick" => on_main(&core.app, macos::pick_files).await.unwrap_or_default(),
+        _ => return Err("unknown source".into()),
+    };
+    tauri::async_runtime::spawn_blocking(move || add_files(&core, &id, &dir, &named(files))).await.map_err(|e| e.to_string())
+}
+
+/// Adds one file from its bytes.
+#[tauri::command]
+async fn files_add_bytes(core: State<'_, C>, request: Request<'_>) -> Result<Value, String> {
+    let header = |k: &str| {
+        let raw = request.headers().get(k).and_then(|v| v.to_str().ok()).unwrap_or("");
+        urlencoding::decode(raw).map(|s| s.into_owned()).unwrap_or_default()
+    };
+    let (id, dir, name) = (header("x-id"), header("x-dir"), header_name(&request, "Pasted file"));
+    let mut tmp = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
+    std::io::Write::write_all(&mut tmp, body_bytes(&request)?).map_err(|e| e.to_string())?;
+    let core = core.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || add_files(&core, &id, &dir, &[(name, tmp.path().to_path_buf())])).await.map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn files_stop() {
+    STOP_UPLOAD.store(true, Ordering::SeqCst);
 }
 
 #[tauri::command]
@@ -1364,6 +1488,7 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         &item("step-write", "Write", Some("CmdOrCtrl+Digit1"))?,
         &item("step-record", "Record", Some("CmdOrCtrl+Digit2"))?,
         &item("step-edit", "Edit & Export", Some("CmdOrCtrl+Digit3"))?,
+        &item("step-publish", "Publish", Some("CmdOrCtrl+Digit4"))?,
         &sep()?,
         &item("articles", "Projects", Some("CmdOrCtrl+O"))?,
         &item("prompts", "Sparks", Some("CmdOrCtrl+I"))?,
@@ -1543,6 +1668,7 @@ fn main() {
             rec_open, rec_close, rec_send, rec_snapshot, reveal_project, project_info,
             open_gallery, edit_open, edit_leave, edit_state, edit_save, edit_start, edit_resume, edit_cancel, edit_run, edit_run_cancel, edit_download_export,
             remote_edit_status, remote_edit_set_host, remote_edit_set_client, remote_edit_test,
+            files_list, files_add, files_add_bytes, files_stop,
             reveal_path, ui_log,
             harness::harness_report
         ])
