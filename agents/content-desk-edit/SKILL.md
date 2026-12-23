@@ -68,6 +68,8 @@ cdedit analyze          # transcripts (the Record step's, or Whisper) -> Edit/cu
 
 ## 3. cut: pauses and bad takes
 
+In standard edits, review the three seconds of words on either side of each marked 1–2.5 s pause. Keep it by default, especially for breaths, emphasis, lists, or a continuing sentence. Only when a thought clearly ends and delivery starts fresh with awkward dead air, add the following phrase number to `"tightenBefore": [128]` in the cut plan. This keeps both phrases and uses normal speech padding. For a repeated or abandoned take, compare the complete thoughts and drop only the superseded attempt. Shared opening words alone are weak evidence. Leave uncertain pauses alone.
+
 Read **all** of `Edit/cuts.md`. Pauses are handled for you by the pace. Your job is the bad takes. Write
 `Edit/cut-plan.json`:
 

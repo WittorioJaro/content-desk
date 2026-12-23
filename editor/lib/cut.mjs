@@ -44,6 +44,10 @@ function flagText(f, byLocal) {
   return FLAG_TEXT[f] || f;
 }
 
+function reviewablePause(p) {
+  return p.pauseBefore >= 1 && p.pauseBefore <= PACES.standard.maxPause;
+}
+
 export function cutsMarkdown(edit, analyses) {
   const all = numbered(edit, analyses);
   let md = `# Cuts: ${edit.title || ''}\n\n`;
@@ -59,7 +63,8 @@ export function cutsMarkdown(edit, analyses) {
     const ph = all.filter((p) => p.src === src);
     const local = new Map(ph.map((p) => [p.id, p.n]));
     md += `\n## ${src}: ${edit.sources[src].path} (${tc(edit.sources[src].duration, false)})\n`;
-    for (const p of ph) {
+    const words = ph.flatMap(p => p.words);
+    for (const [i, p] of ph.entries()) {
       const flags = p.flags.map((f) => flagText(f, (id) => local.get(id) ?? '?'));
       const si = flags.findIndex((f) => f.startsWith('✂'));
       if (si >= 0 && p.snapAt != null) {
@@ -72,6 +77,11 @@ export function cutsMarkdown(edit, analyses) {
         if (gi >= 0) flags[gi] = `⚠ ${p.gapSound.activeSeconds.toFixed(2)}s speech-level sound in pause (${tc(p.gapSound.from)}–${tc(p.gapSound.to)})`;
       }
       md += `\n**#${p.n}** \`${tc(p.start)}–${tc(p.end)}\`${p.pauseBefore >= 1 ? ` · pause ${p.pauseBefore.toFixed(1)}s` : ''}${flags.length ? ' · ' + flags.join(' · ') : ''}\n${p.text}\n`;
+      if (i && reviewablePause(p)) {
+        const end = ph[i - 1].end;
+        const window = (a, b) => words.filter(w => w.s < b && w.e > a).map(w => w.w).join(' ');
+        md += `> Review before #${p.n} (keep by default): ${window(end - 3, end)} ⟨${p.pauseBefore.toFixed(2)}s⟩ ${window(p.start, p.start + 3)}\n`;
+      }
     }
   }
   return md;
@@ -193,6 +203,12 @@ export function planToClips(edit, analyses, envelopes, plan, style) {
   const fps = edit.fps || 0;
   const all = numbered(edit, analyses);
   const drop = expandList(plan.drop, all.length);
+  const tighten = new Set(plan.tightenBefore || []);
+  for (const n of tighten) {
+    const p = all[n - 1];
+    if (!Number.isInteger(n) || !p || !reviewablePause(p) || all[n - 2]?.src !== p.src)
+      throw new UserError(`cut plan: tightenBefore needs a reviewed 1–2.5s pause before phrase #${n}`);
+  }
   for (const k of ['keep', 'remove', 'trim']) for (const n of Object.keys(plan[k] || {})) {
     if (!all.find((p) => p.n === Number(n))) throw new UserError(`cut plan: ${k} names phrase #${n}, which doesn't exist`);
     if (drop.has(Number(n))) throw new UserError(`cut plan: #${n} is in drop and in ${k}; pick one`);
@@ -221,7 +237,7 @@ export function planToClips(edit, analyses, envelopes, plan, style) {
   for (let i = 0; i < pieces.length; i++) {
     const k = pieces[i], g = groups[groups.length - 1], prev = pieces[i - 1];
     const touching = g && prev && prev.src === k.src && k.first === prev.last + 1;
-    if (touching && k.start - g.end <= pace.maxPause) {
+    if (touching && k.start - g.end <= pace.maxPause && !(prev.n !== k.n && tighten.has(k.n))) {
       g.end = Math.max(g.end, k.end); g.lastWord = k.lastWord;
       if (!g.phrases.includes(k.n)) g.phrases.push(k.n);
       g.text += ' ' + k.text; continue;
