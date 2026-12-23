@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { phrases } from '../lib/analyze.mjs';
-import { planToClips, snapsInClips, unresolvedSnaps } from '../lib/cut.mjs';
+import { cutsMarkdown, planToClips, snapsInClips, unresolvedSnaps } from '../lib/cut.mjs';
 
 /** Words spoken one after another (0.3 s each, `gap` between), and a 10 ms dB envelope that matches them. */
 function take(text, { gap = 0.05, pauses = {} } = {}) {
@@ -99,4 +99,15 @@ test('Standard keeps a flowing take through breaths and only splits long pauses,
     { A1: db }, { pace: 'tight', punchIns: true }, 'standard');
   assert.deepEqual(clips.map(c => c.text), ['one two three four five six', 'seven eight']);
   assert.ok(clips.every(c => !c.zoom));
+});
+
+test('reviewing a short pause preserves speech and only tightens the selected boundary', () => {
+  const { transcript, db, duration } = take('one two three four five six', { pauses: { 2: 1.4, 4: 1.4 } });
+  const edit = { sources: { A1: { duration } } };
+  const analyses = { A1: { phrases: phrases(transcript, db) } };
+  assert.match(cutsMarkdown(edit, analyses), /Review before #2 .*one two ⟨1.45s⟩ three four/);
+  const apply = tightenBefore => planToClips(edit, analyses, { A1: db }, { tightenBefore }, 'standard');
+  assert.equal(apply([]).length, 1);
+  assert.deepEqual(apply([2]).map(c => c.text), ['one two', 'three four five six']);
+  assert.throws(() => apply([1]), /tightenBefore/);
 });

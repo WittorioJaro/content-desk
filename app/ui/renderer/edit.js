@@ -6,6 +6,7 @@
 // zooms as transforms, so what you see is what exports) and a timeline where you move and resize overlays and
 // zooms and trim or drop A-roll clips. Everything goes through ../shared/timeline.mjs, the same code the toolkit
 // uses, and lands in Edit/edit.json.
+import { watchOverlay } from './overlay-recovery.mjs';
 import { archivePanel, archiveProgress } from './archive.js';
 import * as TL from '../shared/timeline.mjs';
 import * as HS from '../shared/house-style.mjs';
@@ -185,7 +186,8 @@ function updateRemoteBadge() {
   let cacheTip = '';
   if (remoteCache && remoteCache.folder && remoteCache.folder === S?.folder) {
     if (remoteCache.done) {
-      suffix = ' · Cached';
+      const missing = remoteCache.overlaysTotal - remoteCache.overlaysReady;
+      suffix = missing > 0 ? ` · ${missing} uncached overlays` : ' · Cached';
       cacheTip = ` (${fmtMb(remoteCache.cachedBytes)} cached on SSD; clears on disconnect/quit)`;
     } else if (remoteCache.active) {
       if (remoteCache.totalBytes > 0) {
@@ -1866,7 +1868,7 @@ function syncArollVisibility() {
   if (E.aroll.style.visibility !== want) E.aroll.style.visibility = want;
 }
 function dropPlayer(entry) {
-  clearTimeout(entry.retryTimer);
+  entry.recovery?.dispose();
   const v=entry.el;
   if (v.tagName === 'VIDEO') {
     v.pause(); v.removeAttribute('src'); v.load();
@@ -1892,27 +1894,24 @@ function buildOverlayEls() {
     const isImg = /\.(jpe?g|png|webp|heic)(\?|$)/i.test(f);
     const cls = o.layer === 'full' ? 'ov full-layer' : 'ov';
     const n = isImg ? h('img', cls) : h('video', cls);
-    const entry = { el: n, src, on: false, preseeked: null, playStart: 0, retries: 0, retryTimer: 0 };
+    const entry = { el: n, src, on: false, preseeked: null, playStart: 0, recovery: null };
     if (!isImg) {
       n.muted = !(o.volume > 0);
       n.playsInline = true;
       n.preload = 'none';
       n.addEventListener('loadedmetadata', () => { if (n._want != null) { n.currentTime = n._want; n._want = null; } });
-      const onReady = () => { if (ovEls.get(o.id)?.el === n) { entry.retries = 0; syncOverlays(false); } };
+      const onReady = () => { if (ovEls.get(o.id)?.el === n) { syncOverlays(false); } };
       n.addEventListener('loadeddata', onReady);
       n.addEventListener('canplay', onReady);
       n.addEventListener('seeked', onReady);
-      n.addEventListener('error', () => {
-        if (ovEls.get(o.id) !== entry || !n.hasAttribute('src') || entry.retries >= 2) return;
-        entry.retries++;
-        clearTimeout(entry.retryTimer);
-        entry.retryTimer = setTimeout(() => {
-          if (ovEls.get(o.id) !== entry || !n.hasAttribute('src')) return;
-          const want = n._want;
-          n.src = entry.src;
-          if (want != null) n._want = want;
-          n.load();
-        }, 400 * entry.retries);
+      entry.recovery = watchOverlay(n, {
+        current: () => ovEls.get(o.id) === entry,
+        remote: () => !!S?.remote,
+        source: src,
+        failed: () => {
+          if (entry.on && playing) pause();
+          toast(`Could not load ${o.label || o.id}. Reopen the edit to retry.`, 'error');
+        },
       });
     } else {
       n.addEventListener('load', () => { if (ovEls.get(o.id)?.el === n) syncOverlays(false); });
@@ -1950,7 +1949,7 @@ function syncOverlays(hard) {
     const { on: frameOn, syncT } = overlayOnAtFrame(o, curF, curFps);
     const on = frameOn && !live;
     const oR = TL.overlayFrameRange(o, curFps);
-    const inPreroll = !live && T >= oR.startT - 4.0 && T < oR.endT + 2.0;
+    const inPreroll = !live && T >= oR.startT - (S?.remote && o.kind === 'graphic' ? 9 : 4) && T < oR.endT + 2.0;
     if (r.el.tagName === 'VIDEO') {
       if (inPreroll) {
         if (!r.el.hasAttribute('src')) { r.el.preload = 'auto'; r.el.src = r.src; r.preseeked = null; }
@@ -1963,7 +1962,7 @@ function syncOverlays(hard) {
           r.el.style.zIndex = '';
         }
       } else if (r.el.hasAttribute('src')) {
-        r.el.pause(); r.el.removeAttribute('src'); r.el._want = null; r.el.load(); r.preseeked = null;
+        r.recovery?.reset(); r.el.pause(); r.el.removeAttribute('src'); r.el._want = null; r.el.load(); r.preseeked = null;
         r.el.classList.remove('preroll');
       }
     }
@@ -1993,6 +1992,7 @@ function syncOverlays(hard) {
   for (const { o, r, oR, on, syncT, inPreroll } of states) {
     const v = r.el;
     if (!on) {
+      r.waitSince = null;
       if (o.id === holdPrevId) {
         v.style.opacity = '1';
         v.style.zIndex = '2';
@@ -2038,9 +2038,21 @@ function syncOverlays(hard) {
         const targetRate = absDrift > 0.025 * Math.min(1, sp) ? clamp(baseRate * (1 + (drift / Math.max(0.25, sp)) * 1.6), baseRate * 0.9, baseRate * 1.12) : baseRate;
         if (Math.abs(v.playbackRate - targetRate) > 0.005) v.playbackRate = targetRate;
       }
+      // Don't let a short remote graphic pass entirely behind a stalled decoder.
+      if (S?.remote && o.kind === 'graphic' && playing && rate > 0 && v.readyState < 2) {
+        r.waitSince ??= performance.now();
+        if (performance.now() - r.waitSince > 500) {
+          pause();
+          toast(`Waiting for ${o.label || o.id}. Press play when it appears.`);
+        }
+      } else r.waitSince = null;
       if (playing && rate > 0 && v.paused) {
         r.playStart = performance.now();
-        v.play().catch(() => {});
+        v.play().catch(err => {
+          if (err.name === 'AbortError' || !playing || !r.on || ovEls.get(o.id) !== r || !S?.remote) return;
+          pause();
+          toast(`Could not play ${o.label || o.id} (${err.message})`, 'error');
+        });
       }
       if ((!playing || rate < 0) && !v.paused) { v.pause(); r.playStart = 0; }
       v.volume = o.sync ? 0 : clamp(o.volume || 0, 0, 1);
