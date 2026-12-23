@@ -1,6 +1,6 @@
 // Sequence with dimming (full frame): cards arrive one per beat (index number + icon + 2-4 words); the
 // previous card dims instead of leaving; at the end all light up together.
-// props: { items: [{ label: "my *homeserver*", icon: "server" }, ...], beats?: [seconds per item], recap?: true }
+// props: { items: [{ label: "my *server*", icon: "server" }, ...], beats?: [seconds per item], recap?: true }
 export const meta = { duration: 8, layer: 'full', label: 'list' };
 
 export default function render(ctx, t, api, p) {

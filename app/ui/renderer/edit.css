@@ -1,14 +1,14 @@
 /* Step 3, Edit & export: dark like Record (it's about the picture). Flat surfaces, hairlines, the app's ember. */
 
-body.step-edit:not(.home) {
+body.step-edit:not(.home), body.step-publish:not(.home) {
   --paper: #0B0B0C; --paper-2: #17171A; --ink: #F2F1EE; --ink-2: #A8A6A1; --ink-3: #66645F;
   --line: rgba(255,255,255,.07); --line-2: rgba(255,255,255,.13); --glass: rgba(22,22,24,.82);
   color-scheme: dark;
   background: var(--paper);
 }
-body.step-edit:not(.home) .step-pill { background: #232327; box-shadow: 0 2px 8px rgba(0,0,0,.5), 0 0 0 1px rgba(255,255,255,.1); }
+body.step-edit:not(.home) .step-pill, body.step-publish:not(.home) .step-pill { background: #232327; box-shadow: 0 2px 8px rgba(0,0,0,.5), 0 0 0 1px rgba(255,255,255,.1); }
 
-#edit-view {
+#edit-view, #publish-view {
   --e-bg: #0B0B0C; --e-1: #111113; --e-2: #18181B; --e-3: #232327; --e-4: #2E2E33;
   --e-line: rgba(255,255,255,.07); --e-line-2: rgba(255,255,255,.12);
   --e-t1: #F2F1EE; --e-t2: #A3A19C; --e-t3: #64625E;
@@ -19,12 +19,13 @@ body.step-edit:not(.home) .step-pill { background: #232327; box-shadow: 0 2px 8p
   display: none;
 }
 body.step-edit #edit-view { display: block; }
-body.booting #edit-view { opacity: 0; }
-:where(#edit-view) button { cursor: default; font: inherit; color: inherit; }
+body.step-publish #publish-view { display: grid; }
+body.booting #edit-view, body.booting #publish-view { opacity: 0; }
+:where(#edit-view, #publish-view) button { cursor: default; font: inherit; color: inherit; }
 #edit-view > div { display: none; }
 #edit-view > div.on { display: grid; }
-#edit-view .ic { display: inline-grid; place-items: center; width: 16px; height: 16px; flex: none; }
-#edit-view .ic svg { width: 100%; height: 100%; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+#edit-view .ic, #publish-view .ic, .files-sheet .ic { display: inline-grid; place-items: center; width: 16px; height: 16px; flex: none; }
+#edit-view .ic svg, #publish-view .ic svg, .files-sheet .ic svg { width: 100%; height: 100%; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 #edit-view .ev-play .ic svg, #edit-view .ic.fill svg { fill: currentColor; stroke: none; }
 
 /* ---------- shared bits ---------- */
@@ -748,14 +749,26 @@ body.step-edit:not(.home):has(.ev-editor.on) .ev-modes { display: flex; }
   .ev-map-legend { font-size: 10px; gap: 7px; }
 }
 
-.ev-archive { border-top: 1px solid var(--e-line-2); margin: 14px 0; padding-top: 10px; display: grid; gap: 7px; overflow-wrap: anywhere; }
-.ev-archive-head { display: flex; align-items: center; justify-content: space-between; }
-.ev-archive-head h5, .ev-archive .ev-hint { margin: 0; }
-.ev-archive-target { font: 12px/1.5 ui-monospace, monospace; color: var(--e-t2); }
-.ev-archive-path { width: 100%; padding: 8px; border-radius: 7px; background: var(--e-2); color: inherit; border: 1px solid var(--e-line-2); font: 12px ui-monospace, monospace; }
-.ev-archive .ev-export { font-size: 12px; background: var(--e-2); }
-.ev-archive .archive-send { justify-content: center; }
-.ev-export span[data-resolution]::before { content: attr(data-resolution); color: var(--e-t2); }
+.ev-next { border-top: 1px solid var(--e-line-2); margin: 14px 0; padding-top: 12px; }
+.ev-next .ev-hint { margin-top: 7px; }
+
+/* Media for the next message */
+.ev-attached { display: flex; flex-wrap: wrap; gap: 5px; }
+.ev-attached:empty { display: none; }
+.ev-compose .ev-attached { margin-bottom: 8px; max-height: 92px; overflow-y: auto; }
+.ev-card .ev-attached { margin: 8px 0 0; }
+.ev-attach { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; height: 26px; padding: 0 3px 0 8px; border-radius: 8px; background: rgba(255,255,255,.06); font-size: 12px; color: var(--e-t1); }
+.ev-attach span:not(.ic) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ev-attach i { font-style: normal; color: var(--e-t3); white-space: nowrap; }
+.ev-attach .ic { width: 14px !important; height: 14px !important; color: var(--e-t2); }
+.ev-attach .ev-icon { min-width: 20px; height: 20px; padding: 0; flex: none; }
+.ev-request .ev-attached { margin-top: 6px; }
+.ev-request .ev-attach { padding-right: 9px; }
+.ev-attach.busy { color: var(--e-amber); }
+.ev-chat { position: relative; }
+.ev-chat.dropping::after, .ev-drop.dropping::after { content: 'Drop to add to the project'; position: absolute; inset: 8px; z-index: 5; display: grid; place-items: center; border-radius: 14px;
+  border: 1.5px dashed var(--e-ember); background: rgba(17,17,19,.86); color: var(--e-t1); font-size: 14px; font-weight: 500; pointer-events: none; }
+.ev-drop { position: relative; }
 .ev-remote-pill { display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px; border-radius: 999px;
   border: 1px solid var(--e-line); background: var(--e-card); color: var(--e-t1); font-size: 12px; font-weight: 500;
   cursor: pointer; white-space: nowrap; transition: border-color .15s, background .15s; }

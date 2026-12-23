@@ -598,6 +598,11 @@ fn watch_key(edit_dir: &Path, path: &Path) -> Option<String> {
     }
 }
 
+/// Archive commands that read or move the project's media, so nothing else may be changing it.
+fn moves_media(args: &[String]) -> bool {
+    args.first().map(String::as_str) == Some("archive") && args.get(1).is_some_and(|a| matches!(a.as_str(), "send" | "offload" | "restore" | "posted"))
+}
+
 impl EditJobs {
     pub fn new(app: AppHandle, data_root: PathBuf) -> Arc<EditJobs> {
         let allowed = Arc::new(Mutex::new(Vec::new()));
@@ -633,6 +638,10 @@ impl EditJobs {
 
     pub fn allowed_roots(&self) -> Arc<Mutex<Vec<PathBuf>>> {
         self.allowed.clone()
+    }
+
+    pub fn media_base(&self) -> Option<String> {
+        self.media_http.as_ref().map(|s| s.base_url().to_string())
     }
 
     pub fn remote_media_base(&self) -> Option<String> {
@@ -756,9 +765,12 @@ impl EditJobs {
     /// Everything the Edit step shows for a project folder. Also starts following its Edit folder.
     pub fn open(self: &Arc<Self>, folder: &Path) -> Value {
         let edit = folder.join("Edit");
-        let _ = std::fs::create_dir_all(&edit);
+        // The media of an archived project is elsewhere: don't start an empty edit in its place.
+        if read_json(&folder.join(".desk-archive.json"))["offloaded"].is_null() {
+            let _ = std::fs::create_dir_all(&edit);
+        }
         self.ensure_allowed(folder);
-        self.watch(&edit);
+        self.ensure_watched(folder);
         self.state(folder)
     }
 
@@ -789,6 +801,7 @@ impl EditJobs {
             "running": self.running().as_deref() == Some(folder),
             "busyElsewhere": self.running().map_or(false, |f| f != folder),
             "exports": exports(folder),
+            "archived": read_json(&folder.join(".desk-archive.json")),
             "toolkit": self.toolkit(),
             "mediaBase": self.media_http.as_ref().map(|s| s.base_url()),
         })
@@ -945,6 +958,9 @@ impl EditJobs {
     }
 
     fn preflight(&self, folder: &Path) -> Result<(), String> {
+        if self.archiving(folder) {
+            return Err("This project’s files are being archived right now. Start the edit when that’s done.".into());
+        }
         if let Some(f) = self.running() {
             return Err(if f == folder { "An edit is already running for this project.".into() } else { "Another project is being edited right now. Wait for it or stop it first.".into() });
         }
@@ -1216,6 +1232,9 @@ impl EditJobs {
     /// Runs `cdedit <args>` for a project; stdout lines go to the window as `edit:run` { tag, line }.
     pub async fn run(self: &Arc<Self>, folder: &Path, args: Vec<String>, tag: String) -> Value {
         let run_key = (folder.to_path_buf(), tag.clone());
+        if moves_media(&args) && self.running().as_deref() == Some(folder) {
+            return json!({ "ok": false, "error": "The agent is still editing this project. Archive it when the edit is done." });
+        }
         if mlock(&self.runs).contains_key(&run_key) {
             return json!({ "ok": false, "error": "Already running" });
         }
@@ -1276,6 +1295,11 @@ impl EditJobs {
             }
             Err(e) => json!({ "ok": false, "error": e.to_string() }),
         }
+    }
+
+    /// An archive command is copying or moving this project's media right now.
+    pub fn archiving(&self, folder: &Path) -> bool {
+        mlock(&self.runs).keys().any(|(f, tag)| f == folder && tag == "archive")
     }
 
     pub fn cancel_run_for(&self, folder: Option<&Path>, tag: &str) -> bool {

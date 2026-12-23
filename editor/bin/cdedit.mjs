@@ -3,6 +3,7 @@
 // `cdedit help` lists the commands; the workflow is agents/content-desk-edit/SKILL.md.
 import fs from 'node:fs';
 import { archive } from '../lib/archive.mjs';
+import { getKit, saveKit, draftKit } from '../lib/publish.mjs';
 import path from 'node:path';
 import { loadMotionIndex, loadMotionUsage, planMotionSequence, materializeMotionGraphic, searchMotionLibrary } from '../lib/motion-library.mjs';
 import { galleryList, preview, publishDesign } from '../lib/gallery.mjs';
@@ -262,6 +263,7 @@ Look, check, export
   flat --clips JSON --fps N                         the cut as one preview file, for the app's player (cached per clip)
   strip [--force]                                   filmstrip + waveform of each source (the editor's A-roll track)
   render [--draft] [--from T --to T] [--codec hevc|h264|prores] [--out F]
+  publish get | save --data JSON | draft [--agent A]  titles, thumbnails, description and timestamps (Publish/)
   finish --summary "..."                            check + previews + hand over to the app
   settings [--brand-kit DIR] [--broll DIR]          per-Mac settings
   doctor                                            check the tools are installed`);
@@ -1140,6 +1142,15 @@ Look, check, export
   async archive() {
     const result = await archive(requireProject(projectDir()), sub, flags);
     if (result) console.log(JSON.stringify(result));
+  },
+
+  /** Titles, thumbnails, description and timestamps for the finished video. */
+  async publish() {
+    const P = requireProject(projectDir());
+    if (sub === 'save') saveKit(P, jsonFlag(flags.data, 'data') || {});
+    else if (sub === 'draft') await draftKit(P, { agent: flags.agent || process.env.CDEDIT_AGENT || 'claude', model: flags.model, effort: flags.effort, title: flags.title });
+    else if (sub !== 'get') throw new UserError('usage: cdedit publish get | save --data JSON | draft [--agent claude|codex|antigravity] [--model M]');
+    console.log(JSON.stringify(await getKit(P, { exports: sub === 'get' })));
   },
 
   async render() {

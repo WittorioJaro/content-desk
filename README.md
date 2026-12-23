@@ -1,10 +1,10 @@
 # Content Desk
 
-A content studio for one person, in three steps per **project**: **1 Write** (X article, YouTube script, covers), **2 Record** (your iPhone as the camera over USB, your mic on the Mac, synced and transcribed takes; see [Record](#2-record)) and **3 Edit & export** (an editing agent cuts and dresses the video, you nudge and export; see [Edit & export](#3-edit--export)). It opens on **Projects**, a page of everything you're working on. Every project has its own folder on the Mac (`~/Movies/Content Desk/<title>/`) holding its drafts as Markdown, its images and its recordings.
+A content studio for one person, in four steps per **project**: **1 Write** (X article, YouTube script, covers), **2 Record** (your iPhone as the camera over USB, your mic on the Mac, synced and transcribed takes; see [Record](#2-record)) and **3 Edit & export** (an editing agent cuts and dresses the video, you nudge and export; see [Edit & export](#3-edit--export)) and **4 Publish** (titles and thumbnails to test, a description with timestamps, and the archive; see [Publish](#4-publish)). It opens on **Projects**, a page of everything you're working on. Every project has its own folder on the Mac (`~/Movies/Content Desk/<title>/`) holding its drafts as Markdown, its images and its recordings.
 
 **Step 1, Write.** A quiet workspace with a large empty page, a daily goal, a streak that keeps you going, a Sparks panel of things to write about, and offline 5:2 cover art. Built with Rust on the system WebKit view ([Tauri](https://tauri.app)): a 15 MB app that idles at 0% CPU. Everything stays on your own Macs; the optional sync goes only to your own server over Tailscale.
 
-- **The page**: title and body in a big serif on an empty canvas. Start typing and everything else fades away; move the mouse to bring it back. Autosaved as you type. You write all article text: the app never generates or suggests any.
+- **The page**: title and body in a big serif on an empty canvas. Start typing and everything else fades away; move the mouse to bring it back. Autosaved as you type. You write all article text: the app never generates or suggests any. (The YouTube description can be drafted for you, when you ask, in [Publish](#4-publish).)
   - **Headings, subheadings, dividers, images**: the **+** beside the line you're on, the **Format** menu (⌥⌘1 heading, ⌥⌘2 subheading, ⌥⌘0 body text, ⌥⌘− divider, ⌥⌘I image), or Markdown-style: type `#` or `##` and a space, or `---` and Return. Paste or drop images anywhere in the text; hover one to copy or remove it, or drag it out. Pasting from Google Docs, Notion and the like keeps headings, dividers, paragraphs and embedded images, and drops fonts and colors. ⌘Z undoes all of it.
 - **Copy** (the copy button top right, or **⇧⌘C**): one click copies the whole piece, formatted, ready to paste into X's article editor (or Google Docs, Notion…): headings, subheadings, dividers, paragraphs and the images themselves, without the blank lines between paragraphs. A small tray then offers **Copy title** and **Copy cover** (or drag the cover from the tray), since X takes those in their own fields. In YouTube mode it copies the description as plain text.
 - **Momentum**: a thin ember line along the top fills toward today's goal. The chip bottom right shows today's words and your streak. Crossing the goal sets off the celebration: a ring draws itself, the streak number rolls up, embers burst and fly home to the streak flame. Milestones (3, 7, 14, 30, 50, 100, 365 days…) get a gold version. **⌘J** opens Momentum: a live flame that grows with your streak, today's ring, goal stepper, best streak, and a 20-week heat map where your current streak shimmers. Only *new* words count, so deleting text never lowers a day.
@@ -16,7 +16,7 @@ A content studio for one person, in three steps per **project**: **1 Write** (X 
 - **Covers** (**⌘K**): every cover is exactly **5:2** and has no text. Pick one with **Use as cover** and it sits at the top of the piece, above the title. To use it, there's no export step: hover the cover and click **Copy** (⌥⌘C) to put the full-size image on the clipboard, or just **drag it** into X's upload box. The same works on every card in the Covers panel and on the thumbnails in Your writing. Dragging hands over a file rendered into a temporary folder, so nothing piles up on your Desktop. **Save as PNG…** in the full-size view still saves 3000×1200 if you want a file.
   - **Suggested by Codex**: once a piece has a title and about 60 words, and you pause writing, the app asks your own Codex CLI to paint three cover images for it with Codex's built-in image generation (no API key needed), in the background. The three run in parallel, one per art direction (bold geometric, atmospheric scene, symbolic object), and each appears as soon as it's done, usually within 30–40 s. When they're ready, a small notice slides down from the top; click it to see them. It suggests again when the title changes or the piece grows by ~200 words, and **Suggest again** does it on demand. Turn it off with the switch at the bottom of the Covers panel.
   - **Drawn from your words**: six offline styles (Bloom, Horizon, Orbit, Rhythm, Mosaic, Waves) built from the piece's keywords and sentence rhythm. **Shuffle** gives new compositions from the same words.
-- **Projects** (the page it opens on; **⌘O** or the house icon): your open projects, newest first, as cards with their covers, word count and an estimated video length (~150 spoken words a minute, from the YouTube script if there is one). Search, and filter by **All / Articles / Videos**. Hover a card for **Mark posted**: a posted project **settles** under a collapsed **Settled** group at the bottom (**Not posted** brings it back). **Select** picks several to mark posted or delete (their folders stay on disk). Clicking a card opens the project in the step you last used. **⌘N** starts a new project; **⌘1 / ⌘2 / ⌘3** switch steps.
+- **Projects** (the page it opens on; **⌘O** or the house icon): your open projects, newest first, as cards with their covers, word count and an estimated video length (~150 spoken words a minute, from the YouTube script if there is one). Search, and filter by **All / Articles / Videos**. Hover a card for **Mark posted**: a posted project **settles** under a collapsed **Settled** group at the bottom (**Not posted** brings it back). **Select** picks several to mark posted or delete (their folders stay on disk). Clicking a card opens the project in the step you last used. **⌘N** starts a new project; **⌘1 / ⌘2 / ⌘3 / ⌘4** switch steps.
 
 ## 2. Record
 
@@ -45,6 +45,8 @@ The editing is done by an agent, and the editor is small, for nudges. In the Edi
 
 **Review** opens with a video preview and the project conversation. Press **M** to pin notes, then send them together. Jump to clips, graphics, B-roll and zooms in the compact timeline. Browse animations in **Motion Gallery** and add them at the playhead.
 
+**Paste media into the chat** (or drop it, or use the paper clip): images, screenshots and videos go to the project's `Media/` folder and are attached to your message. Files copied in Finder are cloned, so a large video takes no time and no extra space. While you edit on another Mac they are sent there.
+
 Switch to **Timeline** for manual control. Drag a title, graphic or B-roll to move it (it snaps to words, cuts and other items; ⌥ turns snapping off), drag its edges to change its length, trim or drop A-roll clips, adjust zooms, ⌘Z to undo. Graphics re-render for their new length by themselves. **Send** resumes a matching agent session when available ("no B-roll in the intro"); **New edit…** starts over (the old timeline goes to `Edit/history/`). **Export video** renders the final file (HEVC 10-bit by default, H.264 or ProRes) into the project's `Exports/` folder.
 
 Everything lives in the project folder's `Edit/`: `edit.json` is the timeline (sources, kept clips, overlays and zooms anchored to moments in the takes, so they stay on their words when cuts change), next to the brief, the agent's job and log, transcripts, graphics, screen recordings, proxies and LUTs.
@@ -55,21 +57,28 @@ Full-frame overlays (B-roll, graphics, screen recordings) never leave a few fram
 
 The toolkit is `editor/` (Node: `cdedit help`), the timeline model `app/ui/shared/timeline.mjs` (shared by the toolkit and the window), the job runner `app/desktop/src/editjob.rs`. Needs on the Mac that edits: one signed-in [editing agent](app/README.md#video-editing-agents), Node 22+, Homebrew's `ffmpeg`, `mlx-whisper` (only for takes without a Record-step transcript), `uv` (fonts) and Google Chrome (screen recordings). `cdedit doctor` checks them; `cdedit settings` sets an optional custom brand kit and B-roll library. The default kit includes Rubik and Fira Mono under their respective SIL Open Font Licenses.
 
+### Project files while editing on another Mac
+
+With **Remote Edit** on, the folder button (⇧⌘F) shows the project folder of the Mac you edit on. Browse and preview files, drop or paste new ones into the open folder, and save one to this Mac's Downloads. Nothing is mirrored. The other Mac needs Content Desk 0.3 or later.
+
+## 4. Publish
+
+What goes with the video, kept in the project's `Publish/` folder on the Mac that has the project (`publish.json` and the thumbnails):
+
+- **Titles and thumbnails**: up to three of each, for YouTube's own A/B test. Paste, drop or choose thumbnails. The preview shows any title with any thumbnail. A thumbnail under 1280×720 is flagged, because YouTube then shows all of them at 480p during the test.
+- **Description & timestamps**: **Write it for me** gives the transcript of the cut to the agent and model selected in Edit, which writes a short description and the timestamps. The agent gets no tools and no access to your files. Edit both as you like. Timestamps are tied to moments in the takes, so they move when you change the cut.
+- **Post it**: get the video file, open YouTube Studio, copy each field. Content Desk doesn't upload. Google locks videos sent by an unaudited API app to private, and tests can only be started in Studio.
+
 ### Project archive
 
-Open **Edit → Export → Project archive → Set up**. **Find servers** lists Bonjour SSH and SMB
-services, SSH aliases and mounted volumes. Select an SSH host and complete the destination, for example
-`host:~/backups/videos`. For SMB, connect in Finder, then select the mounted share or type a path such
-as `/Volumes/Video/Archives`. Choose an existing folder. **Save path** stores the setting on this Mac.
+Under **Publish → Archive**, choose a folder on your own server or a connected drive. Nothing is set up to begin with, and the address stays on this Mac (`archive.json` in the data folder). **Find servers** lists SSH and SMB servers on the network, SSH aliases and mounted volumes. For SSH, complete the folder, for example `my-server:~/backups/videos`. For SMB, connect in Finder, then select the mounted share.
 
-After a full export at the timeline resolution, **Send project to archive** copies the project folder
-including recordings, timelines, graphics and exports. Temporary work and Finder metadata are skipped.
-Files referenced outside the project folder are outside the snapshot. Symbolic links stop the transfer.
-The receiver verifies SHA-256 hashes before publishing a folder containing `Project/` and `SHA256.json`.
-Local files stay intact. Keep the project unchanged during transfer. An unchanged snapshot cannot overwrite
-a previous one. Archiving uses Python 3 on the Mac and, for SSH, a trusted host with Python 3 and
-noninteractive key access. Run `bash app/bench/archive.sh` after building to exercise the signed app on a
-disposable fixture.
+- **Archive now** (after a full export) copies the project folder: recordings, timeline, graphics and exports. The receiver checks SHA-256 hashes before publishing a folder with `Project/` and `SHA256.json`. Local files stay. Temporary work and Finder metadata are skipped, symbolic links stop the transfer, and files outside the project folder are not included.
+- **Free up space…** compares every local file with the archive again, then moves the recordings, the edit and the exports to the Trash. The script, images and `Publish/` stay. Space is free once you empty the Trash. Any difference stops it and leaves everything in place.
+- **Restore** copies the archive back, checks it, and never overwrites a file.
+- **When I mark a video as posted**: do nothing (the default), archive it, or archive it and free up space.
+
+Archiving needs Python 3 on the Mac and, for SSH, a trusted host with Python 3 and key access. After `cargo build` in `app/`, `bash app/bench/publish.sh local` (or `remote`) runs all of this in the real app on a disposable project.
 
 ### Storage and recovery
 
