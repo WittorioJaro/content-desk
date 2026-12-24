@@ -11,6 +11,8 @@ mode="${1:-local}"
 # The development build keeps its window storage apart from the installed app's.
 app="${CONTENT_DESK_APP:-$PWD/app/target/debug/content-desk}"
 [ -n "${CONTENT_DESK_APP:-}" ] || export CONTENT_DESK_EDITOR="$PWD/editor" # a packaged app brings its own
+# Behind a locked screen every window counts as hidden, and WebKit would stop the page's timers.
+export WD_WK_FEATURES="${WD_WK_FEATURES:-HiddenPageDOMTimerThrottlingEnabled=0,HiddenPageDOMTimerThrottlingAutoIncreases=0,PageVisibilityBasedProcessSuppressionEnabled=0,HiddenPageCSSAnimationSuspensionEnabled=0}"
 out="$PWD/build/publish-check/$mode"
 rm -rf "$out"; mkdir -p "$out"
 work=$(mktemp -d "${TMPDIR:-/tmp}/desk-publish-XXXXXX")
@@ -20,7 +22,7 @@ clean() {
   # The archive test really uses the Trash. Take out only what it put there.
   { grep -o '"trashed":"[^"]*"' "$out/result.jsonl" 2>/dev/null || true; } | cut -d'"' -f4 | while read -r name; do
     item="$HOME/.Trash/$name"
-    [ -f "$item/Recordings/fixture-$$" ] && rm -rf "$item"
+    if [ -f "$item/Recordings/fixture-$$" ]; then rm -rf "$item"; else echo "Left in the Trash under another name: $name" >&2; fi
   done
   rm -rf "$work"
 }
