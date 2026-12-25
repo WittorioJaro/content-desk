@@ -5,6 +5,8 @@ cd "$(dirname "$0")/../.."
 src=${1:-"$PWD/recorder/build/usb-long/projects/USB Monitor Test"}
 bundle="$PWD/app/target/bundle/Content Desk.app"
 codesign --verify --deep --strict "$bundle"
+# Automated: the app opens nothing in Finder or the browser (app/desktop/src/opener.rs).
+export WD_E2E=1
 mkdir -p recorder/build
 run=$(mktemp -d "$PWD/recorder/build/replay-edit-XXXXXX")
 # Keep small reports and screenshots only, including after a failed assertion.
@@ -20,6 +22,7 @@ run_ui() {
   cat "$root/ui.json"
   echo
 }
+app/bench/finder-windows.sh > "$run/finder-before"
 run_ui cut "$PWD/app/bench/edit-one-frame.js"
 python3 - "$run/cut" <<'PY'
 import sys,pathlib,json
@@ -44,3 +47,4 @@ PY
 python3 recorder/Tests/verify-camera.py "$video" --duration 18
 ffmpeg -nostdin -v error -xerror -i "$video" -map 0:a:0 -f null -
 echo 'PASS: audio decoded'
+app/bench/finder-windows.sh --since "$run/finder-before"

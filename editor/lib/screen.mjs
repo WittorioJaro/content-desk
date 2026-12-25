@@ -14,7 +14,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { createCanvas } from '@napi-rs/canvas';
 import { EDITOR_ROOT, dataRoot } from './config.mjs';
-import { FFMPEG, must, run, readJSON, writeJSON, hashKey, which, round3, UserError } from './util.mjs';
+import { FFMPEG, must, openWith, run, readJSON, writeJSON, hashKey, which, round3, UserError } from './util.mjs';
 import { probe } from './media.mjs';
 
 const SCREENREC_SRC = path.join(EDITOR_ROOT, 'native', 'screenrec.swift');
@@ -798,7 +798,7 @@ export async function recordNative(dir, { app, windowId, display, seconds = 8, f
 
   if (bin) {
     if (app) {
-      await run('/usr/bin/open', ['-a', app]);
+      await openWith(['-a', app]);
       await new Promise((r) => setTimeout(r, 700));
     }
     const args = ['--out', raw, '--fps', String(fps)];
@@ -859,7 +859,7 @@ export async function recordNative(dir, { app, windowId, display, seconds = 8, f
 
   // Fallback when swiftc isn't installed.
   if (!app) throw new UserError('screen native needs --app <name> (or install Xcode Command Line Tools for ScreenCaptureKit)');
-  await run('/usr/bin/open', ['-a', app]);
+  await openWith(['-a', app]);
   await new Promise((r) => setTimeout(r, 1500));
   const b = await run('/usr/bin/osascript', ['-e', `tell application "System Events" to tell (first process whose name is "${app}") to get {position, size} of front window`]);
   const nums = b.stdout.match(/-?\d+/g)?.map(Number);

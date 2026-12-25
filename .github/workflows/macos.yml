@@ -31,10 +31,17 @@ jobs:
           make test-storage
           node --test app/bench/*.test.mjs
           swift run ContentDeskChecks
-      - name: Build and verify
-        run: |
-          make app
-          app/scripts/release.sh package
+      - name: Build
+        run: make app
+      # Its own step, so the key is never in the environment of a build script. Without the secret a release
+      # stops at packaging: an ad-hoc signature would make macOS ask for every permission again.
+      - name: Sign the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          CONTENT_DESK_SIGN_P12: ${{ secrets.CONTENT_DESK_SIGN_P12 }}
+        run: app/scripts/sign.sh "app/target/bundle/Content Desk.app"
+      - name: Verify and package
+        run: app/scripts/release.sh package
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: Content-Desk-arm64

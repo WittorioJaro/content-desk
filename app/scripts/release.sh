@@ -17,6 +17,19 @@ case "${1:-}" in
     test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$bundle/Contents/Info.plist")" = "$version"
     grep -Fxq "version = \"$version\"" app/Cargo.toml
     codesign --verify --deep --strict "$bundle"
+    # An Apple Development certificate holds its owner's email address.
+    for code in "$bundle" "$bundle"/Contents/MacOS/* "$bundle"/Contents/Resources/editor/node_modules/@napi-rs/canvas-darwin-*/*.node; do
+      signer="$(codesign -dvv "$code" 2>&1 | sed -n 's/^Authority=//p' | head -1)"
+      case "$signer" in
+        'Content Desk Signing') ;;
+        '') # Ad-hoc: fine for trying a build, but every update would reset the macOS permissions.
+          if [[ "${GITHUB_REF_TYPE:-}" == tag ]]; then
+            echo 'A release must be signed with the lasting certificate. Set the secret CONTENT_DESK_SIGN_P12 (app/scripts/signing-identity.sh --github).' >&2
+            exit 1
+          fi ;;
+        *) echo 'Signed with a personal identity. Not packaging it.' >&2; exit 1 ;;
+      esac
+    done
     # Settings belong to a person's Mac, never to a release (archive destination, paired Macs, tokens, data folder).
     if find "$bundle" -path '*/node_modules' -prune -o \( -name archive.json -o -name .desk-archive.json -o -name remote-edit.json -o -name sync.json \
         -o -name projects.json -o -name editor.json -o -name bridge.json -o -name '.env' \) -print | grep . \

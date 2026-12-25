@@ -1,8 +1,7 @@
 #!/bin/bash
 # Builds "Content Desk.app" (release, arm64) into app/target/bundle/: the Rust app, its agent CLI and the
 # recorder helper (Swift, recorder/; needs Xcode's command-line tools and macOS 26 for the Record step).
-# Signed with your "Apple Development" identity when there is one (so macOS remembers the microphone
-# permission across rebuilds), ad-hoc otherwise. Not notarized.
+# Signed by sign.sh (with a lasting certificate, macOS remembers permissions across updates). Not notarized.
 #
 #   app/scripts/bundle.sh [--home <data folder>]
 #
@@ -69,23 +68,5 @@ cat > "$app/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
-identity="$(security find-identity -v -p codesigning 2>/dev/null | grep -m1 -o '"Apple Development[^"]*"' | tr -d '"' || true)"
-[ -n "$identity" ] || identity="-"
-# Inside out: helpers first, then the app. Over SSH the login keychain is locked and signing with your identity
-# fails; then it's signed ad-hoc (macOS asks for the microphone again after each such rebuild).
-sign() {
-  for native in "$resources"/editor/node_modules/@napi-rs/canvas-darwin-*/*.node; do
-    codesign --force --sign "$1" "$native" >/dev/null 2>&1 || return 1
-  done
-  for bin in content-desk-recorder content-desk-cli; do
-    codesign --force --sign "$1" --identifier "local.contentdesk.${bin#content-desk-}" "$app/Contents/MacOS/$bin" >/dev/null 2>&1 || return 1
-  done
-  codesign --force --sign "$1" "$app" >/dev/null 2>&1
-}
-if ! sign "$identity"; then
-  [ "$identity" != "-" ] && echo "Couldn't sign with \"$identity\" (keychain locked?): signing ad-hoc" >&2
-  identity="-"
-  sign - || { echo "codesign failed" >&2; exit 1; }
-fi
-echo "signed: $identity"
+scripts/sign.sh "$app"
 echo "$PWD/$app ($(du -sh "$app" | cut -f1))"

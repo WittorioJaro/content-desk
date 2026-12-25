@@ -64,7 +64,7 @@ bench:
 shots:
 	cd app && cargo build --release -p content-desk-app
 	rm -rf /tmp/wd-shots-home && node app/bench/seed.js /tmp/wd-shots-home
-	CONTENT_DESK_HOME=/tmp/wd-shots-home WD_SHOTS=/tmp/wd-shots app/target/release/content-desk
+	WD_E2E=1 CONTENT_DESK_HOME=/tmp/wd-shots-home WD_SHOTS=/tmp/wd-shots app/target/release/content-desk
 
 clean:
 	rm -rf .build app/target
