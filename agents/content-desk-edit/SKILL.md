@@ -54,8 +54,23 @@ order intended. Work out the **style** from the brief:
 | Style | Cuts | Zooms | Graphics, titles | B-roll | Screen recordings |
 | --- | --- | --- | --- | --- | --- |
 | **raw** ("less edited", "keep it natural") | pace `natural`, only clear mistakes | none or 1-2 | none (maybe one lower third) | none | none |
-| **standard** (default) | pace `standard`, keep continuous speech and pauses up to 2.5 s | optional emphasis only, at least 45 s apart, no automatic punches | one every 45-90 s where a picture beats words | where it fits, 2-5 s each | when a website or product is shown or named |
+| **standard** (default) | pace `standard`, keep continuous speech and pauses up to 2.5 s | 3-4 slow pushes per ~8 min, no punch-ins | a visual event every 12-18 s (see below) | where it fits, 2-5 s each, `--speed auto` | when a website or product is shown or named |
 | **full** ("heavily edited", "lots of visuals") | pace `tight` | every 15-30 s | every 20-40 s | generous | yes |
+
+**The standard bar** (what a default edit should feel like):
+- **Cadence:** a visual event (graphic, B-roll, screen, logo) every **12-18 s** on average, and never more than
+  **25-30 s** of bare talking head. Roughly **35% of the runtime full-frame** plus **20% transparent `"over"`
+  graphics** floating beside the speaker, clear of the face.
+- **Graphics:** mix floating `"over"` HTML/GSAP scenes (spec cards, logo pills, chat bubbles, progress and cost
+  visuals, toggles, partition bars) with full-frame dark-canvas concept scenes. Look in Motion Gallery and the
+  built-in HTML templates first; write a custom scene only when none shows the idea.
+- **Hook:** keep the face for the opening beat, unless the opening line explicitly refers to something you can
+  show (a quoted comment, a concrete screenshot, the key visual): then show it within the first 2-5 s.
+- **Zooms:** **3-4 subtle slow pushes per ~8 min**, `--to 1.07` or `1.08`, each ending on a cut. No automatic
+  jump-cut punch-ins.
+- **B-roll:** 60 fps clips play at `--speed auto` (0.5x native slow-mo) by default.
+
+These are targets for the whole video, not quotas: every visual still has to explain the words under it.
 
 "No B-roll" / "no animations" / "no zooms" in the brief turn that column off completely. "No screen recordings" means
 none that you record; the person's own recordings in the folder are still used unless the brief says otherwise.
@@ -131,17 +146,18 @@ Then read `cdedit script` and write `Edit/plan.md`: one line per beat you'll tre
 words, and what goes there (zoom, graphic and its template, B-roll and the query, screen recording and the
 URL, title, lower third), plus why. Guidelines:
 
-- **The first ~8 s is the hook: keep the face.** No full-frame cover there, at most a punch-in.
-- Full-frame overlays (graphics, B-roll, screens) cover at most ~30% of the runtime (standard). Come back to the face often.
-- Spread treatments out. Two full-frame inserts need at least ~6 s of face between them.
+- **Hook and coverage:** follow the standard bar in §1. Add up the plan before building it: average gap between
+  visuals, longest bare stretch, full-frame and `"over"` share.
+- Spread treatments out: alternate full-frame with `"over"`, and give the face ~6 s between two full-frame inserts
+  unless they run back to back as one sequence.
 - **Graphics** where a picture explains better than the face: numbers ("70 views", "three months", "€9"),
   systems and how things connect, lists of steps or tools, before/after, comparisons, chapter changes in videos
   over ~6 min. Not for things that are just said.
 - **Titles and lower thirds** are text, so use them sparingly: a lower third for the speaker's name once (if they
   introduce themselves) or a verified app icon with its name on first mention; a title for a key line at most every few
   minutes. Never captions of what's being said, unless the person asked for them (see "Captions" in §5).
-- **Zooms**: `push` (slow, 2-4 s) into an important sentence or a punchline; `punch` (fast in, hold, fast out,
-  1-2 s) on a single emphasized word. They aim at the speaker's face (found by `init`; `cdedit face` shows it),
+- **Zooms**: `push` (slow, 2-4 s) into an important sentence or a punchline. `punch` (fast in, hold, fast out,
+  1-2 s) on a single emphasized word is for full, or when asked. They aim at the speaker's face (found by `init`; `cdedit face` shows it),
   so leave out `--focus` unless you want something else. End push zooms on a cut.
 - **B-roll** when the words describe an activity or place (coding, writing, working at night, opening the laptop)
   or to cover a cut that jumps badly. Not over moments of strong eye contact.
@@ -163,7 +179,7 @@ Pick a style per placement:
 
 Show it for as long as they talk about what's on it (it can be a minute or more), but break it up: back to the
 face for a strong statement or a joke, then on with the screen (separate ids: `s1`, `s2`…). Zooms under it are
-hidden. Synced pip stretches don't count toward the ~30% full-frame limit. If the recording runs while they talk
+hidden. Synced pip stretches don't count toward the ~35% full-frame share. If the recording runs while they talk
 about something else, leave that part out.
 
 ```sh
@@ -193,9 +209,15 @@ cdedit graphic search "one app starts a thread in another"   # ranked by meaning
 cdedit graphic templates                                   # complete index and props
 cdedit graphic new g1 --template number --props '{"value":70,"unit":"views"}' --dur 4
 cdedit graphic still g1 --t 3                              # PNG, open it and look
-cdedit graphic render g1                                   # final + preview + sheet.jpg
+cdedit graphic render g1 g2 g3                             # fast 540p preview + sheet.jpg + pixel QA (or --all-stale)
 cdedit place g1 --say "it got like 70 views"               # anchor to the words (or --at out@83.5 / --at A1@175.2)
 ```
+
+**Work in batches; each `cdedit` start and each browser launch costs time:**
+- Write all the scenes first, then render them in **one** command: `cdedit graphic render g1 g2 g3` or
+  `--all-stale`. They share one Chromium across parallel tabs. During an agent run this makes the 540p preview and
+  runs the full pixel QA; the 4K masters render by themselves at final export, so don't make them here.
+- Place or adjust several overlays or zooms with one `cdedit batch --ops '[...]'` (format: `cdedit help`).
 
 - When no indexed design explains a beat, invent a visualization for its mechanism. For instance, show
   sequential work becoming parallel by moving the same tasks into concurrent lanes. Choose the most
@@ -277,7 +299,7 @@ the word in `Edit/transcripts/<src>.json`, not the captions.
 ```sh
 cdedit broll scan                         # indexes new clips; lists any not yet described
 cdedit broll search "typing laptop night"
-cdedit place b1 --file "<path from search>" --kind broll --say "writing scripts took so long" --dur 3.5 --trim 2 --speed 0.5 --motion push
+cdedit place b1 --file "<path from search>" --kind broll --say "writing scripts took so long" --dur 3.5 --trim 2 --speed auto --motion push
 ```
 
 - The index is shared by every video on this Mac. If `scan` lists undescribed clips, describe them now:
@@ -286,8 +308,8 @@ cdedit place b1 --file "<path from search>" --kind broll --say "writing scripts 
   (the usable seconds: no shake, no focus hunting). Do it once and keep it accurate. Later videos depend on it.
 - Prefer clips not used before (search shows the use count) and stay inside their `good` range. 2-5 s per insert.
   Clips longer than 5 s get `--motion push`.
-- **Native slow-motion (`--speed`):** B-roll is often recorded at 60 fps for a 30 fps timeline. Use native
-  `--speed 0.5` (or `--speed auto`, which matches high-fps footage to the timeline fps: 60→30 = `0.5`, 120→30 = `0.25`)
+- **Native slow-motion (`--speed`):** B-roll is often recorded at 60 fps for a 30 fps timeline. Default to
+  `--speed auto`, which matches high-fps footage to the timeline fps (60→30 = `0.5`, 120→30 = `0.25`),
   directly on `cdedit place` — **never pre-render slow-mo copies with ffmpeg**. Native `speed` plays every captured
   60 fps frame 1:1 in both preview and 4K export, and `dur` stays in output seconds (consuming `dur × speed` seconds of source).
 - Landscape clips only. HDR clips are tone-mapped automatically.
@@ -305,12 +327,12 @@ cdedit screen windows                                                           
 cdedit screen inspect --url "https://example.com"                                     # web interactive elements & selectors
 cdedit screen inspect --app "T3 Code"                                                 # native AXUIElement tree & normalized (x,y)
 
-# 2. Perform in ONE uninterrupted 60 fps take (zero LLM pauses; auto-blur & pause compression ON by default)
+# 2. Perform in ONE uninterrupted take (web: 30 fps by default, like the timeline; auto-blur & pause compression ON)
 cdedit screen record s1 --actions '[{"do":"goto","url":"https://example.com"},{"do":"dismiss"},{"do":"scroll","to":"text=Pricing","s":1.4},{"do":"click","to":"text=Start","s":0.6}]' --blur-text "secret@me.com"
 cdedit screen native s2 --app "T3 Code" --actions '[{"do":"click","target":"New Thread","s":0.4},{"do":"type","text":"Fix timeline sync","enter":true},{"do":"wait","s":0.8}]' --blur-text "100.125"
 
 # 3. Frame in 10-bit 4:4:4 (applies Apple Vision OCR blur masks, spring cursor, and click auto-zooms)
-cdedit screen frame s1
+cdedit screen frame s1 --preview    # fast, while iterating; drop --preview for the final framing
 cdedit place s1 --say "here's their pricing page" --dur 5 --style pip --pip-pos bottom-right
 ```
 
@@ -337,7 +359,7 @@ cdedit timeline         # everything placed, in order
 Open the report printed by `cdedit review` and every transition strip (`*-transitions.jpg`) and flagged join waveform
 (`join-*.png`) it produces. Fix anything that looks or sounds wrong: clipped words at a cut edge, a push zoom
 ending mid-clip, text over a face or PiP circle, a graphic ending right before a cut, a B-roll that contradicts
-the words, or a graphic covering the hook. For a real playback check of a tricky part:
+the words, or a graphic covering the hook that the opening line doesn't refer to. For a real playback check of a tricky part:
 `cdedit render --draft --from 60 --to 75`.
 
 ## 10. finish
@@ -351,9 +373,13 @@ what you added, and anything they should double-check. Keep it to 2-4 sentences.
 
 ## Revisions
 
-When the brief starts with **Revision**, the edit already exists. Change only what's asked (`cdedit timeline`
-shows what's there; `remove`, `place` again with the same id and `--move` to move or replace, `graphic render` after
-editing a scene). Keep everything else as it is, then `cdedit finish` again.
+When the brief starts with **Revision**, the edit already exists. `Edit/brief.md` already holds the timeline
+overview and the context of each pin and the playhead: work from it directly, and run `cdedit timeline` or
+`cdedit at` only for something it doesn't show. Change only what's asked (`remove`, `place` again with the same id and `--move` to move or replace, `graphic render` after
+editing a scene; `cdedit batch` for several changes). Keep everything else as it is, then `cdedit finish` again.
+
+If the message only needs an answer (a question, a timestamp, some text) and the timeline doesn't change, finish
+right away with `cdedit finish --no-changes --summary "<the answer>"`: no checks, renders or previews.
 
 **Never redo the cuts in a revision.** The person cuts by hand in the editor too (snaps, false starts you
 missed), and `cdedit cut apply` refuses once they have. To cut something they ask for, use
@@ -371,7 +397,8 @@ render is out of date with them (it says which: render those first). `user` elem
 Revisions often come as **notes pinned to moments**: `At 2:16 (A1@243.1, around "…the words said there…"): add
 B-roll here`. The output time is on the cut as it was when they wrote it; the source moment (`A1@243.1`) is exact
 even after you change cuts (`--at A1@243.1`). Each note is about that moment and what's on screen there (an
-overlay that covers it, the cut, a zoom): look at it (`cdedit frame --t 2:16`, `cdedit timeline`) before acting.
+overlay that covers it, the cut, a zoom): read its context in the brief, and look at the picture
+(`cdedit frame --t 2:16`) when the change depends on it.
 Run `cdedit assets` again too: they may have added files to the folder for it. In the finish summary, say what
 you did for each note.
 

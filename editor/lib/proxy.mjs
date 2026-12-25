@@ -15,6 +15,7 @@ import { HOUSE_STYLE, resolveStyle, houseStyleFingerprint } from '../../app/ui/s
 const PW = 960, PH = 540;
 const SW = 1920, SH = 1080; // screen recordings & images need crisp 1080p Lanczos so UI text stays readable
 const PROXY_CACHE_VERSION = 'p5';
+const OVERLAY_JOBS = 4; // overlay proxies encoded at once
 
 function colorIn(v) {
   const m = v.matrix === 'bt2020nc' || v.matrix === 'bt2020c' ? 'bt2020' : v.matrix === 'smpte170m' || v.matrix === 'bt470bg' ? 'bt601' : 'bt709';
@@ -75,17 +76,50 @@ export async function sourceProxyKey(file, size, style, correction) {
   ]));
 }
 
+/** Runs `fn(item, index)` over `items`, at most `limit` at a time. Results in order; on a failure, waits for what's running. */
+export async function mapLimit(items, limit, fn) {
+  const out = new Array(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const i = next++;
+      try { out[i] = await fn(items[i], i); } catch (e) { next = items.length; throw e; }
+    }
+  };
+  const settled = await Promise.allSettled(Array.from({ length: Math.min(limit, items.length) }, worker));
+  const failed = settled.find((r) => r.status === 'rejected');
+  if (failed) throw failed.reason;
+  return out;
+}
+
+/** Cache key of an overlay's proxy. `alpha`: whether its picture has transparency (known once it was probed). */
+function overlayProxyKey(P, o, { grade }, alpha) {
+  const file = P.abs(o.file), broll = o.kind === 'broll';
+  return hashKey(JSON.stringify([file, fs.statSync(file).size, broll ? grade : null, broll ? (o.correct || {}) : {}, o.fit || 'cover', alpha, o.layer || 'full', o.kind === 'screen' ? [SW, SH, 'lanczos'] : null, houseStyleFingerprint(), PROXY_CACHE_VERSION]));
+}
+
+/** The overlay's recorded proxy if it's on disk and still matches its file and settings, else null. Never probes. */
+export async function currentOverlayProxy(P, o, style) {
+  if (!o.preview || !o.file || !fs.existsSync(P.abs(o.preview)) || !fs.existsSync(P.abs(o.file))) return null;
+  for (const alpha of [false, true]) {
+    const key = await overlayProxyKey(P, o, style, alpha);
+    if ([`ov-${key}${alpha ? '.mov' : '.mp4'}`, `img-${key}.jpg`].includes(path.basename(o.preview))) return P.abs(o.preview);
+  }
+  return null;
+}
+
 /** Makes missing proxies; records them in edit.json (sources[x].proxy, overlays[i].preview). Returns edit. */
 export async function makeProxies(P, edit, { log = () => {}, force = false } = {}) {
   fs.mkdirSync(P.proxies, { recursive: true });
   const style = resolveStyle(edit);
   const { grade, audio } = style;
   for (const [id, s] of Object.entries(edit.sources)) {
-    const file = P.abs(s.path), pr = await probe(file);
+    const file = P.abs(s.path);
     const key = await sourceProxyKey(file, fs.statSync(file).size, style, s.correct);
     const out = path.join(P.proxies, `${id}-${key}.mp4`);
     const outFlac = proxyLosslessAudio(out);
     if (!force && fs.existsSync(out) && fs.existsSync(outFlac)) { s.proxy = P.rel(out); continue; }
+    const pr = await probe(file);
     if (!pr.audio) throw new UserError(`source ${id} has no audio`);
     log(`proxy: source ${id}`);
     const vf = await videoFilter(P, pr, { look: grade.look, strength: grade.strength, correction: s.correct, grade: true });
@@ -117,42 +151,49 @@ export async function makeProxies(P, edit, { log = () => {}, force = false } = {
     }
     s.proxy = P.rel(out);
   }
-  for (const o of edit.overlays || []) {
+  // Overlays with the same file and settings share one proxy: build it once.
+  const building = new Map();
+  const once = (out, build) => {
+    if (!building.has(out)) building.set(out, force || !fs.existsSync(out) ? build() : Promise.resolve());
+    return building.get(out);
+  };
+  await mapLimit(edit.overlays || [], OVERLAY_JOBS, async (o, i) => {
     if (o.scene) {
       const dir = path.dirname(P.abs(o.scene));
       const prev = ['preview.mov', 'preview.mp4'].map((f) => path.join(dir, f)).find((f) => fs.existsSync(f));
       if (prev) o.preview = P.rel(prev);
-      continue;
+      return;
     }
     const file = P.abs(o.file);
-    if (!fs.existsSync(file)) continue;
+    if (!fs.existsSync(file)) return;
+    if (!force && await currentOverlayProxy(P, o, style)) return;
     const pr = await probe(file);
     const alpha = !!pr.video?.alpha;
     const fit = o.fit || 'cover';
     const broll = o.kind === 'broll';
     const isScreen = o.kind === 'screen';
     const w = isScreen || pr.image ? SW : PW, h = isScreen || pr.image ? SH : PH;
-    const key = await hashKey(JSON.stringify([file, fs.statSync(file).size, broll ? grade : null, broll ? (o.correct || {}) : {}, fit, alpha, o.layer || 'full', isScreen ? [w, h, 'lanczos'] : null, houseStyleFingerprint(), PROXY_CACHE_VERSION]));
+    const key = await overlayProxyKey(P, o, style, alpha);
     if (pr.image) {
       const out = path.join(P.proxies, `img-${key}.jpg`);
-      if (force || !fs.existsSync(out)) {
-        const tmpImg = `${out}.${process.pid}.part.jpg`;
+      await once(out, async () => {
+        const tmpImg = `${out}.${process.pid}.${i}.part.jpg`;
         try {
           await must(FFMPEG(), ['-v', 'error', '-y', '-i', file, '-vf', `scale=${w}:${h}:force_original_aspect_ratio=decrease:flags=lanczos`, '-q:v', '2', tmpImg]);
           fs.renameSync(tmpImg, out);
         } finally {
           fs.rmSync(tmpImg, { force: true });
         }
-      }
+      });
       o.preview = P.rel(out);
-      continue;
+      return;
     }
     const ext = alpha ? '.mov' : '.mp4';
     const out = path.join(P.proxies, `ov-${key}${ext}`);
-    if (force || !fs.existsSync(out)) {
+    await once(out, async () => {
       log(`proxy: ${o.id} (${path.basename(file)}${isScreen ? ', 1080p' : ''})`);
       const vf = await videoFilter(P, pr, { look: grade.look, strength: grade.strength, correction: broll ? o.correct : {}, grade: broll, fit, alpha, layer: o.layer || 'full', w, h, sharp: isScreen });
-      const tmpOv = `${out}.${process.pid}.part${ext}`;
+      const tmpOv = `${out}.${process.pid}.${i}.part${ext}`;
       try {
         await must(FFMPEG(), ['-v', 'error', '-y', ...(alpha ? [] : ['-hwaccel', 'videotoolbox']), '-i', file, '-map', '0:v:0',
           ...(pr.audio ? ['-map', audioStream(pr), '-c:a', 'aac', '-b:a', '192k', '-ac', '2'] : []),
@@ -161,9 +202,9 @@ export async function makeProxies(P, edit, { log = () => {}, force = false } = {
       } finally {
         fs.rmSync(tmpOv, { force: true });
       }
-    }
+    });
     o.preview = P.rel(out);
-  }
+  });
   return edit;
 }
 

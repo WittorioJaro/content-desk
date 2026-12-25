@@ -1,0 +1,118 @@
+<!doctype html>
+<!-- Packet loss: packets stream from one node to another until the link snaps in the middle and every following packet drops.
+     For a dropped connection, a failed upload, an outage or an unreliable network.
+     GSAP block (pure timeline, exit anchored to duration).
+     props: { from: "Node A", to: "Node B", breakAt?: 1.6 } -->
+<html>
+<head>
+<meta charset="utf-8">
+<script type="application/json" id="cd-meta">{
+  "duration": 5,
+  "layer": "full",
+  "kind": "graphic",
+  "label": "packet loss",
+  "category": "system",
+  "family": "broken-link",
+  "motion": "link-snap-drop",
+  "tags": ["packet", "loss", "connection", "broken", "disconnect", "outage", "failure", "offline", "link", "interrupted"],
+  "intents": ["connection breaking and packets dropping", "failed upload when the link is interrupted", "network outage or offline moment"],
+  "faceSafe": false,
+  "defaults": { "from": "Node A", "to": "Node B", "breakAt": 1.6 },
+  "propsSchema": {
+    "from": { "type": "string", "description": "1-2 word sending node label" },
+    "to": { "type": "string", "description": "1-2 word receiving node label" },
+    "breakAt": { "type": "number", "description": "seconds when the connection breaks" }
+  }
+}</script>
+<style>
+  body{background:radial-gradient(ellipse at 75% -30%,#3b342e,transparent 65%),linear-gradient(150deg,#111417,#151618 55%,#0b0d0f)}
+  #stage { position: absolute; inset: 0; }
+  .node {
+    position: absolute;
+    top: 400px;
+    width: 340px;
+    height: 220px;
+    border-radius: 14px;
+    border: 1px solid rgba(255, 255, 255, 0.26);
+    background: #202529;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    gap: 30px;
+    padding: 0 40px;
+    z-index: 2;
+  }
+  #a { left: 200px; }
+  #b { left: 1380px; }
+  .slots { display: flex; align-items: center; gap: 12px; }
+  .slots i { height: 10px; flex: 1; border-radius: 5px; background: rgba(239, 233, 225, 0.2); }
+  .led { width: 18px; height: 18px; border-radius: 50%; background: var(--ok); flex-shrink: 0; }
+  .name { font-weight: 700; letter-spacing: -0.03em; white-space: nowrap; }
+  .wire { position: absolute; top: 507px; width: 420px; height: 6px; border-radius: 3px; background: #7b8186; }
+  #wa { left: 540px; transform-origin: 0% 50%; }
+  #wb { left: 960px; transform-origin: 100% 50%; }
+  .pkt { position: absolute; left: -26px; top: 484px; width: 52px; height: 52px; border-radius: 10px; background: #ffe5cb; }
+  #x { position: absolute; left: 880px; top: 430px; width: 160px; height: 160px; z-index: 3; }
+</style>
+</head>
+<body>
+  <div id="stage">
+    <div class="wire" id="wa"></div>
+    <div class="wire" id="wb"></div>
+    <div id="pkts"></div>
+    <div class="node" id="a"><span class="name" id="aName"></span><span class="slots"><span class="led"></span><i></i><i></i></span></div>
+    <div class="node" id="b"><span class="name" id="bName"></span><span class="slots"><span class="led" id="bLed"></span><i></i><i></i></span></div>
+    <svg id="x" viewBox="0 0 160 160" fill="none" stroke="#ff7a3c" stroke-width="20" stroke-linecap="round">
+      <path id="x1" pathLength="1" stroke-dasharray="1" d="M44 44 L116 116"/><path id="x2" pathLength="1" stroke-dasharray="1" d="M116 44 L44 116"/>
+    </svg>
+  </div>
+  <script>
+    const p = window.__cdProps || {};
+    const meta = window.__cdMeta || { duration: 5 };
+    const D = meta.duration;
+    [['aName', p.from || 'Node A'], ['bName', p.to || 'Node B']].forEach(([id, text]) => {
+      const el = document.getElementById(id);
+      el.textContent = String(text);
+      el.style.fontSize = `${Math.round(Math.max(22, Math.min(50, 258 / (el.textContent.length * 0.56))))}px`;
+    });
+    const breakAt = Math.max(0.7, Math.min(Number(p.breakAt ?? 1.6), D - 1.6));
+
+    const tl = gsap.timeline({ paused: true });
+    // Both nodes and the first packets are already moving at frame 0.
+    tl.fromTo('#a', { x: -120 }, { x: 0, duration: 0.7, ease: 'expo.out' }, 0);
+    tl.fromTo('#b', { x: 120 }, { x: 0, duration: 0.7, ease: 'expo.out' }, 0);
+
+    // A constant-rate stream: each packet either arrives, or reaches the gap after the break and falls out of it.
+    const X0 = 500, X1 = 1420, EDGE = 836, TRAVEL = 1.15, EVERY = 0.38;
+    const speed = (X1 - X0) / TRAVEL;
+    const pkts = document.getElementById('pkts');
+    for (let k = -2, n = 0; k * EVERY < D - 0.7; k++, n++) {
+      const start = k * EVERY;
+      const el = document.createElement('div');
+      el.className = 'pkt';
+      pkts.append(el);
+      const t0 = Math.max(0, start);
+      const x0 = X0 + (t0 - start) * speed;
+      const edgeT = start + (EDGE - X0) / speed;
+      const lost = edgeT > breakAt - 0.04;
+      const xEnd = lost ? EDGE : X1;
+      tl.set(el, { opacity: 1 }, t0);
+      tl.fromTo(el, { x: x0 }, { x: xEnd, duration: (xEnd - x0) / speed, ease: 'none' }, t0);
+      if (lost) {
+        tl.to(el, { x: EDGE + 8 + (n % 3) * 14, duration: 0.75, ease: 'none' }, edgeT);
+        tl.to(el, { y: 430, rotation: 110 + (n % 3) * 50, duration: 0.75, ease: 'power2.in' }, edgeT);
+        tl.to(el, { opacity: 0, duration: 0.25, ease: 'power1.in' }, edgeT + 0.5);
+      }
+    }
+
+    // The link snaps: both halves recoil and sag, and the mark lands in the gap.
+    tl.to('#wa', { scaleX: 0.74, rotation: 3, duration: 0.55, ease: 'back.out(2.4)' }, breakAt);
+    tl.to('#wb', { scaleX: 0.74, rotation: -3, duration: 0.55, ease: 'back.out(2.4)' }, breakAt);
+    tl.to('#bLed', { backgroundColor: '#ff6b5e', duration: 0.2, ease: 'power2.out' }, breakAt + 0.15);
+    tl.fromTo('#x1', { strokeDashoffset: 1, opacity: 0 }, { strokeDashoffset: 0, opacity: 1, duration: 0.2, ease: 'power3.out' }, breakAt + 0.04);
+    tl.fromTo('#x2', { strokeDashoffset: 1, opacity: 0 }, { strokeDashoffset: 0, opacity: 1, duration: 0.2, ease: 'power3.out' }, breakAt + 0.16);
+    tl.to('#stage', { opacity: 0, scale: 0.97, duration: 0.3, ease: 'power2.in' }, D - 0.32);
+    window.__timelines = { main: tl };
+  </script>
+</body>
+</html>

@@ -17,9 +17,10 @@ import { analyzeSource, loadEnvelope } from '../lib/analyze.mjs';
 import { cutsMarkdown, planToClips, readPlan, summary as cutSummary, numbered, snapsInClips, unresolvedSnaps, auditCut, PACES } from '../lib/cut.mjs';
 import { render, renderFrame } from '../lib/render.mjs';
 import { cuesFor } from '../lib/captions.mjs';
-import { makeProxies } from '../lib/proxy.mjs';
+import { makeProxies, mapLimit } from '../lib/proxy.mjs';
 import { makeFlat } from '../lib/flat.mjs';
-import { renderScene, sceneStill } from '../lib/scene/render.mjs';
+import * as sceneRender from '../lib/scene/render.mjs';
+import { cachedBrowsers } from '../lib/scene/html.mjs';
 import { continuityChecks } from '../lib/scene/qa.mjs';
 import { buildReviewPacket, runIndependentReview } from '../lib/review.mjs';
 import { makeStrips } from '../lib/strip.mjs';
@@ -32,10 +33,13 @@ import { syncFile, isGood } from '../lib/sync.mjs';
 import { findFace } from '../lib/face.mjs';
 import { readWav16k, alignReference } from '../lib/refalign.mjs';
 import { mergeRanges, scoreCut, scoreMarkdown } from '../lib/cutscore.mjs';
-import { emptyEdit, layout, resolveOverlays, resolveZooms, outToSrc, srcToOut, check, fixSlivers, fixPushZooms, sceneContext, removeItem, syncPieces, splitClip, removeRange, removeClip, trimClip, cutsKey, needsRender, renderKey, VERSION, KINDS, OVERLAY_STYLES, PIP_POSITIONS, PIP_SHAPES, CAPTION_STYLES } from '../../app/ui/shared/timeline.mjs';
+import { emptyEdit, layout, resolveOverlays, resolveZooms, outToSrc, srcToOut, check, fixSlivers, fixPushZooms, sceneContext, removeItem, syncPieces, splitClip, removeRange, removeClip, trimClip, cutsKey, needsRender, needsMasterRender, renderKey, VERSION, KINDS, OVERLAY_STYLES, PIP_POSITIONS, PIP_SHAPES, CAPTION_STYLES } from '../../app/ui/shared/timeline.mjs';
 import { HOUSE_STYLE, defaultStyleFields, isStylePath, houseValueForPath, validateStyleValue, inspectHouseStyle, recordStyleOverride, resetToHouseStyle } from '../../app/ui/shared/house-style.mjs';
 
 // ---- args -----------------------------------------------------------------------------------------------
+
+// Flags that never take a value, so `graphic render --preview g1` doesn't swallow the id.
+const SWITCHES = new Set(['all-stale', 'preview', 'quick', 'full', 'force', 'no-changes']);
 
 function parseArgs(argv) {
   const pos = [], flags = {};
@@ -44,7 +48,7 @@ function parseArgs(argv) {
     if (a.startsWith('--')) {
       const eq = a.indexOf('=');
       const k = (eq > 0 ? a.slice(2, eq) : a.slice(2));
-      let v = eq > 0 ? a.slice(eq + 1) : (argv[i + 1] && !argv[i + 1].startsWith('--') ? argv[++i] : true);
+      let v = eq > 0 ? a.slice(eq + 1) : (!SWITCHES.has(k) && argv[i + 1] && !argv[i + 1].startsWith('--') ? argv[++i] : true);
       if (flags[k] !== undefined) flags[k] = [].concat(flags[k], v); else flags[k] = v;
     } else pos.push(a);
   }
@@ -88,13 +92,19 @@ const onOfflineDrive = (abs) => { const m = abs.match(/^\/Volumes\/([^/]+)\//); 
 /** What check() needs to know about the overlays' files, and which are on a drive that isn't connected. */
 async function overlayFiles(P, edit) {
   const files = {}, offline = [];
-  for (const o of edit.overlays || []) {
-    if (!o.file) continue;
-    const f = P.abs(o.file);
-    if (!fs.existsSync(f)) { if (onOfflineDrive(f)) offline.push(`${o.id} (${o.file})`); else files[o.file] = null; continue; }
+  await mapLimit((edit.overlays || []).filter((o) => o.file), 4, async (o) => {
+    // Until its master is made, a graphic is as long as its preview (`file` may still be an older master).
+    const f = P.abs(o.previewOnly && o.preview ? o.preview : o.file);
+    if (!fs.existsSync(f)) { if (onOfflineDrive(f)) offline.push(`${o.id} (${o.file})`); else files[o.file] = null; return; }
     try { const pr = await probe(f); files[o.file] = { duration: pr.duration, image: pr.image }; } catch { files[o.file] = null; }
-  }
+  });
   return { files, offline };
+}
+/** How long each overlay's file is (id -> seconds), so snapping its edges never runs past the end of it. */
+function fileLengths(edit, files) {
+  const maxDur = {};
+  for (const o of edit.overlays || []) if (o.file && files[o.file]?.duration && !files[o.file].image) maxDur[o.id] = files[o.file].duration;
+  return maxDur;
 }
 const offlineWarning = (offline) => (offline.length ? [`on a drive that isn't connected (fine to edit; connect it to export): ${offline.join(', ')}`] : []);
 /** An id nothing on the timeline uses yet: prefix + the lowest free number. */
@@ -105,18 +115,19 @@ function freeId(edit, prefix) {
   return `${prefix}${n}`;
 }
 /** Re-using an id moves what's there: only on purpose (--move), never by picking a taken id for something new. */
-function guardMove(prev, at, what) {
-  if (!prev || flags.move) return;
+function guardMove(prev, at, what, f) {
+  if (!prev || f.move) return;
   if (prev.at?.src === at.src && Math.abs((prev.at?.t ?? -1) - at.t) < 0.05) return;
   throw new UserError(`${what} ${prev.id} already exists, at ${prev.at?.src}@${prev.at?.t}. To add a new one, leave the id out (a free one is picked) or use an unused id; to move ${prev.id} here, add --move.`);
 }
 
-async function resolveAt(P, edit, { at = flags.at, say = flags.say, sayEnd = flags['say-end'] } = {}) {
+async function resolveAt(P, edit, f) {
+  const { at, say, 'say-end': sayEnd } = f;
   if (say || sayEnd) {
     const hits = findPhrase(P, edit, String(say || sayEnd));
     if (!hits.length) throw new UserError(`couldn't find "${say || sayEnd}" in the transcript (cdedit find "<words>" to check)`);
     const kept = hits.filter((h) => h.kept);
-    const h = (kept.length ? kept : hits)[Number(flags.nth || 1) - 1] || hits[0];
+    const h = (kept.length ? kept : hits)[Number(f.nth || 1) - 1] || hits[0];
     return { src: h.src, t: sayEnd ? h.end : h.start };
   }
   if (at == null || at === true) throw new UserError('where? pass --at A1@83.2 (source time), --at out@45.2 (output time) or --say "words"');
@@ -184,6 +195,364 @@ function minDuration(dir, props = {}) {
   return Number.isFinite(last) ? round3(last + 1.8) : null;
 }
 
+// ---- timeline operations (one command each, or several in `cdedit batch`) -----------------------------------
+
+/** A graphic's files on disk, and whether only its preview is current (the master is missing, or older than it). */
+function graphicFiles(dir, sc, prev) {
+  const find = (name) => ['mov', 'mp4'].map((ext) => path.join(dir, `${name}.${ext}`)).find((f) => fs.existsSync(f));
+  const master = find('render'), preview = find('preview');
+  // A full render writes both together: a preview made well after the master is from a later change.
+  const newer = () => fs.statSync(preview).mtimeMs - fs.statSync(master).mtimeMs > 5000;
+  const previewOnly = !!preview && (!master || !!prev?.previewOnly || !!(sc.previewRendered && !sc.masterRendered) || newer());
+  return { master, preview, previewOnly };
+}
+
+/** Puts an overlay on the timeline (no snapping, no checks yet). Returns { id, used }: used = library B-roll to mark. */
+async function applyPlace(P, edit, wanted, f) {
+  const id = wanted || (f.file ? freeId(edit, f.kind === 'image' ? 'i' : f.sync != null && f.sync !== 'false' ? 'r' : 'b') : null);
+  if (!id || !/^[A-Za-z][\w-]{0,31}$/.test(id)) throw new UserError('usage: cdedit place [<id>] --at ... (id: letters, digits, - or _; leave it out with --file for a new one)');
+  const at = await resolveAt(P, edit, f);
+  const gdir = path.join(P.graphics, id), sdir = path.join(P.screens, id);
+  const prev = (edit.overlays || []).find((o) => o.id === id);
+  guardMove(prev, at, 'overlay', f);
+  let used = null;
+  let o = { ...(prev || {}), id, at };
+  if (fs.existsSync(path.join(gdir, 'scene.json'))) {
+    const sc = readJSON(path.join(gdir, 'scene.json'));
+    const { master, preview, previewOnly } = graphicFiles(gdir, sc, prev);
+    if (!master && !preview) throw new UserError(`graphic ${id} isn't rendered yet: cdedit graphic render ${id}`);
+    const sceneEntry = fs.existsSync(path.join(gdir, 'scene.html')) ? 'scene.html' : 'scene.mjs';
+    Object.assign(o, { kind: sc.kind || 'graphic', layer: sc.layer, file: P.rel(previewOnly ? preview : master), scene: P.rel(path.join(gdir, sceneEntry)), rendered: previewOnly ? sc.previewRendered ?? sc.duration : sc.rendered, dur: f.dur ? num(f.dur, 'dur') : sc.duration, label: f.label || sc.label || o.label });
+    if (preview) o.preview = P.rel(preview);
+    if (previewOnly) o.previewOnly = true; else delete o.previewOnly;
+    if (sc.minDur) o.minDur = sc.minDur; else delete o.minDur;
+  } else if (fs.existsSync(path.join(sdir, 'screen.json'))) {
+    const framed = path.join(sdir, 'framed.mp4'), rec = path.join(sdir, 'recording.mp4');
+    const file = fs.existsSync(framed) ? framed : rec;
+    const pr = await probe(file);
+    Object.assign(o, { kind: 'screen', layer: 'full', file: P.rel(file), dur: f.dur ? num(f.dur, 'dur') : round3(pr.duration - (Number(f.trim) || 0)), label: f.label || o.label || readJSON(path.join(sdir, 'screen.json')).url || id });
+  } else {
+    if (!f.file && !prev) throw new UserError(`nothing called ${id} in graphics/ or screens/: pass --file <path> --kind broll|image`);
+    const file = f.file ? path.resolve(String(f.file)) : P.abs(prev.file);
+    const pr = await probe(file);
+    const kind = f.kind || prev?.kind || (pr.image ? 'image' : f.sync != null && f.sync !== 'false' ? 'screen' : 'broll');
+    if (!KINDS.includes(kind)) throw new UserError(`--kind must be one of ${KINDS.join(', ')}`);
+    Object.assign(o, { kind, layer: f.layer || prev?.layer || 'full', file: P.rel(file), dur: f.dur ? num(f.dur, 'dur') : prev?.dur ?? 3, label: f.label || prev?.label || path.basename(file) });
+    if (kind === 'broll') used = file;
+  }
+  if (f.layer) o.layer = f.layer;
+  if (f.trim != null) o.trim = num(f.trim, 'trim');
+  if (f.speed != null) {
+    if (String(f.speed).toLowerCase() === 'auto') {
+      const pf = o.file ? await probe(P.abs(o.file)).catch(() => null) : null;
+      const clipFps = pf?.video?.fps || 0;
+      const tlFps = edit.fps || 30;
+      if (clipFps > tlFps * 1.25) {
+        let sp = Math.max(0.25, Math.min(1, tlFps / clipFps));
+        for (const clean of [0.25, 0.5, 0.75]) if (Math.abs(sp - clean) < 0.025) sp = clean;
+        o.speed = round3(sp);
+      } else {
+        delete o.speed;
+      }
+    } else {
+      const sp = num(f.speed, 'speed');
+      if (sp === 1) delete o.speed; else o.speed = sp;
+    }
+  }
+  if (f.fade != null) { o.fadeIn = num(f.fade, 'fade'); o.fadeOut = num(f.fade, 'fade'); }
+  if (f['fade-in'] != null) o.fadeIn = num(f['fade-in'], 'fade-in');
+  if (f['fade-out'] != null) o.fadeOut = num(f['fade-out'], 'fade-out');
+  if (f.fit) o.fit = f.fit;
+  if (f.motion) o.motion = f.motion === 'none' ? undefined : f.motion;
+  if (f.volume != null) o.volume = num(f.volume, 'volume');
+  if (f.note) o.note = String(f.note);
+  if (f.focus) o.focus = String(f.focus).split(',').map(Number);
+  if (f.sync != null && f.sync !== 'false') {
+    const file = P.abs(o.file);
+    const srcs = f.sync === true ? Object.keys(edit.sources) : [String(f.sync)];
+    let best = null;
+    for (const src of srcs) {
+      if (!edit.sources[src]) throw new UserError(`--sync: no source ${src}`);
+      const r = await syncFile(P, edit, file, src);
+      if (isGood(r) && (!best || r.confidence > best.confidence)) best = r;
+    }
+    if (f['sync-start'] != null) best = { src: srcs[0], start: num(f['sync-start'], 'sync-start') };
+    if (!best) throw new UserError(`${path.basename(file)} doesn't line up with the A-roll by sound (cdedit sync "${o.file}" shows why). Place it unsynced, or pass --sync-start <source seconds> if you know where it starts`);
+    o.sync = { src: best.src, start: best.start, duration: round3((await probe(file)).duration) };
+    delete o.trim;
+    if (!f.kind && !prev?.kind) o.kind = 'screen';
+  } else if (f.sync === 'false') delete o.sync;
+  if (f.style) {
+    if (!OVERLAY_STYLES.includes(f.style)) throw new UserError(`--style must be ${OVERLAY_STYLES.join(' or ')}`);
+    o.style = f.style === 'full' ? undefined : f.style;
+  }
+  if (f['pip-pos']) {
+    if (!PIP_POSITIONS.includes(f['pip-pos'])) throw new UserError(`--pip-pos must be ${PIP_POSITIONS.join(', ')}`);
+    o.pipPos = f['pip-pos'] === 'bottom-right' ? undefined : f['pip-pos'];
+  }
+  if (f['pip-shape']) {
+    if (!PIP_SHAPES.includes(f['pip-shape'])) throw new UserError(`--pip-shape must be ${PIP_SHAPES.join(' or ')}`);
+    o.pipShape = f['pip-shape'] === 'circle' ? undefined : f['pip-shape'];
+  }
+  if (f['pip-size'] != null) o.pipSize = num(f['pip-size'], 'pip-size');
+  if (o.sync && !f.label && !prev?.label) o.label = path.basename(o.file).replace(/\.[^.]+$/, '');
+  edit.overlays = (edit.overlays || []).filter((x) => x.id !== id).concat(o);
+  return { id, used };
+}
+
+/** Puts the edges of just-placed full-frame overlays on nearby cuts and edges, within what their files allow. */
+async function snapPlaced(P, edit, ids) {
+  const maxDur = {};
+  const full = edit.overlays.filter((o) => ids.includes(o.id) && o.layer === 'full');
+  for (const o of full) {
+    if (!o.file || o.scene || o.sync) continue;
+    const pf = await probe(P.abs(o.file)).catch(() => null);
+    if (pf && !pf.image) maxDur[o.id] = pf.duration;
+  }
+  return full.length ? fixSlivers(edit, { only: full.map((o) => o.id), maxDur, grow: true }) : [];
+}
+const describePlaced = (edit, o) => `placed ${o.id} (${o.kind}, ${o.layer}${o.speed && o.speed !== 1 ? `, ${o.speed}×` : ''}) at ${tc(srcToOut(layout(edit), o.at).t)} for ${o.dur}s`;
+
+/** Adds (or moves) a zoom, not snapped or checked yet. Returns its id. */
+async function applyZoom(P, edit, wanted, f) {
+  const id = wanted || freeId(edit, 'z');
+  const at = await resolveAt(P, edit, f);
+  guardMove((edit.zooms || []).find((x) => x.id === id), at, 'zoom', f);
+  const z = { id, at, dur: num(f.dur ?? 2.5, 'dur'), to: num(f.to ?? 1.15, 'to'), style: f.style || 'push' };
+  if (f.focus) z.focus = String(f.focus).split(',').map(Number);
+  if (f.note) z.note = String(f.note);
+  edit.zooms = (edit.zooms || []).filter((x) => x.id !== id).concat(z);
+  if (editStyle(P) === 'standard') {
+    const zooms = resolveZooms(edit), added = zooms.find(z => z.id === id);
+    const near = added && zooms.find(z => z.id !== id && Math.abs(z.start - added.start) < 45);
+    if (near) throw new UserError('Standard leaves 45 seconds between zooms. Skip this one or move it away from ' + near.id);
+  }
+  return id;
+}
+const describeZoom = (edit, z) => `zoom ${z.id} at ${tc(srcToOut(layout(edit), z.at).t)} for ${z.dur}s to ${z.to}`;
+
+/** Targeted cuts: action split { at }, remove { id } or { from, to }, trim { id, in, out }. Returns what it did. */
+function applyClip(edit, action, id, f) {
+  const t = (v, name) => { if (v == null || v === true) throw new UserError(`--${name} is needed`); return parseTime(v); };
+  let msg;
+  if (action === 'split') { const made = splitClip(edit, t(f.at, 'at')); if (!made) throw new UserError('no clip to split there (too close to a cut?)'); msg = `split: new clip ${made}`; }
+  else if (action === 'remove') {
+    if (id) { if (!removeClip(edit, id)) throw new UserError(`no clip ${id}`); msg = `removed clip ${id}`; }
+    else { if (!removeRange(edit, t(f.from, 'from'), t(f.to, 'to'))) throw new UserError('nothing removed (empty range, or it would remove everything)'); msg = `removed out ${f.from}–${f.to}`; }
+  } else if (action === 'trim') {
+    if (!id || !edit.clips.find((c) => c.id === id)) throw new UserError('usage: cdedit clip trim <clip id> [--in S] [--out S]  (source seconds)');
+    trimClip(edit, id, { in: f.in != null ? num(f.in, 'in') : undefined, out: f.out != null ? num(f.out, 'out') : undefined });
+    msg = `trimmed ${id}`;
+  } else throw new UserError('usage: cdedit clip split --at OUT | remove <id> | remove --from OUT --to OUT | trim <id> --in S --out S');
+  return msg;
+}
+
+/** Settings: [[dotted key, value], ...]. Returns the house-style overrides it recorded. */
+function applySet(edit, entries, f) {
+  const wantOverride = !!f.override;
+  const reason = typeof f.reason === 'string' ? f.reason.trim() : '';
+  const recorded = [];
+  for (const [k, v] of entries) {
+    if (/^(clips|overlays|zooms|sources|version|rev|houseStyle|styleOverrides)$/.test(k)) {
+      throw new UserError(`set doesn't replace ${k} wholesale; use the specific commands`);
+    }
+    if (isStylePath(k)) {
+      const house = houseValueForPath(k);
+      if (house === undefined) {
+        throw new UserError(`${k} is part of the locked house style: set a specific leaf setting (e.g. grade.look, grade.strength, audio.preset, audio.lufs, audio.truePeak, sources.<id>.correct.exposure|temp|tint, overlays.<id>.correct.exposure|temp|tint)`);
+      }
+      const valErr = validateStyleValue(k, v);
+      if (valErr) throw new UserError(valErr);
+      const same = typeof v === 'number' && typeof house === 'number' ? Math.abs(v - house) < 1e-6 : v === house;
+      if (!same) {
+        if (!wantOverride || reason.length < 3) {
+          throw new UserError(`${k} is locked to the house style (${JSON.stringify(house)}). Only change it when the user explicitly asks: pass --override --reason "<why>" (this records the deviation in edit.json and surfaces it in the app)`);
+        }
+      }
+      // Apply to overlays by overlay id when path is overlays.<id>.correct.<field>
+      const om = k.match(/^overlays\.([^.]+)\.correct\.(exposure|temp|tint)$/);
+      if (om) {
+        const ov = (edit.overlays || []).find((x) => x.id === om[1]);
+        if (!ov) throw new UserError(`no overlay "${om[1]}"`);
+        if (!ov.correct) ov.correct = {};
+        ov.correct[om[2]] = v;
+      } else {
+        const sm = k.match(/^sources\.([^.]+)\.correct\.(exposure|temp|tint)$/);
+        if (sm && !edit.sources?.[sm[1]]) throw new UserError(`no source "${sm[1]}"`);
+        setPath(edit, k, v);
+      }
+      const rec = recordStyleOverride(edit, k, v, reason);
+      if (rec.overridden) recorded.push(`${k}=${JSON.stringify(v)} (${reason})`);
+    } else {
+      setPath(edit, k, v);
+    }
+  }
+  return recorded;
+}
+
+// What each `cdedit batch` operation takes besides op/id/action/values: the same names as the command's flags
+// (camelCase works too).
+const OP_FLAGS = {
+  place: 'at say say-end nth move no-snap file kind dur layer trim speed label fade fade-in fade-out fit motion volume note focus sync sync-start style pip-pos pip-shape pip-size',
+  zoom: 'at say say-end nth move no-snap dur to style focus note',
+  remove: '',
+  clip: 'at from to in out',
+  set: 'override reason',
+};
+/** One batch operation, checked: { op, id, f } with f shaped like the command's flags. */
+function readOp(item) {
+  if (!item || typeof item !== 'object' || Array.isArray(item)) throw new UserError('every operation must be an object like { "op": "zoom", ... }');
+  const { op, id, action, values, ...rest } = item;
+  if (!Object.hasOwn(OP_FLAGS, op)) throw new UserError(`op must be one of ${Object.keys(OP_FLAGS).join(', ')}`);
+  if (id != null && typeof id !== 'string') throw new UserError('id must be a string');
+  if (op === 'set' && (!values || typeof values !== 'object' || Array.isArray(values) || !Object.keys(values).length)) throw new UserError('set needs "values": { "key": value }');
+  const known = OP_FLAGS[op].split(' '), f = {};
+  for (const [key, v] of Object.entries(rest)) {
+    const k = key.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`);
+    if (!known.includes(k)) throw new UserError(`${op} doesn't take "${key}"${known[0] ? ` (it takes ${known.join(', ')})` : ''}`);
+    if (v === false && k === 'sync') f.sync = 'false';
+    else if (v != null && v !== false) f[k] = v;
+  }
+  if (f.at && typeof f.at === 'object') f.at = `${f.at.src}@${f.at.t}`;
+  return { op, id, f };
+}
+
+// ---- graphics -------------------------------------------------------------------------------------------
+
+/** A graphic as it stands on the timeline: its overlay, the changes made to it there, and what's around it. */
+function graphicOnTimeline(P, edit, id) {
+  // Changes made in the editor live on the placed overlay: props over scene.json's, position, animation.
+  const placed = (edit?.overlays || []).find((x) => x.id === id && x.scene);
+  const changes = (cfg) => ({ props: placed?.props ? { ...(cfg.props || {}), ...placed.props } : cfg.props || {}, element: placed && (placed.transform || placed.anim) ? { transform: placed.transform, anim: placed.anim } : null });
+  const spatial = edit ? sceneContext(edit, placed || { layer: 'over', at: { src: Object.keys(edit.sources || {})[0], t: 0 } }) : { face: null, pipRect: null };
+  const backdropFor = async (cfg) => {
+    const layer = placed?.layer || cfg.layer || 'full';
+    if (layer !== 'over' || !edit?.clips?.length) return null;
+    const lay = layout(edit);
+    const outT = placed ? srcToOut(lay, placed.at).t + Math.min(1, (placed.dur || 2) * 0.4) : Math.min(lay.duration * 0.25, 5);
+    const f = path.join(P.work, `backdrop-${id}.png`);
+    try {
+      const bare = { ...edit, overlays: (edit.overlays || []).filter((o) => o.layer === 'full' && o.id !== id) };
+      await renderFrame(P, bare, outT, f, { width: 1280 });
+      return f;
+    } catch { return null; }
+  };
+  return { placed, changes, spatial, backdropFor };
+}
+
+/** Renders scenes, results in order (settled): together when the renderer can, else one after another. */
+async function renderScenes(jobs) {
+  if (jobs.length > 1 && typeof sceneRender.renderScenesBatch === 'function') return sceneRender.renderScenesBatch(jobs, { concurrency: 4, settle: true });
+  const out = [];
+  for (const j of jobs) {
+    try { out.push({ ok: true, id: j.id, info: await sceneRender.renderScene(j.dir, j.options) }); }
+    catch (error) { out.push({ ok: false, id: j.id, error }); }
+  }
+  return out;
+}
+
+/**
+ * Renders graphics (`previewOnly`: just the small preview) and records them on the timeline if they're placed.
+ * `force(id)`: keep the render even if QA finds errors. `publish`: offer reusable designs to the Motion Gallery.
+ */
+async function renderGraphics(P, ids, { previewOnly = false, dur, force = () => false, publish = false } = {}) {
+  const kit = requireBrandKit(loadSettings());
+  const edit = fs.existsSync(P.timeline) ? readJSON(P.timeline) : null;
+  // Check every graphic before writing or rendering any of them.
+  const plans = ids.map((id) => {
+    const dir = path.join(P.graphics, id), on = graphicOnTimeline(P, edit, id), { placed } = on;
+    if (!['scene.mjs', 'scene.html'].some((f) => fs.existsSync(path.join(dir, f)))) throw new UserError(`no graphic ${id} (cdedit graphic new ${id})`);
+    const cfg = readJSON(path.join(dir, 'scene.json'), {}), ch = on.changes(cfg);
+    if (placed && !dur) cfg.duration = placed.dur;
+    cfg.minDur = minDuration(dir, ch.props) ?? undefined;
+    if (dur) {
+      if (cfg.minDur && dur < cfg.minDur - 0.02) throw new UserError(`${id} can't be ${dur}s: its last beat needs ${cfg.minDur}s (move the beats earlier in props to make it shorter)`);
+      cfg.duration = dur;
+    }
+    if (cfg.minDur && cfg.duration < cfg.minDur - 0.02) throw new UserError(`${id} is ${cfg.duration}s but its last beat needs ${cfg.minDur}s: lengthen it (--dur) or move the beats earlier`);
+    return { id, dir, on, placed, cfg, ch, madeFrom: placed ? renderKey({ ...placed, dur: cfg.duration }) : null };
+  });
+  const jobs = [];
+  for (const { id, dir, on, cfg, ch } of plans) {
+    writeJSON(path.join(dir, 'scene.json'), cfg);
+    log(`rendering ${id} (${cfg.duration}s, ${cfg.layer}${previewOnly ? ', preview' : ''})`);
+    const backdropPng = await on.backdropFor(cfg);
+    jobs.push({ id, dir, options: { kit, id, width: edit?.width || 3840, height: edit?.height || 2160, fps: edit?.fps || 30, quick: previewOnly, previewOnly, force: force(id), ...ch, ...on.spatial, backdropPng } });
+  }
+  const settled = await renderScenes(jobs);
+  const infos = [];
+  const errors = [];
+  for (let i = 0; i < settled.length; i++) {
+    const r = settled[i];
+    if (!r.ok) { errors.push({ id: ids[i], error: r.error }); continue; }
+    const info = { ...r.info, id: ids[i] };
+    if (info.qa?.errors?.length && !force(info.id)) {
+      errors.push({ id: info.id, error: new UserError(`graphic ${info.id} failed QA (inspect ${path.join(P.graphics, info.id, 'sheet.jpg')}):\n- ${info.qa.errors.join('\n- ')}`) });
+    } else {
+      infos.push(info);
+    }
+  }
+  const good = infos;
+  for (const info of good) {
+    const { dir, cfg } = plans[ids.indexOf(info.id)];
+    if (!publish || !(cfg.libraryId || (!cfg.template && process.env.CDEDIT_AGENT))) continue;
+    try {
+      info.libraryId = publishDesign(dir, cfg, info);
+      if (info.libraryId) log('Saved to Motion Gallery as ' + info.libraryId);
+    } catch (e) { info.qa.warnings.push('Gallery save skipped: ' + e.message); }
+  }
+  // Keep the timeline in step with what's placed. Re-read it: the app may have changed it while this rendered.
+  const fresh = fs.existsSync(P.timeline) ? trackEdit(readJSON(P.timeline)) : null;
+  let changed = false;
+  for (const info of good) {
+    const o = (fresh?.overlays || []).find((x) => x.id === info.id);
+    if (!o) continue;
+    const { placed, cfg, madeFrom } = plans[ids.indexOf(info.id)];
+    o.preview = P.rel(info.preview);
+    if (previewOnly) {
+      const master = o.file && !/(?:^|\/)preview\./.test(o.file) && fs.existsSync(P.abs(o.file));
+      if (!master) o.file = o.preview;
+      o.previewOnly = true;
+    } else {
+      o.file = P.rel(info.file);
+      delete o.previewOnly;
+    }
+    o.rendered = info.duration;
+    // A renderer without preview-only mode reports the last full render's time.
+    o.renderedAt = (previewOnly && !info.previewOnly ? null : info.renderedAt) || new Date().toISOString();
+    o.layer = info.layer;
+    if (cfg.minDur) o.minDur = cfg.minDur; else delete o.minDur;
+    // Background renders must not undo a newer drag/trim made while encoding.
+    if (dur && placed && o.dur === placed.dur) o.dur = info.duration;
+    if (madeFrom) { // still stale if the app changed it meanwhile
+      o.renderKey = madeFrom;
+      if (!previewOnly) o.masterRenderKey = madeFrom;
+    }
+    changed = true;
+  }
+  if (changed) saveEdit(P, fresh);
+  if (errors.length) {
+    const Kind = errors.every((e) => e.error instanceof UserError) ? UserError : Error;
+    throw new Kind(errors.map((e) => `${e.id}: ${e.error.message}`).join('\n'), { cause: errors[0].error });
+  }
+  return infos;
+}
+
+/** Makes the export-size masters the timeline still needs. Returns the timeline to export. */
+async function renderMasters(P, edit) {
+  const due = (e) => (e.overlays || []).filter((o) => o.scene && (needsMasterRender(o) || !fs.existsSync(P.abs(o.file))));
+  const todo = due(edit);
+  if (!todo.length) return edit;
+  const message = `Rendering ${todo.length} graphic${todo.length > 1 ? 's' : ''} at full size: ${todo.map((o) => o.id).join(', ')}`;
+  if (flags.progress === 'json') console.log(JSON.stringify({ phase: 'graphics', message })); else log(message);
+  // What's previewed already passed QA (or was kept on purpose): don't fail the export over it.
+  const seen = new Set(todo.filter((o) => !needsRender(o)).map((o) => o.id));
+  await renderGraphics(P, todo.map((o) => o.id), { force: (id) => seen.has(id) });
+  const fresh = loadEdit(P), left = due(fresh);
+  if (left.length) throw new UserError(`changed while rendering: ${left.map((o) => o.id).join(', ')}. Export again.`);
+  return fresh;
+}
+
 // ---- commands -------------------------------------------------------------------------------------------
 
 const commands = {
@@ -225,6 +594,10 @@ Placing
   zoom [ID] --at ... --dur S --to 1.15 [--focus 0.5,0.4] [--style push|punch]
            no ID: a new one with a free id. An ID that's already placed elsewhere needs --move (place too)
   remove ID
+  batch --ops JSON                                  several changes in one go (all or nothing; JSON on stdin works too):
+           [{"op":"place","id":"g1","at":"A1@12"}, {"op":"zoom","at":"out@40","dur":3,"to":1.15},
+            {"op":"remove","id":"b2"}, {"op":"clip","action":"remove|split|trim",...}, {"op":"set","values":{...}}]
+           (same names as the commands' flags)
 
 Graphics (brand scenes, rendered with the motion kit)
   graphic templates                                 indexed templates and props
@@ -233,7 +606,10 @@ Graphics (brand scenes, rendered with the motion kit)
   graphic new ID [--template NAME|--html] [--save library-name] [--props JSON] [--dur S] [--label L]
   graphic still ID [--t S] [--out F]                one frame (PNG, composited over A-roll for "over" when placed)
   graphic copy FROM TO                              a new graphic with FROM's scene and props
-  graphic render ID [--dur S] [--force]             final + preview + poster.jpg + beat-aware sheet.jpg + pixel QA
+  graphic render ID ... [--all-stale] [--preview|--full] [--dur S] [--force]
+                                                    preview + poster.jpg + beat-aware sheet.jpg + pixel QA, and the
+                                                    full-size master (--full; agents get previews by default, and
+                                                    the final export makes the masters it needs)
 
 B-roll library
   broll scan [--limit N]        index new clips (contact sheets); lists the ones still to describe
@@ -244,13 +620,14 @@ B-roll library
 Screen recordings
   screen windows                                             list shareable macOS windows & displays (ScreenCaptureKit)
   screen inspect --app NAME|--window ID|--url URL            inspect UI off-camera (AX coords / web CSS selectors)
-  screen record ID --actions JSON|@file [--fps 60] [--blur-text a,b] [--blur-selector s] [--no-auto-blur]
-                                                             scripted 60fps browser session + live DOM auto-blur
+  screen record ID --actions JSON|@file [--fps 30] [--blur-text a,b] [--blur-selector s] [--no-auto-blur]
+                                                             scripted browser session + live DOM auto-blur
   screen native ID [--app NAME|--window ID|--display 0] [--actions JSON|@file] [--seconds 8] [--fps 60] [--blur-text a,b] [--no-auto-blur] [--no-trim-pauses] [--show-cursor]
                                                              native ScreenCaptureKit 60fps Retina + 120Hz performer, pause trim & OCR blur
   screen blur ID [--file PATH] [--blur-text a,b]             scan a recording with Apple Vision OCR for sensitive regions
-  screen frame ID [--file PATH] [--fps N] [--blur-text a,b] [--blur-boxes JSON] [--no-auto-blur] [--trim-pauses] [--no-auto-zoom] [--zoom-scale 1.4] [--no-cursor]
+  screen frame ID [--file PATH] [--preview] [--fps N] [--blur-text a,b] [--blur-boxes JSON] [--no-auto-blur] [--trim-pauses] [--no-auto-zoom] [--zoom-scale 1.4] [--no-cursor]
                                                              10-bit 4:4:4 brand block + blur masks, spring cursor & auto-zoom
+                                                             (--preview: 1920x1080 at 30fps, for iterating)
 
 Look, check, export
   frame --t OUT_SECONDS [--out F] [--width 1280]   one frame of the final picture (PNG)
@@ -264,7 +641,8 @@ Look, check, export
   strip [--force]                                   filmstrip + waveform of each source (the editor's A-roll track)
   render [--draft] [--from T --to T] [--codec hevc|h264|prores] [--out F]
   publish get | save --data JSON | draft [--agent A]  titles, thumbnails, description and timestamps (Publish/)
-  finish --summary "..."                            check + previews + hand over to the app
+  finish --summary "..." [--no-changes]             check + previews + hand over to the app (--no-changes: only an
+                                                   answer, the timeline wasn't touched)
   settings [--brand-kit DIR] [--broll DIR]          per-Mac settings
   doctor                                            check the tools are installed`);
   },
@@ -276,7 +654,11 @@ Look, check, export
       ['brand kit', Object.values(kit.fonts).every(file => fs.existsSync(file)) ? kit.root : null], ['B-roll library', s.brollLibrary.length ? s.brollLibrary.filter((l) => fs.existsSync(l)).join(', ') || null : 'optional, unset'],
     ];
     let chrome = null;
-    try { const { chromium } = await import('playwright'); chrome = fs.existsSync(chromium.executablePath()) ? 'playwright chromium' : (fs.existsSync('/Applications/Google Chrome.app') ? 'Google Chrome' : null); } catch { chrome = null; }
+    try {
+      const { chromium } = await import('playwright');
+      const cached = cachedBrowsers();
+      chrome = fs.existsSync(chromium.executablePath()) ? 'playwright chromium' : (cached[0] ? `cached chromium (${path.basename(path.dirname(path.dirname(cached[0])))})` : (fs.existsSync('/Applications/Google Chrome.app') ? 'Google Chrome' : null));
+    } catch { chrome = null; }
     rows.push(['browser (screen recordings)', chrome]);
     out(rows.map(([k, v]) => `${v ? '✓' : '✗'} ${k}${v ? `: ${v}` : ''}`).join('\n'), Object.fromEntries(rows));
   },
@@ -461,18 +843,7 @@ Look, check, export
 
   async clip() {
     const P = requireProject(projectDir()), edit = loadEdit(P);
-    const t = (v, name) => { if (v == null || v === true) throw new UserError(`--${name} is needed`); return parseTime(v); };
-    let msg;
-    if (sub === 'split') { const id = splitClip(edit, t(flags.at, 'at')); if (!id) throw new UserError('no clip to split there (too close to a cut?)'); msg = `split: new clip ${id}`; }
-    else if (sub === 'remove') {
-      if (pos[2]) { if (!removeClip(edit, pos[2])) throw new UserError(`no clip ${pos[2]}`); msg = `removed clip ${pos[2]}`; }
-      else { if (!removeRange(edit, t(flags.from, 'from'), t(flags.to, 'to'))) throw new UserError('nothing removed (empty range, or it would remove everything)'); msg = `removed out ${flags.from}–${flags.to}`; }
-    } else if (sub === 'trim') {
-      const id = pos[2];
-      if (!id || !edit.clips.find((c) => c.id === id)) throw new UserError('usage: cdedit clip trim <clip id> [--in S] [--out S]  (source seconds)');
-      trimClip(edit, id, { in: flags.in != null ? num(flags.in, 'in') : undefined, out: flags.out != null ? num(flags.out, 'out') : undefined });
-      msg = `trimmed ${id}`;
-    } else throw new UserError('usage: cdedit clip split --at OUT | remove <id> | remove --from OUT --to OUT | trim <id> --in S --out S');
+    const msg = applyClip(edit, sub, pos[2], flags);
     const { errors } = check(edit);
     if (errors.length) throw new UserError('that would make edit.json invalid:\n- ' + errors.join('\n- '));
     saveEdit(P, edit);
@@ -629,48 +1000,13 @@ Look, check, export
     const P = requireProject(projectDir()), edit = loadEdit(P);
     const pairs = pos.slice(1);
     if (!pairs.length) throw new UserError('usage: cdedit set key=value ... [--override --reason "..."]');
-    const wantOverride = !!flags.override;
-    const reason = typeof flags.reason === 'string' ? flags.reason.trim() : '';
-    const recorded = [];
-    for (const p of pairs) {
+    const recorded = applySet(edit, pairs.map((p) => {
       const i = p.indexOf('=');
       if (i < 1) throw new UserError(`not key=value: ${p}`);
-      const k = p.slice(0, i), raw = p.slice(i + 1);
+      const raw = p.slice(i + 1);
       let v; try { v = JSON.parse(raw); } catch { v = raw; }
-      if (/^(clips|overlays|zooms|sources|version|rev|houseStyle|styleOverrides)$/.test(k)) {
-        throw new UserError(`set doesn't replace ${k} wholesale; use the specific commands`);
-      }
-      if (isStylePath(k)) {
-        const house = houseValueForPath(k);
-        if (house === undefined) {
-          throw new UserError(`${k} is part of the locked house style: set a specific leaf setting (e.g. grade.look, grade.strength, audio.preset, audio.lufs, audio.truePeak, sources.<id>.correct.exposure|temp|tint, overlays.<id>.correct.exposure|temp|tint)`);
-        }
-        const valErr = validateStyleValue(k, v);
-        if (valErr) throw new UserError(valErr);
-        const same = typeof v === 'number' && typeof house === 'number' ? Math.abs(v - house) < 1e-6 : v === house;
-        if (!same) {
-          if (!wantOverride || reason.length < 3) {
-            throw new UserError(`${k} is locked to the house style (${JSON.stringify(house)}). Only change it when the user explicitly asks: pass --override --reason "<why>" (this records the deviation in edit.json and surfaces it in the app)`);
-          }
-        }
-        // Apply to overlays by overlay id when path is overlays.<id>.correct.<field>
-        const om = k.match(/^overlays\.([^.]+)\.correct\.(exposure|temp|tint)$/);
-        if (om) {
-          const ov = (edit.overlays || []).find((x) => x.id === om[1]);
-          if (!ov) throw new UserError(`no overlay "${om[1]}"`);
-          if (!ov.correct) ov.correct = {};
-          ov.correct[om[2]] = v;
-        } else {
-          const sm = k.match(/^sources\.([^.]+)\.correct\.(exposure|temp|tint)$/);
-          if (sm && !edit.sources?.[sm[1]]) throw new UserError(`no source "${sm[1]}"`);
-          setPath(edit, k, v);
-        }
-        const rec = recordStyleOverride(edit, k, v, reason);
-        if (rec.overridden) recorded.push(`${k}=${JSON.stringify(v)} (${reason})`);
-      } else {
-        setPath(edit, k, v);
-      }
-    }
+      return [p.slice(0, i), v];
+    }), flags);
     const { errors } = check(edit);
     if (errors.length) throw new UserError('that would make edit.json invalid:\n- ' + errors.join('\n- '));
     saveEdit(P, edit);
@@ -686,124 +1022,24 @@ Look, check, export
 
   async place() {
     const P = requireProject(projectDir()), edit = loadEdit(P);
-    const id = sub || (flags.file ? freeId(edit, flags.kind === 'image' ? 'i' : flags.sync != null && flags.sync !== 'false' ? 'r' : 'b') : null);
-    if (!id || !/^[A-Za-z][\w-]{0,31}$/.test(id)) throw new UserError('usage: cdedit place [<id>] --at ... (id: letters, digits, - or _; leave it out with --file for a new one)');
-    const at = await resolveAt(P, edit);
-    const gdir = path.join(P.graphics, id), sdir = path.join(P.screens, id);
-    const prev = (edit.overlays || []).find((o) => o.id === id);
-    guardMove(prev, at, 'overlay');
-    let o = { ...(prev || {}), id, at };
-    if (fs.existsSync(path.join(gdir, 'scene.json'))) {
-      const sc = readJSON(path.join(gdir, 'scene.json'));
-      const file = ['render.mov', 'render.mp4'].map((f) => path.join(gdir, f)).find((f) => fs.existsSync(f));
-      if (!file) throw new UserError(`graphic ${id} isn't rendered yet: cdedit graphic render ${id}`);
-      const sceneEntry = fs.existsSync(path.join(gdir, 'scene.html')) ? 'scene.html' : 'scene.mjs';
-      Object.assign(o, { kind: sc.kind || 'graphic', layer: sc.layer, file: P.rel(file), scene: P.rel(path.join(gdir, sceneEntry)), rendered: sc.rendered, dur: flags.dur ? num(flags.dur, 'dur') : sc.duration, label: flags.label || sc.label || o.label });
-      if (sc.minDur) o.minDur = sc.minDur; else delete o.minDur;
-    } else if (fs.existsSync(path.join(sdir, 'screen.json'))) {
-      const framed = path.join(sdir, 'framed.mp4'), rec = path.join(sdir, 'recording.mp4');
-      const file = fs.existsSync(framed) ? framed : rec;
-      const pr = await probe(file);
-      Object.assign(o, { kind: 'screen', layer: 'full', file: P.rel(file), dur: flags.dur ? num(flags.dur, 'dur') : round3(pr.duration - (Number(flags.trim) || 0)), label: flags.label || o.label || readJSON(path.join(sdir, 'screen.json')).url || id });
-    } else {
-      if (!flags.file && !prev) throw new UserError(`nothing called ${id} in graphics/ or screens/: pass --file <path> --kind broll|image`);
-      const file = flags.file ? path.resolve(String(flags.file)) : P.abs(prev.file);
-      const pr = await probe(file);
-      const kind = flags.kind || prev?.kind || (pr.image ? 'image' : flags.sync != null && flags.sync !== 'false' ? 'screen' : 'broll');
-      if (!KINDS.includes(kind)) throw new UserError(`--kind must be one of ${KINDS.join(', ')}`);
-      Object.assign(o, { kind, layer: flags.layer || prev?.layer || 'full', file: P.rel(file), dur: flags.dur ? num(flags.dur, 'dur') : prev?.dur ?? 3, label: flags.label || prev?.label || path.basename(file) });
-      if (kind === 'broll') broll.markUsed(file, P.title);
-    }
-    if (flags.layer) o.layer = flags.layer;
-    if (flags.trim != null) o.trim = num(flags.trim, 'trim');
-    if (flags.speed != null) {
-      if (String(flags.speed).toLowerCase() === 'auto') {
-        const pf = o.file ? await probe(P.abs(o.file)).catch(() => null) : null;
-        const clipFps = pf?.video?.fps || 0;
-        const tlFps = edit.fps || 30;
-        if (clipFps > tlFps * 1.25) {
-          let sp = Math.max(0.25, Math.min(1, tlFps / clipFps));
-          for (const clean of [0.25, 0.5, 0.75]) if (Math.abs(sp - clean) < 0.025) sp = clean;
-          o.speed = round3(sp);
-        } else {
-          delete o.speed;
-        }
-      } else {
-        const sp = num(flags.speed, 'speed');
-        if (sp === 1) delete o.speed; else o.speed = sp;
-      }
-    }
-    if (flags.fade != null) { o.fadeIn = num(flags.fade, 'fade'); o.fadeOut = num(flags.fade, 'fade'); }
-    if (flags['fade-in'] != null) o.fadeIn = num(flags['fade-in'], 'fade-in');
-    if (flags['fade-out'] != null) o.fadeOut = num(flags['fade-out'], 'fade-out');
-    if (flags.fit) o.fit = flags.fit;
-    if (flags.motion) o.motion = flags.motion === 'none' ? undefined : flags.motion;
-    if (flags.volume != null) o.volume = num(flags.volume, 'volume');
-    if (flags.note) o.note = String(flags.note);
-    if (flags.focus) o.focus = String(flags.focus).split(',').map(Number);
-    if (flags.sync != null && flags.sync !== 'false') {
-      const file = P.abs(o.file);
-      const srcs = flags.sync === true ? Object.keys(edit.sources) : [String(flags.sync)];
-      let best = null;
-      for (const src of srcs) {
-        if (!edit.sources[src]) throw new UserError(`--sync: no source ${src}`);
-        const r = await syncFile(P, edit, file, src);
-        if (isGood(r) && (!best || r.confidence > best.confidence)) best = r;
-      }
-      if (flags['sync-start'] != null) best = { src: srcs[0], start: num(flags['sync-start'], 'sync-start') };
-      if (!best) throw new UserError(`${path.basename(file)} doesn't line up with the A-roll by sound (cdedit sync "${o.file}" shows why). Place it unsynced, or pass --sync-start <source seconds> if you know where it starts`);
-      o.sync = { src: best.src, start: best.start, duration: round3((await probe(file)).duration) };
-      delete o.trim;
-      if (!flags.kind && !prev?.kind) o.kind = 'screen';
-    } else if (flags.sync === 'false') delete o.sync;
-    if (flags.style) {
-      if (!OVERLAY_STYLES.includes(flags.style)) throw new UserError(`--style must be ${OVERLAY_STYLES.join(' or ')}`);
-      o.style = flags.style === 'full' ? undefined : flags.style;
-    }
-    if (flags['pip-pos']) {
-      if (!PIP_POSITIONS.includes(flags['pip-pos'])) throw new UserError(`--pip-pos must be ${PIP_POSITIONS.join(', ')}`);
-      o.pipPos = flags['pip-pos'] === 'bottom-right' ? undefined : flags['pip-pos'];
-    }
-    if (flags['pip-shape']) {
-      if (!PIP_SHAPES.includes(flags['pip-shape'])) throw new UserError(`--pip-shape must be ${PIP_SHAPES.join(' or ')}`);
-      o.pipShape = flags['pip-shape'] === 'circle' ? undefined : flags['pip-shape'];
-    }
-    if (flags['pip-size'] != null) o.pipSize = num(flags['pip-size'], 'pip-size');
-    if (o.sync && !flags.label && !prev?.label) o.label = path.basename(o.file).replace(/\.[^.]+$/, '');
-    edit.overlays = (edit.overlays || []).filter((x) => x.id !== id).concat(o);
+    const { id, used } = await applyPlace(P, edit, sub, flags);
     // An edge a few frames short of a cut leaves a sliver of face before the jump: put it on the cut.
-    let snapped = [];
-    if (o.layer === 'full' && !flags['no-snap']) {
-      let cap;
-      if (o.file && !o.scene && !o.sync) { const pf = await probe(P.abs(o.file)).catch(() => null); if (pf && !pf.image) cap = pf.duration; }
-      snapped = fixSlivers(edit, { only: [id], maxDur: cap ? { [id]: cap } : {}, grow: true });
-    }
-    const placed = edit.overlays.find((x) => x.id === id) || o;
+    const snapped = flags['no-snap'] ? [] : await snapPlaced(P, edit, [id]);
+    const placed = edit.overlays.find((x) => x.id === id);
     const { errors, warnings } = check(edit);
     const mine = errors.filter((e) => e.includes(id));
     if (mine.length) throw new UserError(`can't place ${id}:\n- ${mine.join('\n- ')}`);
     saveEdit(P, edit);
-    const s = srcToOut(layout(edit), placed.at);
+    if (used) broll.markUsed(used, P.title);
     const snapNote = snapped.map((x) => (x.kind === 'transition'
       ? `\n  ↦ ${x.edge} overlapped ${x.gap.toFixed(2)} s across ${x.other}'s transition onto ${tc(x.to)} (animates into ${x.other}, not A-roll)`
       : `\n  ↦ ${x.edge === 'end' ? 'end' : 'start'} moved ${x.gap.toFixed(2)} s onto ${x.other ? x.other + "'s edge" : 'the cut'} at ${tc(x.to)} (no A-roll flash; --no-snap to reject instead)`)).join('') + (snapped.length && needsRender(placed) ? `\n  ↦ its length changed: cdedit graphic render ${id}` : '');
-    out(`placed ${placed.id} (${placed.kind}, ${placed.layer}${placed.speed && placed.speed !== 1 ? `, ${placed.speed}×` : ''}) at ${tc(s.t)} for ${placed.dur}s${snapNote}${warnings.filter((w) => w.includes(id)).map((w) => `\n  ⚠ ${w}`).join('')}${errors.length ? `\n  (other errors remain: cdedit check)` : ''}`, placed);
+    out(`${describePlaced(edit, placed)}${snapNote}${warnings.filter((w) => w.includes(id)).map((w) => `\n  ⚠ ${w}`).join('')}${errors.length ? `\n  (other errors remain: cdedit check)` : ''}`, placed);
   },
 
   async zoom() {
     const P = requireProject(projectDir()), edit = loadEdit(P);
-    const id = sub || freeId(edit, 'z');
-    const at = await resolveAt(P, edit);
-    guardMove((edit.zooms || []).find((x) => x.id === id), at, 'zoom');
-    const z = { id, at, dur: num(flags.dur ?? 2.5, 'dur'), to: num(flags.to ?? 1.15, 'to'), style: flags.style || 'push' };
-    if (flags.focus) z.focus = String(flags.focus).split(',').map(Number);
-    if (flags.note) z.note = String(flags.note);
-    edit.zooms = (edit.zooms || []).filter((x) => x.id !== id).concat(z);
-    if (editStyle(P) === 'standard') {
-      const zooms = resolveZooms(edit), added = zooms.find(z => z.id === id);
-      const near = added && zooms.find(z => z.id !== id && Math.abs(z.start - added.start) < 45);
-      if (near) throw new UserError('Standard leaves 45 seconds between zooms. Skip this one or move it away from ' + near.id);
-    }
+    const id = await applyZoom(P, edit, sub, flags);
     const snappedZ = !flags['no-snap'] ? fixPushZooms(edit, { only: [id] }) : [];
     const { errors } = check(edit);
     const mine = errors.filter((e) => e.includes(id));
@@ -811,7 +1047,7 @@ Look, check, export
     saveEdit(P, edit);
     const warn = check(edit).warnings.filter((w) => new RegExp(`\\b${id}\\b`).test(w));
     const snapNote = snappedZ.map((x) => `\n  ↦ end snapped ${x.gap >= 0 ? '+' : ''}${x.gap.toFixed(2)} s onto the cut at ${tc(x.to)} (no snap-back jump)`).join('');
-    out(`zoom ${id} at ${tc(srcToOut(layout(edit), at).t)} for ${edit.zooms.find((k) => k.id === id).dur}s to ${z.to}${snapNote}${warn.length ? `\n⚠ ${warn.join('\n⚠ ')}` : ''}`);
+    out(`${describeZoom(edit, edit.zooms.find((k) => k.id === id))}${snapNote}${warn.length ? `\n⚠ ${warn.join('\n⚠ ')}` : ''}`);
   },
 
   async remove() {
@@ -819,6 +1055,77 @@ Look, check, export
     if (!removeItem(edit, sub)) throw new UserError(`nothing called ${sub} on the timeline`);
     saveEdit(P, edit);
     out(`removed ${sub}`);
+  },
+
+  /** Several timeline changes in one go: all of them land, or none. */
+  async batch() {
+    const P = requireProject(projectDir()), edit = loadEdit(P);
+    let raw = flags.ops;
+    if (raw == null || raw === true || raw === '-') {
+      if (process.stdin.isTTY) throw new UserError('usage: cdedit batch --ops \'[{ "op": "zoom", "at": "A1@12", "dur": 3 }, ...]\'  (or pipe the JSON in)');
+      raw = fs.readFileSync(0, 'utf8');
+    }
+    const ops = jsonFlag(raw, 'ops');
+    if (!Array.isArray(ops) || !ops.length) throw new UserError('--ops must be a JSON array with at least one operation');
+    const before = new Set(check(edit).errors);
+    const placed = new Set(), zooms = new Set(), fixed = new Set(), used = [], lines = [];
+    let cutsChanged = false;
+    for (const [i, item] of ops.entries()) {
+      try {
+        const { op, id, f } = readOp(item);
+        if (op === 'place') {
+          const r = await applyPlace(P, edit, id, f);
+          placed.add(r.id);
+          if (f['no-snap']) fixed.add(r.id); else fixed.delete(r.id);
+          if (r.used) used.push(r.used);
+          lines.push(() => { const o = edit.overlays.find((x) => x.id === r.id); return o ? describePlaced(edit, o) : `placed ${r.id} (removed again)`; });
+        } else if (op === 'zoom') {
+          const z = await applyZoom(P, edit, id, f);
+          zooms.add(z);
+          if (f['no-snap']) fixed.add(z); else fixed.delete(z);
+          lines.push(() => { const k = edit.zooms.find((x) => x.id === z); return k ? describeZoom(edit, k) : `zoom ${z} (removed again)`; });
+        } else if (op === 'remove') {
+          if (!removeItem(edit, id)) throw new UserError(`nothing called ${id} on the timeline`);
+          lines.push(() => `removed ${id}`);
+        } else if (op === 'clip') {
+          const msg = applyClip(edit, item.action, id, f);
+          cutsChanged = true;
+          lines.push(() => msg);
+        } else {
+          const recorded = applySet(edit, Object.entries(item.values), f);
+          lines.push(() => `set ${Object.entries(item.values).map(([k, v]) => `${k}=${JSON.stringify(v)}`).join(' ')}${recorded.length ? ' (house-style override recorded)' : ''}`);
+        }
+      } catch (e) {
+        if (!(e instanceof UserError)) throw e;
+        throw new UserError(`operation ${i + 1} (${[item?.op, item?.action, item?.id].filter(Boolean).join(' ') || 'unknown'}): ${e.message}\nNothing was changed.`);
+      }
+    }
+    // Snap once everything is in place: an operation may rely on a later one.
+    const free = (xs) => xs.filter((id) => !fixed.has(id));
+    const snapped = await snapPlaced(P, edit, free([...placed]));
+    if (cutsChanged) {
+      const maxDur = fileLengths(edit, (await overlayFiles(P, edit)).files);
+      snapped.push(...fixSlivers(edit, { only: free((edit.overlays || []).filter((o) => !o.user).map((o) => o.id)), maxDur }));
+    }
+    snapped.push(...fixPushZooms(edit, { only: free(cutsChanged ? (edit.zooms || []).map((z) => z.id) : [...zooms]) }));
+    const { errors, warnings } = check(edit);
+    const touched = [...placed, ...zooms];
+    const about = (m) => touched.some((id) => new RegExp(`(^|[^\\w-])${id.replace(/[^\w-]/g, '\\$&')}(?![\\w-])`).test(m));
+    const bad = errors.filter((e) => !before.has(e) || about(e));
+    if (bad.length) throw new UserError(`that would make edit.json invalid, so nothing was changed:\n- ${bad.join('\n- ')}`);
+    saveEdit(P, edit);
+    for (const file of used) broll.markUsed(file, P.title);
+    const done = lines.map((line) => line());
+    const stale = edit.overlays.filter((o) => placed.has(o.id) && needsRender(o)).map((o) => o.id);
+    const notes = warnings.filter(about), lay = layout(edit);
+    out([
+      `✓ ${ops.length} operation${ops.length > 1 ? 's' : ''} (${lay.clips.length} clips, ${tc(lay.duration)})`,
+      ...done.map((l) => `  ${l}`),
+      ...snapped.map((x) => `  ↦ ${x.id}: ${x.edge || 'end'} snapped to ${tc(x.to)}`),
+      ...(stale.length ? [`  ↦ length changed: cdedit graphic render ${stale.join(' ')}`] : []),
+      ...notes.map((w) => `  ⚠ ${w}`),
+      ...(errors.length ? ['  (other errors remain: cdedit check)'] : []),
+    ].join('\n'), { applied: done, snapped, stale, warnings: notes });
   },
 
   async gallery() {
@@ -847,6 +1154,21 @@ Look, check, export
       return out(rows.map(({ template: t, blocked }) =>
         `## ${t.id} (${t.category}, ${t.layer}, ${t.duration}s)${blocked ? ' — recent repeat, skip' : ''}\n${t.description}\n${JSON.stringify(t.propsSchema || t.defaults)}`
       ).join('\n\n') || 'No matches. Try a broader description.', rows);
+    }
+    if (sub === 'render') {
+      // Masters are only needed at export (cdedit render makes them), so the agent gets previews unless it asks.
+      const previewOnly = !flags.full && !!(flags.preview || flags.quick || process.env.CDEDIT_AGENT);
+      const ids = [...new Set(pos.slice(2))];
+      if (flags['all-stale']) {
+        for (const o of loadEdit(P).overlays || []) if ((flags.full ? needsMasterRender : needsRender)(o) && !ids.includes(o.id)) ids.push(o.id);
+        if (!ids.length) return out('nothing to render: every graphic is up to date', []);
+      }
+      if (!ids.length || ids.some((x) => !/^[A-Za-z][\w-]{0,31}$/.test(x))) throw new UserError('usage: cdedit graphic render <id> [<id> ...] [--all-stale] [--preview|--full] [--dur S] [--force]');
+      const infos = await renderGraphics(P, ids, { previewOnly, dur: flags.dur ? num(flags.dur, 'dur') : undefined, force: () => !!flags.force, publish: !flags.quick && !flags.force });
+      return out(infos.map((info) => {
+        const qaWarns = info.qa?.warnings?.length ? `\nQA warnings:\n- ${info.qa.warnings.join('\n- ')}` : '';
+        return `rendered ${info.id}: ${info.duration}s in ${info.seconds}s\n  ${info.file || `${info.preview} (preview; the export makes the full-size master)`}\n  look at: ${path.join(P.graphics, info.id, 'sheet.jpg')}${qaWarns}`;
+      }).join('\n'), infos.length === 1 ? infos[0] : infos);
     }
     if (!id || !/^[A-Za-z][\w-]{0,31}$/.test(id)) throw new UserError(`usage: cdedit graphic ${sub || 'new|render|still'} <id>`);
     const dir = path.join(P.graphics, id);
@@ -886,22 +1208,6 @@ Look, check, export
       const entryFile = cfg.html ? 'scene.html' : 'scene.mjs';
       return out(`graphics/${id}: ${cfg.html ? `html${cfg.template ? ` (${cfg.template})` : ''}` : (cfg.template || 'custom')} scene, ${cfg.layer}, ${cfg.duration}s\nedit ${path.join(dir, entryFile)} or its props in scene.json, look with: cdedit graphic still ${id}`, cfg);
     }
-    // Changes made in the editor live on the placed overlay: props over scene.json's, position, animation.
-    const placed = (edit?.overlays || []).find((x) => x.id === id && x.scene);
-    const changes = (cfg) => ({ props: placed?.props ? { ...(cfg.props || {}), ...placed.props } : cfg.props || {}, element: placed && (placed.transform || placed.anim) ? { transform: placed.transform, anim: placed.anim } : null });
-    const ctxSpatial = edit ? sceneContext(edit, placed || { layer: 'over', at: { src: Object.keys(edit.sources || {})[0], t: 0 } }) : { face: null, pipRect: null };
-    const backdropFor = async (cfg) => {
-      const layer = placed?.layer || cfg.layer || 'full';
-      if (layer !== 'over' || !edit?.clips?.length) return null;
-      const lay = layout(edit);
-      const outT = placed ? srcToOut(lay, placed.at).t + Math.min(1, (placed.dur || 2) * 0.4) : Math.min(lay.duration * 0.25, 5);
-      const f = path.join(P.work, `backdrop-${id}.png`);
-      try {
-        const bare = { ...edit, overlays: (edit.overlays || []).filter((o) => o.layer === 'full' && o.id !== id) };
-        await renderFrame(P, bare, outT, f, { width: 1280 });
-        return f;
-      } catch { return null; }
-    };
     if (sub === 'copy') {
       // cdedit graphic copy FROM TO: a new graphic with FROM's scene and settings (to place again).
       const to = pos[3];
@@ -919,51 +1225,13 @@ Look, check, export
     }
     if (sub === 'still') {
       const cfg = readJSON(path.join(dir, 'scene.json'), {});
+      const { placed, changes, spatial, backdropFor } = graphicOnTimeline(P, edit, id);
       const duration = placed?.dur ?? cfg.duration ?? 5;
       const t = flags.t != null ? num(flags.t, 't') : Math.max(0, duration * 0.72);
       const file = flags.out ? path.resolve(flags.out) : path.join(dir, `still-${t.toFixed(2)}.png`);
       const backdropPng = await backdropFor(cfg);
-      await sceneStill(dir, t, file, { kit, width: Number(flags.width || 1280), fps: edit?.fps || 30, duration, ...changes(cfg), ...ctxSpatial, backdropPng });
+      await sceneRender.sceneStill(dir, t, file, { kit, width: Number(flags.width || 1280), fps: edit?.fps || 30, duration, ...changes(cfg), ...spatial, backdropPng });
       return out(file);
-    }
-    if (sub === 'render') {
-      const cfg = readJSON(path.join(dir, 'scene.json'), {});
-      const ch = changes(cfg);
-      if (placed && !flags.dur) cfg.duration = placed.dur;
-      cfg.minDur = minDuration(dir, ch.props) ?? undefined;
-      if (flags.dur) {
-        const d = num(flags.dur, 'dur');
-        if (cfg.minDur && d < cfg.minDur - 0.02) throw new UserError(`${id} can't be ${d}s: its last beat needs ${cfg.minDur}s (move the beats earlier in props to make it shorter)`);
-        cfg.duration = d;
-      }
-      if (cfg.minDur && cfg.duration < cfg.minDur - 0.02) throw new UserError(`${id} is ${cfg.duration}s but its last beat needs ${cfg.minDur}s: lengthen it (--dur) or move the beats earlier`);
-      writeJSON(path.join(dir, 'scene.json'), cfg);
-      log(`rendering ${id} (${cfg.duration}s, ${cfg.layer})`);
-      const madeFrom = placed ? renderKey({ ...placed, dur: cfg.duration }) : null;
-      const backdropPng = await backdropFor(cfg);
-      const info = await renderScene(dir, { kit, id, width: edit?.width || 3840, height: edit?.height || 2160, fps: edit?.fps || 30, quick: !!flags.quick, force: !!flags.force, ...ch, ...ctxSpatial, backdropPng });
-      if (!flags.quick && !flags.force && (cfg.libraryId || (!cfg.template && process.env.CDEDIT_AGENT))) {
-        try {
-          info.libraryId = publishDesign(dir, cfg, info);
-          if (info.libraryId) log('Saved to Motion Gallery as ' + info.libraryId);
-        } catch (e) { info.qa.warnings.push('Gallery save skipped: '+e.message); }
-      }
-      // Keep the timeline in step if it's placed. Re-read it: the app may have changed it while this rendered.
-      const fresh = fs.existsSync(P.timeline) ? readJSON(P.timeline) : null;
-      if (fresh) {
-        const edit = trackEdit(fresh);
-        const o = (edit.overlays || []).find((x) => x.id === id);
-        if (o) {
-          o.file = P.rel(info.file || P.abs(o.file)); o.rendered = info.duration; o.renderedAt = info.renderedAt || new Date().toISOString(); o.layer = info.layer; o.preview = P.rel(info.preview);
-          if (cfg.minDur) o.minDur = cfg.minDur; else delete o.minDur;
-          // Background renders must not undo a newer drag/trim made while encoding.
-          if (flags.dur && placed && o.dur === placed.dur) o.dur = info.duration;
-          if (madeFrom && !flags.quick) o.renderKey = madeFrom; // still stale if the app changed it meanwhile
-          saveEdit(P, edit);
-        }
-      }
-      const qaWarns = info.qa?.warnings?.length ? `\nQA warnings:\n- ${info.qa.warnings.join('\n- ')}` : '';
-      return out(`rendered ${id}: ${info.duration}s in ${info.seconds}s\n  ${info.file || '(quick: preview only)'}\n  look at: ${path.join(dir, 'sheet.jpg')}${qaWarns}`, info);
     }
     throw new UserError('usage: cdedit graphic templates|search|plan|new|still|render');
   },
@@ -1038,7 +1306,7 @@ Look, check, export
       const actions = readActions(flags.actions);
       const meta = await recordWeb(dir, {
         actions,
-        fps: Number(flags.fps || 60),
+        fps: Number(flags.fps || 30),
         autoBlur: !flags['no-auto-blur'],
         blurText: csvFlag(flags['blur-text']),
         blurSelectors: csvFlag(flags['blur-selector']),
@@ -1088,6 +1356,7 @@ Look, check, export
         W: edit?.width || 3840,
         H: edit?.height || 2160,
         fps: flags.fps != null ? num(flags.fps, 'fps') : undefined,
+        preview: !!flags.preview,
         autoZoom: !flags['no-auto-zoom'],
         zoomScale: flags['zoom-scale'] != null ? num(flags['zoom-scale'], 'zoom-scale') : 1.4,
         cursor: !flags['no-cursor'],
@@ -1098,7 +1367,7 @@ Look, check, export
         inputFile: flags.file ? path.resolve(String(flags.file)) : undefined,
         log,
       });
-      return out(`framed ${id} (${r.fps}fps, 10-bit HEVC${r.cursor ? ', smooth cursor' : ''}${r.zooms ? `, ${r.zooms} auto-zooms` : ''}${r.blurs ? `, ${r.blurs} blur masks` : ''}): ${r.file}`, r);
+      return out(`framed ${id} (${flags.preview ? `${r.width}x${r.height} preview: frame it again without --preview before the export, ` : ''}${r.fps}fps, 10-bit HEVC${r.cursor ? ', smooth cursor' : ''}${r.zooms ? `, ${r.zooms} auto-zooms` : ''}${r.blurs ? `, ${r.blurs} blur masks` : ''}): ${r.file}`, r);
     }
     throw new UserError('usage: cdedit screen windows|inspect|record|native|blur|frame <id>');
   },
@@ -1162,10 +1431,13 @@ Look, check, export
       }
       flags.out = path.join(process.env.CDEDIT_WORK, 'review.mp4');
     }
-    const P = requireProject(projectDir()), edit = loadEdit(P);
+    const P = requireProject(projectDir());
+    let edit = loadEdit(P);
     const codec = flags.codec || loadSettings().defaults.exportCodec || 'hevc';
-    const stale = (edit.overlays || []).filter(needsRender);
-    if (stale.length) throw new UserError(`not rendered yet, or changed since: ${stale.map((o) => o.id).join(', ')}. Run: ${stale.map((o) => `cdedit graphic render ${o.id}`).join(' && ')}`);
+    if (flags.draft) {
+      const stale = (edit.overlays || []).filter(needsRender).map((o) => o.id);
+      if (stale.length) throw new UserError(`not rendered yet, or changed since: ${stale.join(', ')}. Run: cdedit graphic render ${stale.join(' ')}`);
+    } else edit = await renderMasters(P, edit);
     let last = 0;
     const r = await render(P, edit, {
       quality: flags.draft ? 'draft' : 'final', codec, out: flags.out ? path.resolve(flags.out) : undefined,
@@ -1175,7 +1447,7 @@ Look, check, export
         if (p.phase === 'video' && Date.now() - last > 2000) { last = Date.now(); log(p.message); } else if (p.phase !== 'video' && p.message) log(p.message);
       },
     });
-    out(`${r.file}\n${tc(r.duration)} at ${r.width}x${r.height} (${r.codec}) in ${Math.round(r.seconds)}s · voice ${r.loudness.after.toFixed(1)} LUFS, peak ${r.loudness.truePeak.toFixed(1)} dBTP`, r);
+    out(`${r.file}\n${tc(r.duration)} at ${r.width}x${r.height} (${r.codec}) in ${Math.round(r.seconds)}s${r.loudness.cached ? '' : ` · voice ${r.loudness.after.toFixed(1)} LUFS, peak ${r.loudness.truePeak.toFixed(1)} dBTP`}`, r);
   },
 
   async review() {
@@ -1248,12 +1520,15 @@ Look, check, export
 
   async finish() {
     const P = requireProject(projectDir()), edit = loadEdit(P);
+    // An answer without edits: the timeline and its previews are as they were, so just hand the job back.
+    if (flags['no-changes']) {
+      finishJob(P.job, { summary: typeof flags.summary === 'string' ? flags.summary : undefined });
+      return out('✓ ready: no changes to the timeline');
+    }
     const { files, offline } = await overlayFiles(P, edit);
     // Cut changes after placing can leave an overlay a few frames short of a cut: put those edges on the cut
     // (only on what the agent placed; the person's own elements just get the warning).
-    const maxDur = {};
-    for (const o of edit.overlays || []) if (o.file && files[o.file]?.duration && !files[o.file].image) maxDur[o.id] = files[o.file].duration;
-    const snapped = fixSlivers(edit, { maxDur });
+    const snapped = fixSlivers(edit, { maxDur: fileLengths(edit, files) });
     for (const x of snapped) log(x.kind === 'transition' ? `${x.id}: ${x.edge} overlapped ${x.gap.toFixed(2)} s across ${x.other}'s transition onto ${tc(x.to)}` : `${x.id}: ${x.edge} moved ${x.gap.toFixed(2)} s onto ${x.other ? x.other + "'s edge" : 'the cut'} at ${tc(x.to)}`);
     for (const x of fixPushZooms(edit)) log(`${x.id}: push zoom end snapped onto the cut at ${tc(x.to)}`);
     const r = check(edit, { files });
@@ -1261,7 +1536,7 @@ Look, check, export
     checkMotion(P, edit, r);
     r.warnings.push(...offlineWarning(offline));
     const stale = (edit.overlays || []).filter(needsRender);
-    if (stale.length) throw new UserError(`not finished: render ${stale.map((o) => `cdedit graphic render ${o.id}`).join(', ')}`);
+    if (stale.length) throw new UserError(`not finished, graphics changed since their preview: cdedit graphic render ${stale.map((o) => o.id).join(' ')}`);
     if (r.errors.length) throw new UserError(`not finished, edit.json has errors:\n- ${r.errors.join('\n- ')}`);
     jobUpdate(P.job, { phase: 'finish', message: 'Making previews' });
     await makeProxies(P, edit, { log });

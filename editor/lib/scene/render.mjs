@@ -8,13 +8,13 @@
 //     poster.jpg   the held frame, sheet.jpg  six frames for checking (over a grey plate when "over")
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { createCanvas } from '@napi-rs/canvas';
 import { FFMPEG, readJSON, writeJSON, UserError } from '../util.mjs';
 import { ensureFonts, makeApi, drawElement, alphaBounds, holdTime, W, H } from './runtime.mjs';
 import { sheetTimestamps, inspectFrame, evaluateSceneQA, frameDiff } from './qa.mjs';
-import { renderHtmlScene, htmlStill } from './html.mjs';
+import { renderHtmlScene, htmlStill, launchHtmlBrowser } from './html.mjs';
 
 function ffmpegSink(args) {
   const p = spawn(FFMPEG(), args, { stdio: ['pipe', 'ignore', 'pipe'] });
@@ -24,10 +24,82 @@ function ffmpegSink(args) {
     p.on('error', reject);
     p.on('close', (code) => (code === 0 ? resolve() : reject(new Error('ffmpeg (graphic) failed:\n' + err.trim().split('\n').slice(-10).join('\n')))));
   });
+  done.catch(() => {}); // reported by end(); an encoder dying mid-render must not be an unhandled rejection
   // Swallow EPIPE so a failed encoder reports its own error instead of crashing the renderer.
   p.stdin.on('error', () => {});
-  const write = (buf) => new Promise((res) => (p.stdin.write(buf) ? res() : p.stdin.once('drain', res)));
-  return { write, end: () => { p.stdin.end(); return done; }, done };
+  // Resolves on 'close' too: a dead encoder never drains.
+  const write = (buf) => new Promise((res) => {
+    if (p.stdin.destroyed || p.stdin.write(buf)) return res();
+    const go = () => { p.stdin.off('drain', go); p.stdin.off('close', go); res(); };
+    p.stdin.on('drain', go); p.stdin.on('close', go);
+  });
+  return { write, end: () => { if (!p.stdin.writableEnded) p.stdin.end(); return done; } };
+}
+
+let unpremultiply = null;
+/** Filters that turn canvas pixels (premultiplied) into straight alpha. Newer ffmpegs skip frames not tagged premultiplied. */
+function unpremultiplyFilter() {
+  if (unpremultiply == null) {
+    const tag = /\balpha_mode\b/.test(spawnSync(FFMPEG(), ['-hide_banner', '-h', 'filter=setparams'], { encoding: 'utf8' }).stdout || '');
+    unpremultiply = `${tag ? 'setparams=alpha_mode=premultiplied,' : ''}format=gbrap,unpremultiply=inplace=1,`;
+  }
+  return unpremultiply;
+}
+
+/**
+ * The frame size a render draws at. A preview-only render (`previewOnly`, or the gallery's `quick`) draws straight
+ * at the preview's size; `masterScale` stays the final render's, so image sharpness is judged for the real output.
+ */
+export function renderSize(o) {
+  const width = o.width || 3840, height = o.height || 2160;
+  const pw = o.previewWidth || 960, ph = Math.round(pw * height / width / 2) * 2;
+  const preview = !!(o.previewOnly || o.quick);
+  return { preview, pw, ph, outW: preview ? pw : width, outH: preview ? ph : height, masterScale: width / W };
+}
+
+/**
+ * Opens the encoders for a graphic (the final file unless `preview`, and the preview) and removes the old files.
+ * `input`: ffmpeg's input options for the piped frames; `pre`: filters that turn them into straight-alpha RGBA.
+ */
+export function openEncoders(dir, { input, pre = '', over, preview, outW, outH, pw, ph, fps }) {
+  for (const f of ['render.mov', 'render.mp4', 'preview.mov', 'preview.mp4']) fs.rmSync(path.join(dir, f), { force: true });
+  const finalFile = path.join(dir, over ? 'render.mov' : 'render.mp4');
+  const previewFile = path.join(dir, over ? 'preview.mov' : 'preview.mp4');
+  const open = (vf, codec, file) => ffmpegSink(['-hide_banner', '-v', 'error', '-y', ...input, '-framerate', String(fps), '-i', '-', '-vf', pre + vf, ...codec,
+    '-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709', file]);
+  const sinks = [];
+  if (!preview) {
+    sinks.push(open(`scale=${outW}:${outH}:out_color_matrix=bt709:out_range=tv,${over ? 'format=yuva444p10le' : 'format=yuv420p10le,noise=c0s=3:allf=t'}`,
+      over ? ['-c:v', 'prores_ks', '-profile:v', '4444', '-qscale:v', '6', '-vendor', 'apl0'] : ['-c:v', 'hevc_videotoolbox', '-profile:v', 'main10', '-b:v', '50M', '-tag:v', 'hvc1', '-pix_fmt', 'p010le'], finalFile));
+  }
+  sinks.push(open(`scale=${pw}:${ph}:flags=lanczos${over ? ',format=bgra' : ',scale=out_color_matrix=bt709:out_range=tv,format=nv12'}`,
+    over ? ['-c:v', 'hevc_videotoolbox', '-alpha_quality', '0.8', '-b:v', '6M', '-tag:v', 'hvc1'] : ['-c:v', 'h264_videotoolbox', '-b:v', '5M', '-g', '15'], previewFile));
+  return {
+    finalFile, previewFile,
+    write: (buf) => Promise.all(sinks.map((s) => s.write(buf))),
+    /** Finishes the files; throws if an encoder failed. */
+    end: () => Promise.all(sinks.map((s) => s.end())),
+    /** Lets the encoders exit after a failed render, so none is left holding the process open. */
+    abort: () => Promise.allSettled(sinks.map((s) => s.end())),
+  };
+}
+
+/** Enforces the QA gate, records the render in scene.json and returns its info. */
+export function finishRender(dir, o, { cfg, duration, layer, fps, size, frames, t0, enc, qa, html }) {
+  // The gallery's quick previews skip the gate; an agent's previews don't.
+  if (qa.errors.length && !o.force && (o.previewOnly || !o.quick)) {
+    throw new UserError(`${html ? 'HTML ' : ''}graphic QA failed (inspect ${path.join(dir, 'sheet.jpg')}):\n- ${qa.errors.join('\n- ')}`);
+  }
+  const renderedAt = new Date().toISOString();
+  const kind = html ? { html: true } : {};
+  const record = size.preview
+    ? { rendered: cfg.rendered ?? null, previewRendered: duration, previewRenderedAt: renderedAt }
+    : { rendered: duration, masterRendered: duration, renderedAt };
+  writeJSON(path.join(dir, 'scene.json'), { ...cfg, ...kind, duration, layer, ...record, qa: { warnings: qa.warnings, metrics: qa.metrics } });
+  return {
+    duration, layer, fps, width: size.outW, height: size.outH, frames, seconds: Math.round((Date.now() - t0) / 100) / 10,
+    previewOnly: size.preview, file: size.preview ? null : enc.finalFile, preview: enc.previewFile, renderedAt, ...kind, qa,
+  };
 }
 
 export async function loadScene(dir) {
@@ -41,7 +113,8 @@ export async function loadScene(dir) {
 
 /**
  * @param {string} dir   the graphic's folder
- * @param {object} o     { kit, width, height, fps, duration?, layer?, previewWidth?, quick? (preview + poster only),
+ * @param {object} o     { kit, width, height, fps, duration?, layer?, previewWidth?, previewOnly? (preview + stills at the
+ *                         preview's size, no final file), quick? (the same without the QA gate, for the gallery),
  *                         props? (instead of scene.json's), element? { transform, anim } (the editor's changes),
  *                         face?, pipRect?, backdropPng?, force?, id? }
  */
@@ -54,8 +127,8 @@ export async function renderScene(dir, o) {
   if (!(duration > 0.2 && duration < 120)) throw new UserError(`duration ${duration}s is out of range`);
   if (!['full', 'over'].includes(layer)) throw new UserError('layer must be "full" or "over"');
   ensureFonts(o.kit);
-  const outW = o.width || 3840, outH = o.height || 2160;
-  const scale = outW / W;
+  const size = renderSize(o), { outW, outH } = size;
+  const scale = outW / W, toMaster = size.masterScale / scale;
   const api = makeApi({ kit: o.kit, duration, fps, scale, face: o.face || null, pipRect: o.pipRect || null });
   const props = o.props || cfg.props || {};
   if (mod.setup) await mod.setup(api, props, { dir });
@@ -73,7 +146,7 @@ export async function renderScene(dir, o) {
       let sw = img.width, sh = img.height, dw = img.width, dh = img.height;
       if (a.length === 5) { dw = a[3]; dh = a[4]; }
       else if (a.length === 9) { sw = a[3]; sh = a[4]; dw = a[7]; dh = a[8]; }
-      const physW = Math.abs(dw) * sx, physH = Math.abs(dh) * sy;
+      const physW = Math.abs(dw) * sx * toMaster, physH = Math.abs(dh) * sy * toMaster;
       const ratio = Math.max(physW / Math.max(1, Math.abs(sw)), physH / Math.max(1, Math.abs(sh)));
       const key = `${img.width}x${img.height}`;
       const prev = upscaled.get(key);
@@ -82,24 +155,10 @@ export async function renderScene(dir, o) {
     return origDrawImage(...a);
   };
   const n = Math.max(1, Math.round(duration * fps));
-  const pw = o.previewWidth || 960, ph = Math.round(pw * outH / outW / 2) * 2;
   const over = layer === 'over';
-  const rawIn = ['-hide_banner', '-v', 'error', '-y', '-f', 'rawvideo', '-pix_fmt', 'rgba', '-s', `${outW}x${outH}`, '-framerate', String(fps), '-i', '-'];
-  const unpremul = over ? 'format=gbrap,unpremultiply=inplace=1,' : '';
-  for (const f of ['render.mov', 'render.mp4', 'preview.mov', 'preview.mp4']) fs.rmSync(path.join(dir, f), { force: true });
-  const finalFile = path.join(dir, over ? 'render.mov' : 'render.mp4');
-  const previewFile = path.join(dir, over ? 'preview.mov' : 'preview.mp4');
-  const sinks = [];
-  if (!o.quick) {
-    sinks.push(ffmpegSink([...rawIn, '-vf', over
-      ? `${unpremul}scale=out_color_matrix=bt709:out_range=tv,format=yuva444p10le`
-      : 'scale=out_color_matrix=bt709:out_range=tv,format=yuv420p10le,noise=c0s=3:allf=t',
-    ...(over ? ['-c:v', 'prores_ks', '-profile:v', '4444', '-qscale:v', '6', '-vendor', 'apl0'] : ['-c:v', 'hevc_videotoolbox', '-profile:v', 'main10', '-b:v', '50M', '-tag:v', 'hvc1', '-pix_fmt', 'p010le']),
-    '-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709', finalFile]));
-  }
-  sinks.push(ffmpegSink([...rawIn, '-vf', `${unpremul}scale=${pw}:${ph}:flags=lanczos${over ? ',format=bgra' : ',scale=out_color_matrix=bt709:out_range=tv,format=nv12'}`,
-    ...(over ? ['-c:v', 'hevc_videotoolbox', '-alpha_quality', '0.8', '-b:v', '6M', '-tag:v', 'hvc1'] : ['-c:v', 'h264_videotoolbox', '-b:v', '5M', '-g', '15']),
-    '-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709', previewFile]));
+  const enc = openEncoders(dir, { ...size, over, fps,
+    input: ['-f', 'rawvideo', '-pix_fmt', 'rgba', '-s', `${outW}x${outH}`],
+    pre: over ? unpremultiplyFilter() : '' });
   // Beat-aware frames for poster and contact sheet (Map<frameIdx, string[]> so colliding indices never drop poster.jpg).
   const holdT = cfg.posterAt ?? mod.meta?.posterAt ?? Math.max(0, Math.min(duration - 0.7, duration * 0.72));
   const sheetTs = sheetTimestamps(duration, props, fps);
@@ -121,46 +180,80 @@ export async function renderScene(dir, o) {
   let frame0Buf = null;
   let openingPixelDiff = null;
   const t0 = Date.now();
-  for (let i = 0; i < n; i++) {
-    const t = i / fps;
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.clearRect(0, 0, outW, outH);
-    ctx.setTransform(scale, 0, 0, scale, 0, 0);
-    ctx.globalAlpha = 1; ctx.filter = 'none'; ctx.letterSpacing = '0px'; ctx.shadowColor = 'transparent';
-    if (o.gallery && cfg.layer === 'over') {
-      const wash = ctx.createLinearGradient(0,0,W,H);
-      wash.addColorStop(0,'#444a52'); wash.addColorStop(1,'#181720');
-      ctx.fillStyle=wash; ctx.fillRect(0,0,W,H);
+  try {
+    for (let i = 0; i < n; i++) {
+      const t = i / fps;
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.clearRect(0, 0, outW, outH);
+      ctx.setTransform(scale, 0, 0, scale, 0, 0);
+      ctx.globalAlpha = 1; ctx.filter = 'none'; ctx.letterSpacing = '0px'; ctx.shadowColor = 'transparent';
+      if (o.gallery && cfg.layer === 'over') {
+        const wash = ctx.createLinearGradient(0,0,W,H);
+        wash.addColorStop(0,'#444a52'); wash.addColorStop(1,'#181720');
+        ctx.fillStyle=wash; ctx.fillRect(0,0,W,H);
+      }
+      if (el) drawElement(ctx, mod, t, api, props, el, scale); else mod.default(ctx, t, api, props);
+      const buf = Buffer.from(canvas.data());
+      if (i === 0) frame0Buf = buf;
+      else if (frame0Buf && (i === openCheck1 || i === openCheck2)) {
+        const d = frameDiff(frame0Buf, buf, 6);
+        openingPixelDiff = openingPixelDiff == null ? d : Math.max(openingPixelDiff, d);
+      }
+      const labels = want.get(i);
+      if (labels) {
+        const png = await canvas.encode('png');
+        for (const k of labels) stills[k] = png;
+      }
+      if (labels || i % sampleStride === 0 || i === openCheck1 || i === openCheck2 || i === n - 1) {
+        qaSamples.push(inspectFrame(buf, outW, outH, { t, over, face: o.face || null, pipRect: o.pipRect || null }));
+      }
+      await enc.write(buf);
+      if (o.onFrame) o.onFrame(i + 1, n);
     }
-    if (el) drawElement(ctx, mod, t, api, props, el, scale); else mod.default(ctx, t, api, props);
-    const buf = Buffer.from(canvas.data());
-    if (i === 0) frame0Buf = Buffer.from(buf);
-    else if (frame0Buf && (i === openCheck1 || i === openCheck2)) {
-      const d = frameDiff(frame0Buf, buf, 6);
-      openingPixelDiff = openingPixelDiff == null ? d : Math.max(openingPixelDiff, d);
-    }
-    const labels = want.get(i);
-    if (labels) {
-      const png = await canvas.encode('png');
-      for (const k of labels) stills[k] = png;
-    }
-    if (labels || i % sampleStride === 0 || i === openCheck1 || i === openCheck2 || i === n - 1) {
-      qaSamples.push(inspectFrame(buf, outW, outH, { t, over, face: o.face || null, pipRect: o.pipRect || null }));
-    }
-    await Promise.all(sinks.map((s) => s.write(buf)));
-    if (o.onFrame) o.onFrame(i + 1, n);
-  }
-  await Promise.all(sinks.map((s) => s.end()));
+    await enc.end();
+  } catch (e) { await enc.abort(); throw e; }
   await writeStills(dir, stills, { over, outW, outH, stillTimes, backdropPng: o.backdropPng || null });
   const allowStatic = !!(mod.meta?.static || o.allowStatic || (o.element?.anim?.in === 'none' && o.element?.anim?.out === 'none'));
   const qa = evaluateSceneQA(qaSamples, { duration, over, allowStatic, upscaledImages: [...upscaled.values()], openingPixelDiff, id: o.id || path.basename(dir) });
-  if (qa.errors.length && !o.force && !o.quick) {
-    throw new UserError(`graphic QA failed (inspect ${path.join(dir, 'sheet.jpg')}):\n- ${qa.errors.join('\n- ')}`);
+  return finishRender(dir, o, { cfg, duration, layer, fps, size, frames: n, t0, enc, qa });
+}
+
+/**
+ * Renders several scenes at once, HTML ones as pages of one shared browser.
+ * @param {{ id?: string, dir: string, options?: object }[]} jobs  `options` as renderScene takes them
+ * @returns the renders' infos, in the jobs' order. If any fail, the rest still finish, then it throws naming the failed ids.
+ */
+export async function renderScenesBatch(jobs, { concurrency = 4, settle = false } = {}) {
+  const isHtml = (job) => fs.existsSync(path.join(job.dir, 'scene.html'));
+  const results = new Array(jobs.length), failed = [];
+  const browser = jobs.some((j) => isHtml(j) && !j.options?.browser) ? await launchHtmlBrowser() : null;
+  let next = 0;
+  const worker = async () => {
+    while (next < jobs.length) {
+      const i = next++, job = jobs[i], id = job.id || job.options?.id || path.basename(job.dir);
+      try {
+        results[i] = await renderScene(job.dir, { ...(isHtml(job) ? { browser } : {}), ...job.options, id });
+      } catch (error) { failed.push({ i, id, error }); }
+    }
+  };
+  try {
+    await Promise.all(Array.from({ length: Math.min(jobs.length, Math.max(1, Math.floor(concurrency) || 1)) }, worker));
+  } finally {
+    await browser?.close().catch(() => {});
   }
-  const renderedAt = o.quick ? cfg.renderedAt : new Date().toISOString();
-  const info = { duration, layer, fps, width: outW, height: outH, frames: n, seconds: Math.round((Date.now() - t0) / 100) / 10, file: o.quick ? null : finalFile, preview: previewFile, renderedAt, qa };
-  writeJSON(path.join(dir, 'scene.json'), { ...cfg, duration, layer, rendered: o.quick ? cfg.rendered ?? null : duration, renderedAt, qa: { warnings: qa.warnings, metrics: qa.metrics } });
-  return info;
+  if (settle) {
+    const errByIdx = new Map(failed.map((f) => [f.i, f.error]));
+    return jobs.map((job, i) => {
+      const id = job.id || job.options?.id || path.basename(job.dir);
+      return errByIdx.has(i) ? { ok: false, id, error: errByIdx.get(i) } : { ok: true, id, info: results[i] };
+    });
+  }
+  if (failed.length) {
+    failed.sort((a, b) => a.i - b.i);
+    const Kind = failed.every((f) => f.error instanceof UserError) ? UserError : Error;
+    throw new Kind(failed.map((f) => `${f.id}: ${f.error.message}`).join('\n'), { cause: failed[0].error });
+  }
+  return results;
 }
 
 /** The editor's changes as drawElement wants them, with the element's bounds (for pop / wipe). null: none. */

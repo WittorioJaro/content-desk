@@ -317,6 +317,12 @@ pub trait RemoteEditBackend: Send + Sync + 'static {
     fn add_file(&self, id: &str, dir: &str, name: &str, src: &mut dyn Read, len: u64) -> Value;
     fn allowed_roots(&self) -> Arc<Mutex<Vec<PathBuf>>>;
     fn subscribe(&self) -> broadcast::Receiver<(String, Value)>;
+    fn update_check(&self) -> Value {
+        json!({ "ok": false, "error": "Remote updates are not supported by this host." })
+    }
+    fn update_install(&self, _version: &str) -> Value {
+        json!({ "ok": false, "error": "Remote updates are not supported by this host." })
+    }
 }
 
 // ---- Host HTTP + SSE server --------------------------------------------------------------------------------
@@ -645,8 +651,8 @@ fn handle_host_conn(
             continue;
         }
 
-        // Edit RPC endpoints: POST /v1/edit/*
-        if method == "POST" && (path_only.starts_with("/v1/edit/") || path_only == "/v1/files/list") {
+        // Edit, Files, and Update RPC endpoints
+        if method == "POST" && (path_only.starts_with("/v1/edit/") || path_only == "/v1/files/list" || path_only.starts_with("/v1/update/")) {
             let payload: Value = if body.is_empty() {
                 json!({})
             } else {
@@ -708,6 +714,19 @@ fn handle_host_conn(
                 "/v1/edit/cancel-run" => {
                     let tag = payload["tag"].as_str().unwrap_or("");
                     json!({ "ok": true, "cancelled": backend.cancel_run(opt_id, tag) })
+                }
+                "/v1/update/check" => {
+                    let _ = writer.set_write_timeout(Some(Duration::from_secs(150)));
+                    backend.update_check()
+                }
+                "/v1/update/install" => {
+                    let version = payload["version"].as_str().unwrap_or("").trim();
+                    if version.is_empty() {
+                        json!({ "ok": false, "error": "Missing update version." })
+                    } else {
+                        let _ = writer.set_write_timeout(Some(Duration::from_secs(180)));
+                        backend.update_install(version)
+                    }
                 }
                 _ => {
                     if write_json(&mut writer, "404 Not Found", &json!({ "ok": false, "error": "Unknown endpoint" }), conn_hdr).is_err() || !keep_alive {
@@ -776,7 +795,8 @@ fn write_json(w: &mut TcpStream, status: &str, body: &Value, conn: &str) -> std:
         bytes.len()
     );
     w.write_all(hdr.as_bytes())?;
-    w.write_all(&bytes)
+    w.write_all(&bytes)?;
+    w.flush()
 }
 
 // ---- Remote Client -----------------------------------------------------------------------------------------
@@ -959,6 +979,17 @@ impl RemoteClient {
         files_reply(self.post(&self.rpc_agent, "/v1/files/list", &json!({ "id": id, "dir": dir })), &self.host_label())
     }
 
+    pub fn update_check(&self) -> Value {
+        update_reply(self.post(&self.run_agent, "/v1/update/check", &json!({})), &self.host_label())
+    }
+
+    pub fn update_install(&self, version: &str) -> Value {
+        update_reply(
+            self.post(&self.run_agent, "/v1/update/install", &json!({ "version": version })),
+            &self.host_label(),
+        )
+    }
+
     /// Streams a file on this Mac into the project on the other one. `on` hears how many bytes went, and stops
     /// the upload by answering false.
     pub fn add_file(&self, id: &str, dir: &str, name: &str, from: &Path, on: &dyn Fn(u64) -> bool) -> Value {
@@ -1047,6 +1078,22 @@ fn files_reply(r: Result<Value, String>, host: &str) -> Value {
             json!({ "ok": false, "error": format!("Update Content Desk on {host} to use its files from here.") })
         }
         Err(e) => json!({ "ok": false, "error": e }),
+    }
+}
+
+/// A host from before 0.4 has no remote update endpoint. Say how to enable it.
+fn update_reply(r: Result<Value, String>, host: &str) -> Value {
+    match r {
+        Ok(v) => v,
+        Err(e) if matches!(e.as_str(), "Unknown endpoint" | "Not found") => {
+            json!({
+                "ok": false,
+                "unsupported": true,
+                "host": host,
+                "error": format!("Update Content Desk on {host} once manually to enable remote updates from here.")
+            })
+        }
+        Err(e) => json!({ "ok": false, "host": host, "error": e }),
     }
 }
 
@@ -1577,6 +1624,15 @@ mod tests {
         fn cancel_run(&self, _id: Option<&str>, _tag: &str) -> bool { true }
         fn allowed_roots(&self) -> Arc<Mutex<Vec<PathBuf>>> { self.allowed.clone() }
         fn subscribe(&self) -> broadcast::Receiver<(String, Value)> { self.events.subscribe() }
+        fn update_check(&self) -> Value {
+            json!({ "ok": true, "host": self.host_name(), "current": "0.3.0", "available": "0.4.0" })
+        }
+        fn update_install(&self, version: &str) -> Value {
+            if version != "0.4.0" {
+                return json!({ "ok": false, "host": self.host_name(), "error": "The release changed. Check for updates again." });
+            }
+            json!({ "ok": true, "host": self.host_name(), "current": "0.3.0", "installed": version, "restarting": true })
+        }
     }
 
     #[test]
@@ -1803,6 +1859,46 @@ mod tests {
         assert_eq!(stranger.add_file("p1", "Media", "x.png", &tmp.path().join("old.png"), &go)["ok"], false);
         std::thread::sleep(Duration::from_millis(200));
         assert_eq!(fs::read_dir(proj.join("Media")).unwrap().count(), 3);
+        host.stop();
+    }
+
+    #[test]
+    fn remote_host_update_endpoints_and_auth() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("Project");
+        fs::create_dir_all(&proj).unwrap();
+
+        let token = generate_token();
+        let host = RemoteHost::start(0, token.clone(), false, MockBackend::new(proj)).unwrap();
+        let url = format!("http://127.0.0.1:{}", host.port());
+        let client = RemoteClient::new(url.clone(), token);
+
+        let chk = client.update_check();
+        assert_eq!(chk["ok"], true, "{chk}");
+        assert_eq!(chk["host"], "test-mini");
+        assert_eq!(chk["current"], "0.3.0");
+        assert_eq!(chk["available"], "0.4.0");
+
+        let bad_ver = client.update_install("0.9.9");
+        assert_eq!(bad_ver["ok"], false, "{bad_ver}");
+        let empty_ver = client.update_install("");
+        assert_eq!(empty_ver["ok"], false, "{empty_ver}");
+
+        let inst = client.update_install("0.4.0");
+        assert_eq!(inst["ok"], true, "{inst}");
+        assert_eq!(inst["installed"], "0.4.0");
+        assert_eq!(inst["restarting"], true);
+
+        let stranger = RemoteClient::new(url, "wrong".into());
+        assert_eq!(stranger.update_check()["ok"], false);
+        assert_eq!(stranger.update_install("0.4.0")["ok"], false);
+
+        // Pre-0.4 host returns 404 / Not found -> friendly guidance.
+        let old = update_reply(Err("Not found".into()), "minimac");
+        assert_eq!(old["ok"], false);
+        assert_eq!(old["unsupported"], true);
+        assert!(old["error"].as_str().unwrap().contains("minimac"));
+
         host.stop();
     }
 }

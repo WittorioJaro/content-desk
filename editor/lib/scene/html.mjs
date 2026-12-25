@@ -15,27 +15,14 @@
 // fire, and any http(s) request fails the render (put assets in the graphic's folder).
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import os from 'node:os';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { createCanvas, loadImage } from '@napi-rs/canvas';
-import { FFMPEG, readJSON, writeJSON, UserError } from '../util.mjs';
+import { readJSON, UserError } from '../util.mjs';
 import { ensureFonts, fontsDir, WEIGHTS, ITALICS, W, H, holdTime } from './runtime.mjs';
 import { sheetTimestamps, inspectFrame, evaluateSceneQA, frameDiff } from './qa.mjs';
-import { writeStills } from './render.mjs';
-
-function ffmpegSink(args) {
-  const p = spawn(FFMPEG(), args, { stdio: ['pipe', 'ignore', 'pipe'] });
-  let err = '';
-  p.stderr.on('data', (d) => { err += d; });
-  const done = new Promise((resolve, reject) => {
-    p.on('error', reject);
-    p.on('close', (code) => (code === 0 ? resolve() : reject(new Error('ffmpeg (html graphic) failed:\n' + err.trim().split('\n').slice(-10).join('\n')))));
-  });
-  p.stdin.on('error', () => {});
-  const write = (buf) => new Promise((res) => (p.stdin.write(buf) ? res() : p.stdin.once('drain', res)));
-  return { write, end: () => { p.stdin.end(); return done; }, done };
-}
+import { writeStills, renderSize, openEncoders, finishRender } from './render.mjs';
 
 const require = createRequire(import.meta.url);
 const GSAP_DIST = path.dirname(require.resolve('gsap/dist/gsap.min.js'));
@@ -47,12 +34,44 @@ export function localGsap(url) {
   return fs.existsSync(f) ? f : null;
 }
 
-async function launchBrowser() {
-  const { chromium } = await import('playwright');
-  const args = ['--disable-gpu-vsync', '--font-render-hinting=none', '--allow-file-access-from-files'];
-  try { return await chromium.launch({ headless: true, args }); } catch {
-    return chromium.launch({ channel: 'chrome', headless: true, args });
+// No updater, crash reporter or background traffic: their helper processes outlive the browser and keep its pipes open.
+const BROWSER_ARGS = [
+  '--disable-gpu-vsync', '--font-render-hinting=none', '--allow-file-access-from-files',
+  '--disable-background-networking', '--disable-component-update', '--no-first-run', '--disable-breakpad', '--disable-crash-reporter',
+];
+const BROWSER_BINARIES = [
+  'chrome-headless-shell', 'headless_shell', 'Chromium.app/Contents/MacOS/Chromium',
+  'Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing',
+];
+
+/** Chromium executables in Playwright's browser caches, newest build first (the headless shell first within a build). */
+export function cachedBrowsers(roots = [process.env.PLAYWRIGHT_BROWSERS_PATH, path.join(os.homedir(), 'Library', 'Caches', 'ms-playwright')]) {
+  const list = (dir) => { try { return fs.readdirSync(dir); } catch { return []; } };
+  const found = [];
+  for (const root of new Set(roots.filter(Boolean))) {
+    for (const name of list(root)) {
+      const m = name.match(/^chromium(_headless_shell)?-(\d+)$/);
+      if (!m) continue;
+      // <build>/<platform folder>/<binary>, e.g. chromium_headless_shell-1259/chrome-headless-shell-mac-arm64/…
+      const file = list(path.join(root, name)).flatMap((p) => BROWSER_BINARIES.map((b) => path.join(root, name, p, b))).find((f) => fs.existsSync(f));
+      if (file) found.push({ file, build: Number(m[2]), shell: !!m[1] });
+    }
   }
+  return found.sort((a, b) => b.build - a.build || b.shell - a.shell).map((f) => f.file);
+}
+
+/**
+ * Launches the headless Chromium that HTML scenes render in: Playwright's pinned build, else any build in its cache,
+ * else Google Chrome (last, because it starts its updater, which can hang the render). The caller closes it.
+ */
+export async function launchHtmlBrowser() {
+  const { chromium } = await import('playwright');
+  const launch = (o = {}) => chromium.launch({ headless: true, args: BROWSER_ARGS, ...o });
+  try { return await launch(); } catch {}
+  for (const executablePath of cachedBrowsers()) {
+    try { return await launch({ executablePath }); } catch {}
+  }
+  return launch({ channel: 'chrome' });
 }
 
 /** @font-face CSS pointing to the static brand fonts prepared by ensureFonts(). */
@@ -190,8 +209,12 @@ async function measureHtmlImages(page, scale) {
   }, scale);
 }
 
+// An opaque screenshot may come without an alpha channel: keep one pixel format for the whole stream.
+const PNG_FRAMES = 'format=rgba,';
+
 /**
  * Renders `graphics/<id>/scene.html` frame-by-frame into final video + preview + beat-aware sheet.jpg.
+ * Takes renderScene's options, plus `browser`: a browser from launchHtmlBrowser() to share (left open).
  */
 export async function renderHtmlScene(dir, o) {
   const cfg = readJSON(path.join(dir, 'scene.json'), {});
@@ -201,29 +224,11 @@ export async function renderHtmlScene(dir, o) {
   if (!(duration > 0.2 && duration < 120)) throw new UserError(`duration ${duration}s is out of range`);
   if (!['full', 'over'].includes(layer)) throw new UserError('layer must be "full" or "over"');
   ensureFonts(o.kit);
-  const outW = o.width || 3840, outH = o.height || 2160;
+  const size = renderSize(o), { outW, outH } = size;
   const scale = outW / W;
   const props = o.props || cfg.props || {};
   const n = Math.max(1, Math.round(duration * fps));
-  const pw = o.previewWidth || 960, ph = Math.round(pw * outH / outW / 2) * 2;
   const over = layer === 'over';
-
-  const rawIn = ['-hide_banner', '-v', 'error', '-y', '-f', 'rawvideo', '-pix_fmt', 'rgba', '-s', `${outW}x${outH}`, '-framerate', String(fps), '-i', '-'];
-  const unpremul = over ? 'format=gbrap,unpremultiply=inplace=1,' : '';
-  for (const f of ['render.mov', 'render.mp4', 'preview.mov', 'preview.mp4']) fs.rmSync(path.join(dir, f), { force: true });
-  const finalFile = path.join(dir, over ? 'render.mov' : 'render.mp4');
-  const previewFile = path.join(dir, over ? 'preview.mov' : 'preview.mp4');
-  const sinks = [];
-  if (!o.quick) {
-    sinks.push(ffmpegSink([...rawIn, '-vf', over
-      ? `${unpremul}scale=out_color_matrix=bt709:out_range=tv,format=yuva444p10le`
-      : 'scale=out_color_matrix=bt709:out_range=tv,format=yuv420p10le,noise=c0s=3:allf=t',
-    ...(over ? ['-c:v', 'prores_ks', '-profile:v', '4444', '-qscale:v', '6', '-vendor', 'apl0'] : ['-c:v', 'hevc_videotoolbox', '-profile:v', 'main10', '-b:v', '50M', '-tag:v', 'hvc1', '-pix_fmt', 'p010le']),
-    '-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709', finalFile]));
-  }
-  sinks.push(ffmpegSink([...rawIn, '-vf', `${unpremul}scale=${pw}:${ph}:flags=lanczos${over ? ',format=bgra' : ',scale=out_color_matrix=bt709:out_range=tv,format=nv12'}`,
-    ...(over ? ['-c:v', 'hevc_videotoolbox', '-alpha_quality', '0.8', '-b:v', '6M', '-tag:v', 'hvc1'] : ['-c:v', 'h264_videotoolbox', '-b:v', '5M', '-g', '15']),
-    '-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709', previewFile]));
 
   const holdT = cfg.posterAt ?? holdTime(duration);
   const sheetTs = sheetTimestamps(duration, props, fps);
@@ -243,64 +248,62 @@ export async function renderHtmlScene(dir, o) {
   let frame0Buf = null;
   let openingPixelDiff = null;
 
-  const browser = await launchBrowser();
   const canvas = createCanvas(outW, outH);
   const ctx = canvas.getContext('2d');
+  const pixels = async (png) => {
+    ctx.clearRect(0, 0, outW, outH);
+    ctx.drawImage(await loadImage(png), 0, 0, outW, outH);
+    return Buffer.from(canvas.data());
+  };
   let upscaledImages = [];
   // Purity: these frames are kept as played, then seeked to directly at the end and compared.
   const pureCheck = new Map([[Math.round(holdT * fps), null], [Math.min(n - 1, Math.round(Math.min(0.4, duration * 0.12) * fps)), null]]);
   const impure = [];
   const t0 = Date.now();
+  const browser = o.browser || await launchHtmlBrowser();
+  let page = null, enc = null;
   try {
-    const page = await browser.newPage({ viewport: { width: W, height: H }, deviceScaleFactor: scale, colorScheme: 'dark' });
+    page = await browser.newPage({ viewport: { width: W, height: H }, deviceScaleFactor: scale, colorScheme: 'dark' });
     await preparePage(page, dir, { props, duration, fps, face: o.face || null, pipRect: o.pipRect || null, layer });
     if (o.gallery && cfg.layer === 'over') await page.addStyleTag({ content:'body{background:linear-gradient(130deg,#444a52,#181720)!important}' });
+    // The screenshots go to ffmpeg as they are: PNG alpha is straight, so unlike canvas pixels nothing is unpremultiplied.
+    enc = openEncoders(dir, { ...size, over, fps, input: ['-f', 'image2pipe', '-c:v', 'png'], pre: PNG_FRAMES });
     const holdFrame = Math.round(holdT * fps);
     for (let i = 0; i < n; i++) {
       const t = i / fps;
       await seekPage(page, t, duration, props);
-      if (i === holdFrame) upscaledImages = await measureHtmlImages(page, scale);
+      if (i === holdFrame) upscaledImages = await measureHtmlImages(page, size.masterScale);
       const png = await page.screenshot({ type: 'png', omitBackground: over, animations: 'allow' });
-      const img = await loadImage(png);
-      ctx.clearRect(0, 0, outW, outH);
-      ctx.drawImage(img, 0, 0, outW, outH);
-      const buf = Buffer.from(canvas.data());
-      if (i === 0) frame0Buf = Buffer.from(buf);
-      else if (frame0Buf && (i === openCheck1 || i === openCheck2)) {
-        const d = frameDiff(frame0Buf, buf, 6);
-        openingPixelDiff = openingPixelDiff == null ? d : Math.max(openingPixelDiff, d);
-      }
-      if (pureCheck.has(i)) pureCheck.set(i, Buffer.from(buf));
       const labels = want.get(i);
       if (labels) for (const k of labels) stills[k] = png;
-      if (labels || i % sampleStride === 0 || i === openCheck1 || i === openCheck2 || i === n - 1) {
-        qaSamples.push(inspectFrame(buf, outW, outH, { t, over, face: o.face || null, pipRect: o.pipRect || null }));
+      const opening = i === openCheck1 || i === openCheck2;
+      const sampled = labels || i % sampleStride === 0 || opening || i === n - 1;
+      // Decoding a frame is slow at 4K, so only the ones QA looks at are.
+      if (sampled || pureCheck.has(i)) {
+        const buf = await pixels(png);
+        if (i === 0) frame0Buf = buf;
+        else if (opening) openingPixelDiff = Math.max(openingPixelDiff ?? 0, frameDiff(frame0Buf, buf, 6));
+        if (pureCheck.has(i)) pureCheck.set(i, buf);
+        if (sampled) qaSamples.push(inspectFrame(buf, outW, outH, { t, over, face: o.face || null, pipRect: o.pipRect || null }));
       }
-      await Promise.all(sinks.map((s) => s.write(buf)));
+      await enc.write(png);
       if (o.onFrame) o.onFrame(i + 1, n);
     }
     for (const [i, played] of [...pureCheck].sort((a, b) => b[0] - a[0])) {
       if (!played) continue;
       await seekPage(page, i / fps, duration, props);
-      const img = await loadImage(await page.screenshot({ type: 'png', omitBackground: over, animations: 'allow' }));
-      ctx.clearRect(0, 0, outW, outH);
-      ctx.drawImage(img, 0, 0, outW, outH);
-      const share = frameDiff(played, canvas.data());
+      const share = frameDiff(played, await pixels(await page.screenshot({ type: 'png', omitBackground: over, animations: 'allow' })));
       if (share > 0.002) impure.push({ t: i / fps, share });
     }
+    await enc.end();
   } finally {
-    await Promise.all(sinks.map((s) => s.end())).catch(() => {});
-    await browser.close().catch(() => {});
+    await enc?.abort();
+    await page?.close().catch(() => {});
+    if (!o.browser) await browser.close().catch(() => {});
   }
   await writeStills(dir, stills, { over, outW, outH, stillTimes, backdropPng: o.backdropPng || null });
   const qa = evaluateSceneQA(qaSamples, { duration, over, allowStatic: !!o.allowStatic, upscaledImages, impure, openingPixelDiff, id: o.id || path.basename(dir) });
-  if (qa.errors.length && !o.force && !o.quick) {
-    throw new UserError(`HTML graphic QA failed (inspect ${path.join(dir, 'sheet.jpg')}):\n- ${qa.errors.join('\n- ')}`);
-  }
-  const renderedAt = o.quick ? cfg.renderedAt : new Date().toISOString();
-  const info = { duration, layer, fps, width: outW, height: outH, frames: n, seconds: Math.round((Date.now() - t0) / 100) / 10, file: o.quick ? null : finalFile, preview: previewFile, renderedAt, html: true, qa };
-  writeJSON(path.join(dir, 'scene.json'), { ...cfg, html: true, duration, layer, rendered: o.quick ? cfg.rendered ?? null : duration, renderedAt, qa: { warnings: qa.warnings, metrics: qa.metrics } });
-  return info;
+  return finishRender(dir, o, { cfg, duration, layer, fps, size, frames: n, t0, enc, qa, html: true });
 }
 
 /** One still of an HTML/CSS/SVG scene at time t (PNG). */
@@ -312,7 +315,7 @@ export async function htmlStill(dir, t, out, o) {
   const outW = o.width || 1920, outH = Math.round(outW * 9 / 16);
   const scale = outW / W;
   const props = o.props || cfg.props || {};
-  const browser = await launchBrowser();
+  const browser = await launchHtmlBrowser();
   try {
     const page = await browser.newPage({ viewport: { width: W, height: H }, deviceScaleFactor: scale, colorScheme: 'dark' });
     await preparePage(page, dir, { props, duration, fps: o.fps || 30, face: o.face || null, pipRect: o.pipRect || null, layer });

@@ -28,6 +28,11 @@ test('reusable custom scenes enter the index after a clean final render without 
   assert.equal(publishDesign(root,cfg,{file:'x',qa:{errors:[],warnings:[]}}),'signal-test');
   assert.equal(galleryList().find(i=>i.id==='signal-test').props.title,'Example');
   assert.equal(materializeMotionGraphic(root,'next','signal-test').cfg.props.title,'Example');
+  // A clean preview is enough; one with QA findings isn't.
+  const fromPreview={libraryId:'signal-preview'};
+  assert.equal(publishDesign(root,fromPreview,{file:null,preview:'p',qa:{errors:['NO_MOTION'],warnings:[]}}),undefined);
+  assert.equal(publishDesign(root,fromPreview,{file:null,preview:'p',qa:{errors:[],warnings:['EDGE_CLIP']}}),undefined);
+  assert.equal(publishDesign(root,fromPreview,{file:null,preview:'p',qa:{errors:[],warnings:[]}}),'signal-preview');
   assert.throws(()=>publishDesign(root,{libraryId:'../escape'},{file:'x'}));
   fs.appendFileSync(source,'\n// /Users/name/document');
   assert.throws(()=>publishDesign(root,{libraryId:'another'},{file:'x'}),/portable/);

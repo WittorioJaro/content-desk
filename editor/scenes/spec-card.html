@@ -1,0 +1,181 @@
+<!doctype html>
+<!-- Spec card: a floating glass card beside the speaker that unfolds 2-4 hardware or product specs, one per spoken
+     beat, with the deciding spec in orange. Automatically docks on the side clear of the face and PiP circle.
+     GSAP block (pure timeline, exit anchored to duration).
+     props: { title?: "Workstation", specs: [{ label: "Memory", value: "24 GB" }], beats?: [0.4, 1.2, 2.0], highlightIndex?: 2, side?: "auto" } -->
+<html>
+<head>
+<meta charset="utf-8">
+<script type="application/json" id="cd-meta">{
+  "duration": 5,
+  "layer": "over",
+  "kind": "graphic",
+  "label": "spec card",
+  "category": "metric",
+  "family": "spec-sheet",
+  "motion": "rows-unfold",
+  "tags": ["specs", "hardware", "device", "computer", "memory", "storage", "product", "configuration", "sheet", "over"],
+  "intents": ["hardware specs revealed beside the speaker", "product configuration listed on spoken beats", "memory storage and processor of a machine"],
+  "faceSafe": true,
+  "defaults": {
+    "title": "Workstation",
+    "specs": [
+      { "label": "Processor", "value": "10 cores" },
+      { "label": "Memory", "value": "24 GB" },
+      { "label": "Storage", "value": "512 GB" }
+    ],
+    "beats": [0.4, 1.2, 2],
+    "side": "auto"
+  },
+  "propsSchema": {
+    "title": { "type": "string", "description": "optional 1-2 word device or product name" },
+    "specs": {
+      "type": "array",
+      "description": "2-4 specs [{ label, value }]"
+    },
+    "beats": { "type": "array", "description": "seconds when each spec appears" },
+    "highlightIndex": { "type": "number", "description": "index of the orange spec (default: last)" },
+    "side": { "type": "string", "description": "'auto' | 'left' | 'right' (auto avoids face and PiP)" }
+  }
+}</script>
+<style>
+  .dock {
+    position: absolute;
+    top: 72px;
+    bottom: 72px;
+    width: 580px;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+  }
+  .card {
+    border-radius: 16px;
+    border: 1px solid rgba(239, 233, 225, 0.2);
+    background: linear-gradient(135deg, rgba(255, 255, 255, 0.07), rgba(255, 255, 255, 0.01)), rgba(23, 27, 32, 0.92);
+    box-shadow: 0 16px 44px rgba(0, 0, 0, 0.36);
+    overflow: hidden;
+  }
+  .head {
+    height: 104px;
+    padding: 0 36px;
+    display: flex;
+    align-items: center;
+    gap: 20px;
+    font-size: 38px;
+    font-weight: 700;
+    letter-spacing: -0.025em;
+    white-space: nowrap;
+  }
+  .head svg { width: 44px; height: 44px; flex-shrink: 0; }
+  .row { height: 0; overflow: hidden; }
+  .in {
+    height: 112px;
+    padding: 0 36px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 24px;
+    border-top: 1px solid rgba(239, 233, 225, 0.14);
+    white-space: nowrap;
+  }
+  .lbl { font-size: 34px; font-weight: 500; color: rgba(239, 233, 225, 0.72); }
+  .val { font-weight: 700; letter-spacing: -0.035em; font-variant-numeric: tabular-nums; }
+  .row.focus .val { color: var(--orange); }
+</style>
+</head>
+<body>
+  <div class="dock" id="dock">
+    <div id="space">
+      <div class="card" id="card">
+        <div class="head" id="head">
+          <svg viewBox="0 0 44 44" fill="none" stroke="#efe9e1" stroke-width="3" stroke-linecap="round">
+            <rect x="10" y="10" width="24" height="24" rx="4"/>
+            <path d="M17 3v7M27 3v7M17 34v7M27 34v7M3 17h7M3 27h7M34 17h7M34 27h7"/>
+          </svg>
+          <span id="title"></span>
+        </div>
+      </div>
+    </div>
+  </div>
+  <script>
+    const p = window.__cdProps || {};
+    const meta = window.__cdMeta || { duration: 5 };
+    const D = meta.duration;
+    const ITEMS = (Array.isArray(p.specs) && p.specs.length >= 2 ? p.specs : [
+      { label: 'Processor', value: '10 cores' },
+      { label: 'Memory', value: '24 GB' },
+      { label: 'Storage', value: '512 GB' },
+    ]).slice(0, 4);
+    const focus = Number.isInteger(p.highlightIndex) ? Math.max(0, Math.min(ITEMS.length - 1, p.highlightIndex)) : ITEMS.length - 1;
+
+    // Dock on the side clear of the face, then of the PiP circle, and shrink if the gap beside the face is narrow.
+    const dock = document.getElementById('dock');
+    const face = meta.face && Number.isFinite(meta.face.x) ? meta.face : null;
+    const pip = meta.pipRect || null;
+    const pipSide = pip ? (pip.x + pip.w / 2 > 960 ? 'right' : 'left') : null;
+    let side = p.side;
+    if (side !== 'left' && side !== 'right') {
+      if (face && Math.abs(face.x - 0.5) > 0.04) side = face.x > 0.5 ? 'left' : 'right';
+      else side = pipSide === 'right' ? 'left' : 'right';
+    }
+    const MARGIN = 120, WIDTH = 580;
+    dock.style[side] = `${MARGIN}px`;
+    if (pipSide === side) dock.style.bottom = `${Math.max(72, 1080 - pip.y + 32)}px`;
+    if (face) {
+      const half = (face.h || 0.28) * 1080 * 0.425;
+      const gap = side === 'left' ? face.x * 1920 - half : 1920 - (face.x * 1920 + half);
+      const fit = Math.max(0.6, Math.min(1, (gap - MARGIN - 36) / WIDTH));
+      dock.style.transformOrigin = `${side} center`;
+      dock.style.transform = `scale(${fit})`;
+    }
+    const slide = side === 'left' ? -64 : 64;
+
+    // One beat per item; missing beats continue the rhythm, and a short graphic squeezes them to keep the hold.
+    const given = Array.isArray(p.beats) ? p.beats.map(Number) : [];
+    const beats = [];
+    ITEMS.forEach((_, i) => {
+      const prev = i ? beats[i - 1] : 0;
+      beats.push(Number.isFinite(given[i]) ? Math.max(prev, given[i]) : i ? prev + 0.8 : 0.4);
+    });
+    const lastOk = Math.max(0.6, D - 1.5);
+    const squeeze = Math.min(1, lastOk / Math.max(0.01, beats[beats.length - 1]));
+    const at = beats.map((b) => b * squeeze);
+
+    const head = document.getElementById('head');
+    document.getElementById('title').textContent = String(p.title || '');
+    if (!p.title) head.style.height = '84px';
+    else head.style.fontSize = `${Math.round(Math.max(22, Math.min(38, 440 / (String(p.title).length * 0.58))))}px`;
+    // Reserve the final height, so the card unfolds downwards instead of drifting.
+    document.getElementById('space').style.height = `${(p.title ? 104 : 84) + 2 + ITEMS.length * 112}px`;
+
+    const card = document.getElementById('card');
+    const rows = ITEMS.map((it, i) => {
+      const row = document.createElement('div');
+      row.className = 'row' + (i === focus ? ' focus' : '');
+      const inner = document.createElement('div');
+      inner.className = 'in';
+      const lbl = document.createElement('span');
+      lbl.className = 'lbl';
+      lbl.textContent = String(it.label || '');
+      const val = document.createElement('span');
+      val.className = 'val';
+      val.textContent = String(it.value ?? '');
+      const room = 484 - lbl.textContent.length * 19;
+      val.style.fontSize = `${Math.round(Math.max(28, Math.min(54, room / Math.max(1, val.textContent.length * 0.6))))}px`;
+      inner.append(lbl, val);
+      row.append(inner);
+      card.append(row);
+      return { row, val };
+    });
+
+    const tl = gsap.timeline({ paused: true });
+    tl.fromTo(card, { opacity: 0, x: slide }, { opacity: 1, x: 0, duration: 0.6, ease: 'expo.out' }, 0);
+    rows.forEach(({ row, val }, i) => {
+      tl.to(row, { height: 112, duration: 0.5, ease: 'power3.out' }, at[i]);
+      tl.fromTo(val, { opacity: 0, x: 44 }, { opacity: 1, x: 0, duration: 0.55, ease: 'power3.out' }, at[i] + 0.08);
+    });
+    tl.to(card, { opacity: 0, x: slide, duration: 0.3, ease: 'power2.in' }, D - 0.32);
+    window.__timelines = { main: tl };
+  </script>
+</body>
+</html>

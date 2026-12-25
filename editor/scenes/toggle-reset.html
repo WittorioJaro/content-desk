@@ -1,0 +1,169 @@
+<!doctype html>
+<!-- Toggle reset: a floating settings row whose switch is flipped on, holds, then snaps back off by itself while a reset
+     arrow spins round. For settings that don't stick, defaults coming back or an update undoing a change.
+     GSAP block (pure timeline, exit anchored to duration).
+     props: { label: "Auto-start", onAt?: 0.8, resetAt?: 2.3, resetLabel?: "Reset", side?: "auto" } -->
+<html>
+<head>
+<meta charset="utf-8">
+<script type="application/json" id="cd-meta">{
+  "duration": 4.6,
+  "layer": "over",
+  "kind": "graphic",
+  "label": "toggle reset",
+  "category": "ui",
+  "family": "settings-toggle",
+  "motion": "switch-snapback",
+  "tags": ["toggle", "switch", "settings", "reset", "revert", "default", "option", "preference", "disabled", "over"],
+  "intents": ["setting switched on that resets itself", "preference reverting to default after an update", "toggle turning on then off again"],
+  "faceSafe": true,
+  "defaults": { "label": "Auto-start", "onAt": 0.8, "resetAt": 2.3, "resetLabel": "Reset", "side": "auto" },
+  "propsSchema": {
+    "label": { "type": "string", "description": "1-3 word setting name" },
+    "onAt": { "type": "number", "description": "seconds when the switch flips on" },
+    "resetAt": { "type": "number", "description": "seconds when it snaps back off" },
+    "resetLabel": { "type": "string", "description": "one word shown when it resets (default 'Reset', '' hides it)" },
+    "side": { "type": "string", "description": "'auto' | 'left' | 'right' (auto avoids face and PiP)" }
+  }
+}</script>
+<style>
+  .dock {
+    position: absolute;
+    top: 72px;
+    bottom: 72px;
+    width: 620px;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+  }
+  .panel {
+    border-radius: 16px;
+    border: 1px solid rgba(239, 233, 225, 0.2);
+    background: linear-gradient(135deg, rgba(255, 255, 255, 0.07), rgba(255, 255, 255, 0.01)), rgba(23, 27, 32, 0.92);
+    box-shadow: 0 16px 44px rgba(0, 0, 0, 0.36);
+    height: 168px;
+    padding: 0 40px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 28px;
+  }
+  .lbl { font-weight: 700; letter-spacing: -0.03em; white-space: nowrap; }
+  .switch { position: relative; width: 148px; height: 80px; flex-shrink: 0; }
+  .track, .lit { position: absolute; inset: 0; border-radius: 999px; }
+  .track { background: #4a5057; }
+  .lit { background: var(--orange); opacity: 0; }
+  .knob {
+    position: absolute;
+    left: 8px;
+    top: 8px;
+    width: 64px;
+    height: 64px;
+    border-radius: 50%;
+    background: var(--cream);
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
+  }
+  .ring {
+    position: absolute;
+    left: 34px;
+    top: 0;
+    width: 80px;
+    height: 80px;
+    border-radius: 50%;
+    border: 4px solid var(--cream);
+    opacity: 0;
+  }
+  .note {
+    border-radius: 16px;
+    border: 1px solid rgba(239, 233, 225, 0.2);
+    background: linear-gradient(135deg, rgba(255, 255, 255, 0.07), rgba(255, 255, 255, 0.01)), rgba(23, 27, 32, 0.92);
+    box-shadow: 0 16px 44px rgba(0, 0, 0, 0.36);
+    align-self: flex-end;
+    height: 84px;
+    margin-top: 20px;
+    padding: 0 30px 0 24px;
+    display: flex;
+    align-items: center;
+    gap: 18px;
+    font-size: 36px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    color: var(--orange);
+    white-space: nowrap;
+  }
+  .note svg { width: 44px; height: 44px; }
+</style>
+</head>
+<body>
+  <div class="dock" id="dock">
+    <div class="panel" id="panel">
+      <span class="lbl" id="lbl"></span>
+      <span class="switch" id="switch">
+        <span class="track"></span><span class="lit" id="lit"></span>
+        <span class="ring" id="ring"></span><span class="knob" id="knob"></span>
+      </span>
+    </div>
+    <div class="note" id="note">
+      <svg id="arrow" viewBox="0 0 44 44" fill="none" stroke="#ff7a3c" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M9 14 A 15.5 15.5 0 1 1 6.5 23"/><path d="M8 4 L 8.6 14.6 L 19 13.4"/>
+      </svg>
+      <span id="noteText"></span>
+    </div>
+  </div>
+  <script>
+    const p = window.__cdProps || {};
+    const meta = window.__cdMeta || { duration: 4.6 };
+    const D = meta.duration;
+
+    // Dock on the side clear of the face, then of the PiP circle, and shrink if the gap beside the face is narrow.
+    const dock = document.getElementById('dock');
+    const face = meta.face && Number.isFinite(meta.face.x) ? meta.face : null;
+    const pip = meta.pipRect || null;
+    const pipSide = pip ? (pip.x + pip.w / 2 > 960 ? 'right' : 'left') : null;
+    let side = p.side;
+    if (side !== 'left' && side !== 'right') {
+      if (face && Math.abs(face.x - 0.5) > 0.04) side = face.x > 0.5 ? 'left' : 'right';
+      else side = pipSide === 'right' ? 'left' : 'right';
+    }
+    const MARGIN = 120, WIDTH = 620;
+    dock.style[side] = `${MARGIN}px`;
+    if (pipSide === side) dock.style.bottom = `${Math.max(72, 1080 - pip.y + 32)}px`;
+    if (face) {
+      const half = (face.h || 0.28) * 1080 * 0.425;
+      const gap = side === 'left' ? face.x * 1920 - half : 1920 - (face.x * 1920 + half);
+      const fit = Math.max(0.6, Math.min(1, (gap - MARGIN - 36) / WIDTH));
+      dock.style.transformOrigin = `${side} center`;
+      dock.style.transform = `scale(${fit})`;
+    }
+    const slide = side === 'left' ? -64 : 64;
+
+    const lbl = document.getElementById('lbl');
+    lbl.textContent = String(p.label || 'Auto-start');
+    lbl.style.fontSize = `${Math.round(Math.max(26, Math.min(48, 360 / (lbl.textContent.length * 0.56))))}px`;
+    const word = p.resetLabel == null ? 'Reset' : String(p.resetLabel);
+    document.getElementById('noteText').textContent = word;
+    if (!word) document.getElementById('note').style.paddingRight = '24px';
+
+    const resetAt = Math.max(1.1, Math.min(Number(p.resetAt ?? 2.3), D - 1.5));
+    const onAt = Math.max(0.35, Math.min(Number(p.onAt ?? 0.8), resetAt - 0.7));
+
+    const tl = gsap.timeline({ paused: true });
+    tl.fromTo('#panel', { opacity: 0, x: slide }, { opacity: 1, x: 0, duration: 0.6, ease: 'expo.out' }, 0);
+    // On: a press ripple, then the knob travels across.
+    tl.fromTo('#ring', { scale: 0.7 }, { scale: 1.9, duration: 0.5, ease: 'power2.out' }, onAt);
+    tl.to('#ring', { opacity: 0.8, duration: 0.08, ease: 'power1.out' }, onAt);
+    tl.to('#ring', { opacity: 0, duration: 0.4, ease: 'power1.out' }, onAt + 0.1);
+    tl.to('#knob', { x: 68, duration: 0.36, ease: 'power3.inOut' }, onAt);
+    tl.to('#lit', { opacity: 1, duration: 0.26, ease: 'power2.out' }, onAt + 0.1);
+    // Reset: nobody touches it, it snaps back and the arrow spins.
+    tl.to('#knob', { x: 0, duration: 0.26, ease: 'power3.in' }, resetAt);
+    tl.to('#lit', { opacity: 0, duration: 0.2, ease: 'power2.in' }, resetAt + 0.08);
+    tl.fromTo('#panel', { rotation: 0 }, { rotation: side === 'left' ? -1.4 : 1.4, duration: 0.07, ease: 'power2.out', immediateRender: false }, resetAt + 0.26);
+    tl.to('#panel', { rotation: 0, duration: 0.5, ease: 'elastic.out(1, 0.4)' }, resetAt + 0.33);
+    tl.fromTo('#note', { opacity: 0, y: -26 }, { opacity: 1, y: 0, duration: 0.45, ease: 'power3.out' }, resetAt + 0.16);
+    tl.fromTo('#arrow', { rotation: 260 }, { rotation: 0, transformOrigin: '50% 50%', duration: 0.8, ease: 'power3.out' }, resetAt + 0.16);
+    tl.to(['#panel', '#note'], { opacity: 0, x: slide, duration: 0.3, ease: 'power2.in' }, D - 0.32);
+    window.__timelines = { main: tl };
+  </script>
+</body>
+</html>

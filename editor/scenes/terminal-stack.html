@@ -1,0 +1,132 @@
+<!doctype html>
+<!-- Terminal stack: a dark terminal window where 2-6 commands or tools type on and stack up line by line, each confirmed by
+     a check. For installing several tools, a scripted setup or a run of build steps.
+     GSAP block (pure timeline, exit anchored to duration).
+     props: { lines: ["install runtime", { text: "run tests", result: "passed" }], beats?: [0.3, 1.1, 1.9, 2.7], prompt?: "$" } -->
+<html>
+<head>
+<meta charset="utf-8">
+<script type="application/json" id="cd-meta">{
+  "duration": 5.6,
+  "layer": "full",
+  "kind": "graphic",
+  "label": "terminal stack",
+  "category": "ui",
+  "family": "terminal-window",
+  "motion": "lines-stack",
+  "tags": ["terminal", "tools", "install", "stack", "commands", "script", "setup", "build", "console", "packages"],
+  "intents": ["several tools installed one after another", "stack of commands completing in a console", "scripted setup running build steps"],
+  "faceSafe": false,
+  "defaults": {
+    "lines": [
+      { "text": "install runtime" },
+      { "text": "build app" },
+      { "text": "run tests" },
+      { "text": "start service" }
+    ],
+    "beats": [0.3, 1.1, 1.9, 2.7],
+    "prompt": "$"
+  },
+  "propsSchema": {
+    "lines": {
+      "type": "array",
+      "description": "2-6 commands: strings or [{ text, result? }]"
+    },
+    "beats": { "type": "array", "description": "seconds when each command starts typing" },
+    "prompt": { "type": "string", "description": "prompt glyph (default '$')" }
+  }
+}</script>
+<style>
+  body{background:radial-gradient(ellipse at 75% -30%,#3b342e,transparent 65%),linear-gradient(150deg,#111417,#151618 55%,#0b0d0f)}
+  body { display: flex; align-items: center; justify-content: center; }
+  .win {
+    width: 1360px;
+    border-radius: 18px;
+    border: 1px solid rgba(239, 233, 225, 0.2);
+    background: #161a1c;
+    box-shadow: 0 45px 90px rgba(0, 0, 0, 0.34);
+    overflow: hidden;
+  }
+  .bar { height: 56px; padding: 0 26px; display: flex; align-items: center; gap: 14px; background: #2b2f33; }
+  .bar i { width: 16px; height: 16px; border-radius: 50%; background: #757a7e; }
+  .body { padding: 34px 56px; }
+  .line {
+    height: 98px;
+    display: flex;
+    align-items: center;
+    gap: 26px;
+    font-family: "Fira Mono", monospace;
+    font-weight: 500;
+    font-size: 44px;
+    white-space: pre;
+    opacity: 0;
+  }
+  .glyph { color: var(--orange); }
+  .cursor { display: inline-block; width: 20px; height: 48px; margin-left: 8px; vertical-align: -9px; background: var(--orange); opacity: 0; }
+  .done { margin-left: auto; display: flex; align-items: center; gap: 20px; font-size: 32px; color: rgba(239, 233, 225, 0.72); }
+  .done svg { width: 44px; height: 44px; }
+</style>
+</head>
+<body>
+  <div class="win" id="win">
+    <div class="bar"><i></i><i></i><i></i></div>
+    <div class="body" id="body"></div>
+  </div>
+  <script>
+    const p = window.__cdProps || {};
+    const meta = window.__cdMeta || { duration: 5.6 };
+    const D = meta.duration;
+    const ITEMS = (Array.isArray(p.lines) && p.lines.length >= 2 ? p.lines : ['install runtime', 'build app', 'run tests', 'start service'])
+      .slice(0, 6)
+      .map((l) => (l && typeof l === 'object' ? { text: String(l.text ?? ''), result: l.result ? String(l.result) : '' } : { text: String(l), result: '' }));
+
+    // One beat per item; missing beats continue the rhythm, and a short graphic squeezes them to keep the hold.
+    const given = Array.isArray(p.beats) ? p.beats.map(Number) : [];
+    const beats = [];
+    ITEMS.forEach((_, i) => {
+      const prev = i ? beats[i - 1] : 0;
+      beats.push(Number.isFinite(given[i]) ? Math.max(prev, given[i]) : i ? prev + 0.8 : 0.3);
+    });
+    const lastOk = Math.max(0.6, D - 1.9);
+    const squeeze = Math.min(1, lastOk / Math.max(0.01, beats[beats.length - 1]));
+    const at = beats.map((b) => b * squeeze);
+
+    const body = document.getElementById('body');
+    const longest = Math.max(...ITEMS.map((l) => l.text.length + l.result.length * 0.75));
+    const size = Math.max(22, Math.min(44, 1040 / (longest * 0.602)));
+
+    const tl = gsap.timeline({ paused: true });
+    // Already on screen and moving at frame 0: a full-frame graphic never opens on an empty background.
+    tl.fromTo('#win', { y: 130, scale: 0.92 }, { y: 0, scale: 1, duration: 0.7, ease: 'expo.out' }, 0);
+
+    ITEMS.forEach((l, i) => {
+      const line = document.createElement('div');
+      line.className = 'line';
+      line.style.fontSize = `${size}px`;
+      line.innerHTML = '<span class="glyph"></span><span><span class="txt"></span><span class="cursor"></span></span>'
+        + '<span class="done"><span class="res"></span><svg viewBox="0 0 44 44" fill="none" stroke="#6fcf97" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"><path pathLength="1" stroke-dasharray="1" d="M9 23 L 18.5 32 L 35 13"/></svg></span>';
+      const q = (s) => line.querySelector(s);
+      q('.glyph').textContent = String(p.prompt || '$');
+      q('.res').textContent = l.result;
+      body.append(line);
+
+      const next = i + 1 < at.length ? at[i + 1] : null;
+      const typeDur = Math.max(0.12, Math.min(0.5, l.text.length * 0.032, next == null ? 0.5 : (next - at[i]) * 0.6));
+      const typed = { n: 0 };
+      tl.set(line, { opacity: 1 }, at[i]);
+      tl.set(q('.cursor'), { opacity: 1 }, at[i]);
+      tl.to(typed, {
+        n: l.text.length,
+        duration: typeDur,
+        ease: 'none',
+        onUpdate: () => { q('.txt').textContent = l.text.slice(0, Math.round(typed.n)); },
+      }, at[i]);
+      tl.fromTo(q('.done'), { opacity: 0, x: -20 }, { opacity: 1, x: 0, duration: 0.3, ease: 'power3.out' }, at[i] + typeDur);
+      tl.fromTo(q('.done path'), { strokeDashoffset: 1 }, { strokeDashoffset: 0, duration: 0.3, ease: 'power2.out' }, at[i] + typeDur + 0.04);
+      if (next != null) tl.set(q('.cursor'), { opacity: 0 }, next);
+    });
+    tl.to('#win', { opacity: 0, y: -40, duration: 0.3, ease: 'power2.in' }, D - 0.32);
+    window.__timelines = { main: tl };
+  </script>
+</body>
+</html>

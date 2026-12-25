@@ -900,6 +900,32 @@ impl remote_edit::RemoteEditBackend for RemoteBackend {
     fn subscribe(&self) -> tokio::sync::broadcast::Receiver<(String, Value)> {
         self.core.edit.subscribe()
     }
+    fn update_check(&self) -> Value {
+        let host = self.host_name();
+        match tauri::async_runtime::block_on(run_app_update(&self.core.app, None, true)) {
+            Ok(mut v) => {
+                if let Some(o) = v.as_object_mut() {
+                    o.insert("ok".into(), json!(true));
+                    o.insert("host".into(), json!(host));
+                }
+                v
+            }
+            Err(e) => json!({ "ok": false, "host": host, "error": e }),
+        }
+    }
+    fn update_install(&self, version: &str) -> Value {
+        let host = self.host_name();
+        match tauri::async_runtime::block_on(run_app_update(&self.core.app, Some(version.to_string()), true)) {
+            Ok(mut v) => {
+                if let Some(o) = v.as_object_mut() {
+                    o.insert("ok".into(), json!(true));
+                    o.insert("host".into(), json!(host));
+                }
+                v
+            }
+            Err(e) => json!({ "ok": false, "host": host, "error": e }),
+        }
+    }
 }
 
 impl Core {
@@ -1232,6 +1258,39 @@ async fn remote_edit_test(core: State<'_, C>, url: String, token: String) -> Res
         .map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+async fn remote_edit_update_check(core: State<'_, C>) -> Result<Value, String> {
+    let Some(rc) = core.remote_client() else {
+        return Ok(json!({ "ok": false, "error": "Remote Edit is not connected." }));
+    };
+    tauri::async_runtime::spawn_blocking(move || rc.update_check())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn remote_edit_update_install(core: State<'_, C>, version: String) -> Result<Value, String> {
+    let Some(rc) = core.remote_client() else {
+        return Ok(json!({ "ok": false, "error": "Remote Edit is not connected." }));
+    };
+    tauri::async_runtime::spawn_blocking(move || rc.update_install(&version))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn remote_edit_host_health(core: State<'_, C>) -> Result<Value, String> {
+    let Some(rc) = core.remote_client() else {
+        return Ok(json!({ "ok": false, "error": "Remote Edit is not connected." }));
+    };
+    tauri::async_runtime::spawn_blocking(move || match rc.health() {
+        Ok(v) => v,
+        Err(e) => json!({ "ok": false, "error": e }),
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
 /// A line from the window for the app log (~/Library/Logs/Content Desk/app.log): playback stalls and the like,
 /// so a problem seen on screen leaves a trace.
 #[tauri::command]
@@ -1396,8 +1455,7 @@ fn start_drag(core: State<'_, C>, window: tauri::WebviewWindow, what: Value) {
 
 // Only accept release assets from this repository. The updater also verifies their
 // signatures against the key embedded in the installed app before replacement.
-#[tauri::command]
-async fn app_update(app: AppHandle, install: Option<String>) -> Result<Value, String> {
+async fn run_app_update(app: &AppHandle, install: Option<String>, deferred_restart: bool) -> Result<Value, String> {
     use tauri_plugin_updater::UpdaterExt;
     static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _guard = LOCK.try_lock().map_err(|_| "An update check is already running.")?;
@@ -1426,7 +1484,21 @@ async fn app_update(app: AppHandle, install: Option<String>) -> Result<Value, St
     let bytes = update.download(|_,_| {}, || {}).await.map_err(|e| e.to_string())?;
     idle()?;
     update.install(bytes).map_err(|e| e.to_string())?;
+    if deferred_restart {
+        let app2 = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let _hold = _guard;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            app2.restart();
+        });
+        return Ok(json!({"current":current, "installed":version, "restarting":true}));
+    }
     app.restart()
+}
+
+#[tauri::command]
+async fn app_update(app: AppHandle, install: Option<String>) -> Result<Value, String> {
+    run_app_update(&app, install, false).await
 }
 
 fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
@@ -1668,6 +1740,7 @@ fn main() {
             rec_open, rec_close, rec_send, rec_snapshot, reveal_project, project_info,
             open_gallery, edit_open, edit_leave, edit_state, edit_save, edit_start, edit_resume, edit_cancel, edit_run, edit_run_cancel, edit_download_export,
             remote_edit_status, remote_edit_set_host, remote_edit_set_client, remote_edit_test,
+            remote_edit_update_check, remote_edit_update_install, remote_edit_host_health,
             files_list, files_add, files_add_bytes, files_stop,
             reveal_path, ui_log,
             harness::harness_report

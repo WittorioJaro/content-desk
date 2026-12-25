@@ -1,9 +1,12 @@
-## What’s new in 0.3.0
+## What’s new in 0.4.0
 
-- **Publish**, a fourth step: draft up to three titles and three thumbnails for YouTube’s A/B test, and have your editing agent write the description and timestamps from the finished cut. Timestamps follow the cut when you change it. You upload in YouTube Studio.
-- **Paste media into the chat.** Images, screenshots and videos go to the project’s Media folder and are attached to your message. Dropping files and the paper clip work too.
-- **Project files on another Mac.** While you edit remotely, the folder button shows that Mac’s project: look at files, add some, or save one here. Thumbnails stay on that Mac. Update both Macs.
-- **Archive and free up space.** The archive moved to Publish. It can now move local media to the Trash after comparing every file with the archive, bring it back, and run when you mark a video as posted. All of it is off until you choose a folder.
+- **Much faster video editing & sidebar revisions.**
+  - **540p graphic previews during editing, automatic 4K masters at export:** `cdedit graphic render` renders lightweight 540p previews for fast visual review and timeline playback, then renders full 4K ProRes/H.264 masters automatically in parallel when you export.
+  - **Shared-browser batch graphics:** multi-graphic renders share a single headless Chromium instance, pipe PNG frames directly to ffmpeg, and decode only QA check frames. Cached Playwright headless shells are discovered automatically, and external brand-kit assets are cached locally to avoid macOS folder-permission stalls.
+  - **Faster drafts, proxies & batch edits:** partial draft renders slice cached voice audio and skip untouched overlays, overlay proxies encode in parallel with deduplication, web recordings default to 30 fps, and `cdedit batch` / `cdedit finish --no-changes` cut out repeated process startups.
+  - **Faster sidebar revisions:** the Edit sidebar pre-injects your pin, playhead, and timeline summary directly into the revision brief so the agent can act immediately without extra exploration turns. Your chosen model and effort level are always respected.
+- **Calibrated Standard preset & 7 new reusable HTML/GSAP motion templates.** Standard now targets a sharper, higher-cadence visual bar, backed by seven new built-in templates (`spec-card`, `chat-bubbles`, `toggle-reset`, `terminal-stack`, `packet-loss`, `coin-stack`, `disk-partition`).
+- **Update your Remote Edit host from your client Mac.** **Check for Updates…** (and the **Check host update…** button in Remote Edit) now checks your connected Remote Edit host alongside this Mac, verifies the signed release archive on the host, installs it when idle, restarts the host, and confirms when it comes back online. *(Hosts running 0.3.0 or older need one manual update to 0.4.0 to enable remote updates going forward.)*
 
 ## Install on an Apple silicon Mac
 
@@ -13,6 +16,6 @@ This build is ad-hoc signed and has no Apple notarization. macOS may require app
 
 ## Updates
 
-Use **Content Desk → Check for Updates…** or the download button beside Sync. Confirm **Update and restart** to install a newer version. Finish recordings and exports first.
+Use **Content Desk → Check for Updates…** or the download button beside Sync. Confirm **Update and restart** to install a newer version (or **Update \<Host\>** to update your connected Remote Edit Mac). Finish recordings and exports first.
 
 The app includes the editing toolkit, motion library and camera project. Video editing requires Node.js 22+, ffmpeg, uv and a signed-in editing agent. Recording requires macOS 26, Xcode and iPhone signing setup. See the [setup guide](https://github.com/WittorioJaro/content-desk#install-on-a-mac).

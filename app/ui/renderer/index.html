@@ -77,7 +77,12 @@
   <dialog id="update-dialog" aria-labelledby="update-heading">
     <h2 id="update-heading">Content Desk</h2>
     <p id="update-status" role="status"></p>
-    <div><button class="ghost" id="update-close">Close</button>
+    <div class="update-remote" id="update-remote" hidden>
+      <h3 id="update-remote-heading">Remote Mac</h3>
+      <p id="update-remote-status" role="status"></p>
+      <div class="update-remote-actions"><button class="ghost" id="update-remote-install" hidden>Update remote Mac</button></div>
+    </div>
+    <div class="update-actions"><button class="ghost" id="update-close">Close</button>
     <button class="primary" id="update-install" hidden>Update and restart</button></div>
   </dialog>
   <main id="scroller">
@@ -311,6 +316,7 @@
       </div>
       <div class="sync-status"><span class="sync-dot" id="re-dot"></span><span id="re-msg">Editing locally on this Mac</span></div>
       <div class="row end">
+        <button class="ghost" id="re-update" hidden>Check host update…</button>
         <button class="ghost" id="re-off" hidden>Disconnect</button>
         <button class="ghost" id="re-test">Test</button>
         <button class="primary" id="re-on">Connect</button>

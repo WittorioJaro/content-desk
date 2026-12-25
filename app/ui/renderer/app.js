@@ -1502,7 +1502,9 @@ function renderRemoteEdit(st, { fillInputs = false } = {}) {
   }
   const offBtn = $('#re-off');
   const onBtn = $('#re-on');
+  const updBtn = $('#re-update');
   if (offBtn) offBtn.hidden = !c.enabled;
+  if (updBtn) updBtn.hidden = !c.enabled;
   if (onBtn) onBtn.textContent = c.enabled ? 'Save' : 'Connect';
 
   const hostToggle = $('#re-host-toggle');
@@ -1572,6 +1574,10 @@ $('#re-off')?.addEventListener('click', async () => {
     renderRemoteEdit(r.remote, { fillInputs: true });
     toast('Switched back to local editing');
   }
+});
+$('#re-update')?.addEventListener('click', () => {
+  closeOverlays();
+  checkUpdates();
 });
 async function applyHostChange({ rotateToken = false } = {}) {
   const enabled = $('#re-host-toggle').checked;
@@ -1781,7 +1787,47 @@ const updateDialog = $('#update-dialog');
 const updateStatus = $('#update-status');
 const updateInstall = $('#update-install');
 const updateClose = $('#update-close');
+const updateRemoteBox = $('#update-remote');
+const updateRemoteHeading = $('#update-remote-heading');
+const updateRemoteStatus = $('#update-remote-status');
+const updateRemoteInstall = $('#update-remote-install');
 let checking = false;
+async function checkRemoteHostUpdate() {
+  if (!remoteEditState && desk.remoteEdit?.status) {
+    try { renderRemoteEdit(await desk.remoteEdit.status()); } catch {}
+  }
+  const client = remoteEditState?.client;
+  if (!client?.enabled) {
+    if (updateRemoteBox) updateRemoteBox.hidden = true;
+    return;
+  }
+  const label = client.hostName || 'Remote Mac';
+  updateRemoteBox.hidden = false;
+  updateRemoteHeading.textContent = `Remote host · ${label}`;
+  updateRemoteInstall.hidden = true;
+  updateRemoteStatus.textContent = `Checking ${label} for updates…`;
+  try {
+    const r = await desk.remoteEdit.checkUpdate();
+    const host = r?.host || label;
+    updateRemoteHeading.textContent = `Remote host · ${host}`;
+    if (!r?.ok) {
+      updateRemoteStatus.textContent = r?.error || `Could not check ${host} for updates.`;
+      return;
+    }
+    if (r.available) {
+      updateRemoteStatus.textContent = `Version ${r.available} is available on ${host} (currently ${r.current}).`;
+      updateRemoteInstall.textContent = `Update ${host}`;
+      updateRemoteInstall.dataset.version = r.available;
+      updateRemoteInstall.dataset.host = host;
+      updateRemoteInstall.hidden = false;
+    } else {
+      updateRemoteStatus.textContent = `${host} is up to date (${r.current}).`;
+      updateRemoteInstall.dataset.version = '';
+    }
+  } catch (e) {
+    updateRemoteStatus.textContent = `Could not check ${label} for updates. ` + e;
+  }
+}
 async function checkUpdates() {
   if (!updateDialog.open) updateDialog.showModal();
   if (checking || updateClose.disabled) return;
@@ -1789,22 +1835,67 @@ async function checkUpdates() {
   updateInstall.hidden = true;
   updateStatus.textContent = 'Checking GitHub for updates…';
   try {
-    const { current, available } = await window.__TAURI__.core.invoke('app_update', { install: null });
-    updateStatus.textContent = available
-      ? `Version ${available} is available. You have ${current}. Content Desk will verify the download and restart.`
-      : `Content Desk ${current} is up to date.`;
-    updateInstall.hidden = !available;
-    updateInstall.dataset.version = available || '';
-  } catch (e) { updateStatus.textContent = 'Could not check for updates. ' + e; }
-  finally { checking = false; }
+    const localP = window.__TAURI__.core.invoke('app_update', { install: null })
+      .then(({ current, available }) => {
+        updateStatus.textContent = available
+          ? `Version ${available} is available. You have ${current}. Content Desk will verify the download and restart.`
+          : `Content Desk ${current} is up to date.`;
+        updateInstall.hidden = !available;
+        updateInstall.dataset.version = available || '';
+      })
+      .catch((e) => { updateStatus.textContent = 'Could not check for updates. ' + e; });
+    await Promise.all([localP, checkRemoteHostUpdate()]);
+  } finally { checking = false; }
 }
 $('#btn-update').onclick = checkUpdates;
 updateClose.onclick = () => updateDialog.close();
 updateDialog.oncancel = e => { if (updateClose.disabled) e.preventDefault(); };
 updateDialog.onkeydown = e => e.stopPropagation();
+updateRemoteInstall.onclick = async () => {
+  const version = updateRemoteInstall.dataset.version;
+  const host = updateRemoteInstall.dataset.host || remoteEditState?.client?.hostName || 'Remote Mac';
+  if (!version) return;
+  updateClose.disabled = true;
+  updateInstall.disabled = true;
+  updateRemoteInstall.hidden = true;
+  updateRemoteStatus.textContent = `Downloading and verifying ${version} on ${host}…`;
+  try {
+    const r = await desk.remoteEdit.installUpdate(version);
+    if (!r?.ok) {
+      updateRemoteStatus.textContent = `Remote update stopped. ${r?.error || 'Unknown error'}`;
+      updateRemoteInstall.hidden = false;
+      return;
+    }
+    updateRemoteStatus.textContent = `${host} installed ${r.installed || version} and is restarting…`;
+    // Wait for the host to relaunch on the new version so the user knows it's ready.
+    let reconnected = false;
+    for (let i = 0; i < 30; i++) {
+      await new Promise((res) => setTimeout(res, 1000));
+      try {
+        const h = await desk.remoteEdit.hostHealth();
+        if (h?.ok && h.version === (r.installed || version)) {
+          reconnected = true;
+          updateRemoteStatus.textContent = `${host} updated to ${h.version} and is back online.`;
+          desk.remoteEdit.status?.().then((st) => renderRemoteEdit(st)).catch(() => {});
+          break;
+        }
+      } catch {}
+    }
+    if (!reconnected) {
+      updateRemoteStatus.textContent = `${host} is restarting into ${r.installed || version}. It will reconnect automatically once ready.`;
+    }
+  } catch (e) {
+    updateRemoteStatus.textContent = 'Remote update stopped. ' + e;
+    updateRemoteInstall.hidden = false;
+  } finally {
+    updateClose.disabled = false;
+    updateInstall.disabled = false;
+  }
+};
 updateInstall.onclick = async () => {
   updateClose.disabled = true;
   updateInstall.hidden = true;
+  updateRemoteInstall.disabled = true;
   updateStatus.textContent = 'Downloading and verifying the update…';
   try {
     await queue;
@@ -1813,7 +1904,7 @@ updateInstall.onclick = async () => {
     await window.__TAURI__.core.invoke('app_update', { install: updateInstall.dataset.version });
     updateStatus.textContent = 'No newer version available.';
   } catch (e) { updateStatus.textContent = 'Update stopped. ' + e; }
-  finally { updateClose.disabled = false; }
+  finally { updateClose.disabled = false; updateRemoteInstall.disabled = false; }
 };
 
 desk.onCommand((c) => {
