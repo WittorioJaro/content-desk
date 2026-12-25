@@ -2635,11 +2635,12 @@ async function sendRevision() {
 }
 
 // ---------- timeline ----------
+// Top to bottom: [key, name, tooltip, height in px, share of the extra height you drag open]. `over` is per lane.
 const ROWS = [
-  ['over', 'Titles & text', 'On top of the picture: titles, text, lower thirds, your logos'],
-  ['full', 'B-roll & graphics', 'Full-frame: B-roll, animations, screen recordings'],
-  ['zoom', 'Zooms', 'Push-ins and punch-ins on the A-roll'],
-  ['aroll', 'A-roll', 'Your takes, cut. Drag a clip’s edge to trim it; B for the blade'],
+  ['over', 'Titles & text', 'On top of the picture: titles, text, lower thirds, your logos', null, 0.15],
+  ['full', 'B-roll & graphics', 'Full-frame: B-roll, animations, screen recordings', 34, 0.25],
+  ['zoom', 'Zooms', 'Push-ins and punch-ins on the A-roll', 22, 0],
+  ['aroll', 'A-roll', 'Your takes, cut. Drag a clip’s edge to trim it; B for the blade', 64, 0.6],
 ];
 const LANE = 28;
 // ---------- the timeline's height: drag its top edge (double-click: default / tall) ----------
@@ -2649,8 +2650,8 @@ let tlExtra = clamp(Number(store.get(TL_KEY, 0)) || 0, 0, 2000);
 /** Row heights for `nLanes` title lanes: { rows (grid template), lane (one title lane's height) }. */
 function tlRows(nLanes) {
   const n = Math.max(1, nLanes), e = tlExtra;
-  const over = n * LANE + 6 + Math.round(e * 0.15), full = 34 + Math.round(e * 0.25), aroll = 64 + Math.round(e * 0.6);
-  return { rows: `24px ${over}px ${full}px 22px ${aroll}px`, lane: (over - 6) / n };
+  const px = Object.fromEntries(ROWS.map(([k, , , base, share]) => [k, (base ?? n * LANE + 6) + Math.round(e * share)]));
+  return { rows: `24px ${ROWS.map(([k]) => `${px[k]}px`).join(' ')}`, lane: (px.over - 6) / n };
 }
 /** The most the timeline can grow and still leave room for the picture. */
 function tlMaxExtra() {

@@ -6,6 +6,7 @@ import { parseBody, plainText, clipboardForms, plainCopy, mimeOf } from '../shar
 import { record } from './record.js';
 import { editStep } from './edit.js';
 import { publishStep } from './publish.js';
+import { brandPage } from './brand.js';
 import { showProjectFolder } from './files.js';
 import { rebuild, invalidate, onSettle } from './stable.js';
 
@@ -1699,6 +1700,7 @@ function showHome(on, { step: want } = {}) {
   if (step === 'write' && before === 'write') restoreWriting();
 }
 $('#home-new').addEventListener('click', newPiece);
+brandPage.setup({ toast });
 
 // ---------- Drawers & overlays ----------
 function openDrawer(which) {
@@ -2025,4 +2027,4 @@ async function boot() {
 boot();
 
 // Exposed for the end-to-end test.
-window.__desk = { record, editStep, publishStep, setStep, showHome, get home() { return home; }, get step() { return step; }, editor, copyArticle, copyCover, copyTitle, togglePosted, blockCommand, loadImage, get lib() { return lib; }, get dragReady() { return lastDragFile; }, celebrate, openOverlay, closeAll, switchTo, setMode, useCover, genChoice, showCoverNotice, get coversState() { return coversState; }, get snap() { return snap; }, get currentId() { return currentId; }, get currentMode() { return currentMode; }, seedFrom, renderCover, exportCover, op };
+window.__desk = { record, editStep, publishStep, brandPage, setStep, showHome, get home() { return home; }, get step() { return step; }, editor, copyArticle, copyCover, copyTitle, togglePosted, blockCommand, loadImage, get lib() { return lib; }, get dragReady() { return lastDragFile; }, celebrate, openOverlay, closeAll, switchTo, setMode, useCover, genChoice, showCoverNotice, get coversState() { return coversState; }, get snap() { return snap; }, get currentId() { return currentId; }, get currentMode() { return currentMode; }, seedFrom, renderCover, exportCover, op };

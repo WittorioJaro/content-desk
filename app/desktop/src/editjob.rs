@@ -309,6 +309,82 @@ fn build_task(mode: RunMode, instructions: &str, prompt: &str, cdedit_shim: &Pat
     }
 }
 
+/// One headless run of an editing agent's CLI: what it's told and which folders it may use.
+pub(crate) struct AgentRun<'a> {
+    pub provider: Provider,
+    pub model: &'a str,
+    pub effort: Option<&'a str>,
+    pub resume_id: Option<&'a str>,
+    /// Its working directory.
+    pub folder: &'a Path,
+    pub editor: &'a Path,
+    /// The instructions file, and `task`: the same instructions with the prompt, for CLIs without a system prompt.
+    pub protocol: &'a Path,
+    pub prompt: &'a str,
+    pub task: &'a str,
+    /// `<data folder>/editor`, the brand kit and the B-roll libraries.
+    pub data: &'a Path,
+    pub brand: &'a Path,
+    pub libs: &'a [PathBuf],
+}
+
+/// Adds the arguments and environment of `run` to a command made for that provider's CLI.
+pub(crate) fn configure_agent(cmd: &mut Command, r: &AgentRun) {
+    let AgentRun { provider, model, effort, resume_id, folder, editor, protocol, prompt, task, brand, libs, .. } = *r;
+    let executable = cmd.get_program().to_owned();
+    let cli_model = provider.cli_model(model, effort);
+    cmd.env("CDEDIT_AGENT", provider.executable()).env("CDEDIT_MODEL", &cli_model).env("CDEDIT_AGENT_BIN", executable);
+    if let Some(level) = effort {
+        cmd.env("CDEDIT_EFFORT", level);
+    }
+    match provider {
+        Provider::Claude => {
+            cmd.arg("-p").arg(prompt)
+                .args(["--output-format", "stream-json", "--verbose", "--permission-mode", "bypassPermissions"])
+                .arg("--append-system-prompt-file").arg(protocol)
+                .arg("--add-dir").arg(editor)
+                .arg("--add-dir").arg(brand)
+                .arg("--add-dir").arg(r.data);
+            for library in libs.iter().filter(|dir| dir.exists()) {
+                cmd.arg("--add-dir").arg(library);
+            }
+            if let Some(id) = resume_id { cmd.args(["--resume", id]); }
+            cmd.args(["--model", &cli_model]);
+            if let Some(level) = effort { cmd.args(["--effort", level]); }
+        }
+        Provider::Codex => {
+            cmd.args(["exec", "--json", "--skip-git-repo-check", "--sandbox", "workspace-write", "--model", &cli_model]);
+            if let Some(level) = effort {
+                cmd.args(["-c", &format!("model_reasoning_effort={level}")]);
+            }
+            cmd.arg("--add-dir").arg(r.data);
+            if let Some(id) = resume_id { cmd.args(["resume", id]); }
+            cmd.arg(task);
+        }
+        Provider::Antigravity => {
+            // Print mode silently declines interactive shell confirmations. Keep the
+            // terminal sandbox and expose the shim's actual JS imports as well.
+            cmd.args(["--output-format", "stream-json", "--model", &cli_model, "--sandbox", "--mode", "auto"]);
+            if let Some(level) = effort { cmd.args(["--effort", level]); }
+            cmd.args(["--settings", r#"{"permissions":{"allow":["command(cdedit)"]}}"#])
+                .arg("--add-dir").arg(r.data);
+            cmd.arg("--add-dir").arg(editor);
+            if let Some(root) = editor.parent() {
+                cmd.arg("--add-dir").arg(root.join("app/ui/shared"));
+                cmd.arg("--add-dir").arg(root.join("agents/content-desk-edit"));
+            }
+            if brand.is_dir() { cmd.arg("--add-dir").arg(brand); }
+            for library in libs.iter().filter(|dir| dir.is_dir()) {
+                cmd.arg("--add-dir").arg(library);
+            }
+            // The CLI can pick its last workspace root for shell commands.
+            cmd.arg("--add-dir").arg(folder);
+            if let Some(id) = resume_id { cmd.args(["--conversation", id]); }
+            cmd.arg("-p").arg(format!("{task}\nUse project directory {} for every command and edit.", folder.display()));
+        }
+    }
+}
+
 fn normalize(provider: Provider, event: Value) -> Value {
     let init = |id: &Value| json!({"type":"system", "subtype":"init", "session_id":id});
     match provider {
@@ -1002,58 +1078,11 @@ impl EditJobs {
         };
         let prompt = build_prompt(mode, &editor, note);
         let task = build_task(mode, &instructions, &prompt, &self.data_root.join("editor/bin/cdedit"), &protocol);
-        let executable = cmd.get_program().to_owned();
-        let cli_model = provider.cli_model(model, effort);
-        cmd.env("CDEDIT_AGENT", provider.executable()).env("CDEDIT_MODEL", &cli_model).env("CDEDIT_AGENT_BIN", executable);
-        if let Some(level) = effort {
-            cmd.env("CDEDIT_EFFORT", level);
-        }
-        match provider {
-            Provider::Claude => {
-                cmd.arg("-p").arg(&prompt)
-                    .args(["--output-format", "stream-json", "--verbose", "--permission-mode", "bypassPermissions"])
-                    .arg("--append-system-prompt-file").arg(&protocol)
-                    .arg("--add-dir").arg(&editor)
-                    .arg("--add-dir").arg(&brand)
-                    .arg("--add-dir").arg(self.data_root.join("editor"));
-                for library in libs.iter().filter(|dir| dir.exists()) {
-                    cmd.arg("--add-dir").arg(library);
-                }
-                if let Some(id) = resume_id { cmd.args(["--resume", id]); }
-                cmd.args(["--model", &cli_model]);
-                if let Some(level) = effort { cmd.args(["--effort", level]); }
-            }
-            Provider::Codex => {
-                cmd.args(["exec", "--json", "--skip-git-repo-check", "--sandbox", "workspace-write", "--model", &cli_model]);
-                if let Some(level) = effort {
-                    cmd.args(["-c", &format!("model_reasoning_effort={level}")]);
-                }
-                cmd.arg("--add-dir").arg(self.data_root.join("editor"));
-                if let Some(id) = resume_id { cmd.args(["resume", id]); }
-                cmd.arg(task);
-            }
-            Provider::Antigravity => {
-                // Print mode silently declines interactive shell confirmations. Keep the
-                // terminal sandbox and expose the shim's actual JS imports as well.
-                cmd.args(["--output-format", "stream-json", "--model", &cli_model, "--sandbox", "--mode", "auto"]);
-                if let Some(level) = effort { cmd.args(["--effort", level]); }
-                cmd.args(["--settings", r#"{"permissions":{"allow":["command(cdedit)"]}}"#])
-                    .arg("--add-dir").arg(self.data_root.join("editor"));
-                cmd.arg("--add-dir").arg(&editor);
-                if let Some(root) = editor.parent() {
-                    cmd.arg("--add-dir").arg(root.join("app/ui/shared"));
-                    cmd.arg("--add-dir").arg(root.join("agents/content-desk-edit"));
-                }
-                if brand.is_dir() { cmd.arg("--add-dir").arg(&brand); }
-                for library in libs.iter().filter(|dir| dir.is_dir()) {
-                    cmd.arg("--add-dir").arg(library);
-                }
-                // The CLI can pick its last workspace root for shell commands.
-                cmd.arg("--add-dir").arg(folder);
-                if let Some(id) = resume_id { cmd.args(["--conversation", id]); }
-                cmd.arg("-p").arg(format!("{task}\nUse project directory {} for every command and edit.", folder.display()));
-            }
-        }
+        let data = self.data_root.join("editor");
+        configure_agent(&mut cmd, &AgentRun {
+            provider, model, effort, resume_id, folder, editor: &editor, protocol: &protocol, prompt: &prompt, task: &task,
+            data: &data, brand: &brand, libs: &libs,
+        });
         // Own scratch until the provider exits, including cancellation and nonzero exit.
         let (mut child, scratch) = spawn_editor(&mut cmd, &e).map_err(|err| {
             if let Some(a) = &archived {
