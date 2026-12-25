@@ -646,11 +646,15 @@ body { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none
 input, textarea, [contenteditable]:not([contenteditable="false"]), [contenteditable]:not([contenteditable="false"]) * { -webkit-user-select: text; user-select: text; }
 img, video, svg, canvas { -webkit-user-drag: none; }
 
-#update-dialog { width: min(390px,90vw); border-radius: 18px; border: 1px solid var(--line-2); background: var(--paper); color: var(--ink); padding: 25px; margin: auto; box-shadow: var(--shadow); }
+#update-dialog { width: min(420px,90vw); border-radius: 18px; border: 1px solid var(--line-2); background: var(--paper); color: var(--ink); padding: 25px; margin: auto; box-shadow: var(--shadow); }
 #update-dialog::backdrop { background: rgb(0 0 0 / 42%); }
 #update-dialog h2 { font: 600 18px var(--sans); margin: 0 0 10px; }
 #update-dialog p { font: 14px/1.5 var(--sans); color: var(--ink-2); overflow-wrap: anywhere; }
-#update-dialog > div { display: flex; justify-content: flex-end; gap: 10px; margin-top: 23px; }
+#update-dialog .update-remote { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line-2); }
+#update-dialog .update-remote[hidden] { display: none; }
+#update-dialog .update-remote h3 { font: 600 13px var(--sans); color: var(--ink); margin: 0 0 6px; }
+#update-dialog .update-remote-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 12px; }
+#update-dialog .update-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 23px; }
 #update-dialog button[hidden] { display: none; }
 @media (max-width: 1130px) { body.step-edit:not(.home) #motion-gallery { font-size: 0; gap: 0; padding: 7px; } }
 @media (max-width: 820px) { body:not(.home) #btn-update { display: none; } }
