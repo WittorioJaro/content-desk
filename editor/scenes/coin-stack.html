@@ -1,0 +1,137 @@
+<!doctype html>
+<!-- Coin stack: a floating cost counter that climbs while tokens pile up underneath, faster and faster. For running costs,
+     API usage, subscriptions or fees adding up. Docks clear of the face and PiP circle.
+     GSAP block (pure timeline, exit anchored to duration).
+     props: { value: 48, prefix?: "$", unit?: "/mo", decimals?: 0, coins?: 12, landAt?: 2.6, side?: "auto" } -->
+<html>
+<head>
+<meta charset="utf-8">
+<script type="application/json" id="cd-meta">{
+  "duration": 5,
+  "layer": "over",
+  "kind": "graphic",
+  "label": "coin stack",
+  "category": "metric",
+  "family": "token-stack",
+  "motion": "stack-accelerate",
+  "tags": ["coins", "tokens", "spend", "cost", "usage", "fees", "bill", "subscription", "accumulate", "over"],
+  "intents": ["running costs piling up faster and faster", "token usage or fees accumulating", "subscription bill stacking up beside the speaker"],
+  "faceSafe": true,
+  "defaults": { "value": 48, "prefix": "$", "unit": "/mo", "decimals": 0, "coins": 12, "landAt": 2.6, "side": "auto" },
+  "propsSchema": {
+    "value": { "type": "number", "description": "final amount to count up to" },
+    "prefix": { "type": "string", "description": "optional currency or sign prefix" },
+    "unit": { "type": "string", "description": "optional short unit after the number" },
+    "decimals": { "type": "number", "description": "decimal places (default 0)" },
+    "coins": { "type": "number", "description": "tokens in the finished stack, 4-14 (default 12)" },
+    "landAt": { "type": "number", "description": "seconds when the last token lands" },
+    "side": { "type": "string", "description": "'auto' | 'left' | 'right' (auto avoids face and PiP)" }
+  }
+}</script>
+<style>
+  .dock {
+    position: absolute;
+    top: 72px;
+    bottom: 72px;
+    width: 480px;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+  }
+  .panel { border-radius: 16px;
+    border: 1px solid rgba(239, 233, 225, 0.2);
+    background: linear-gradient(135deg, rgba(255, 255, 255, 0.07), rgba(255, 255, 255, 0.01)), rgba(23, 27, 32, 0.92);
+    box-shadow: 0 16px 44px rgba(0, 0, 0, 0.36); position: relative; }
+  .amount {
+    height: 170px;
+    display: flex;
+    align-items: baseline;
+    justify-content: center;
+    gap: 10px;
+    line-height: 170px;
+    white-space: nowrap;
+  }
+  .num { font-weight: 800; letter-spacing: -0.055em; color: var(--orange); font-variant-numeric: tabular-nums; }
+  .unit { font-family: "Fira Mono", monospace; font-weight: 500; font-size: 34px; color: var(--cream); }
+  .coin { position: absolute; left: 130px; width: 220px; height: 60px; opacity: 0; }
+  .coin svg { display: block; width: 220px; height: 60px; }
+</style>
+</head>
+<body>
+  <div class="dock" id="dock">
+    <div class="panel" id="panel">
+      <div class="amount"><span class="num" id="num"></span><span class="unit" id="unit"></span></div>
+    </div>
+  </div>
+  <script>
+    const p = window.__cdProps || {};
+    const meta = window.__cdMeta || { duration: 5 };
+    const D = meta.duration;
+    const value = Number.isFinite(Number(p.value ?? 48)) ? Number(p.value ?? 48) : 48;
+    const decimals = Math.max(0, Math.min(3, Math.round(Number(p.decimals) || 0)));
+    const count = Math.max(4, Math.min(14, Math.round(Number(p.coins) || 12)));
+    const landAt = Math.max(0.9, Math.min(Number(p.landAt ?? 2.6), D - 1.5));
+
+    // Dock on the side clear of the face, then of the PiP circle, and shrink if the gap beside the face is narrow.
+    const dock = document.getElementById('dock');
+    const face = meta.face && Number.isFinite(meta.face.x) ? meta.face : null;
+    const pip = meta.pipRect || null;
+    const pipSide = pip ? (pip.x + pip.w / 2 > 960 ? 'right' : 'left') : null;
+    let side = p.side;
+    if (side !== 'left' && side !== 'right') {
+      if (face && Math.abs(face.x - 0.5) > 0.04) side = face.x > 0.5 ? 'left' : 'right';
+      else side = pipSide === 'right' ? 'left' : 'right';
+    }
+    const MARGIN = 120, WIDTH = 480;
+    dock.style[side] = `${MARGIN}px`;
+    if (pipSide === side) dock.style.bottom = `${Math.max(72, 1080 - pip.y + 32)}px`;
+    if (face) {
+      const half = (face.h || 0.28) * 1080 * 0.425;
+      const gap = side === 'left' ? face.x * 1920 - half : 1920 - (face.x * 1920 + half);
+      const fit = Math.max(0.6, Math.min(1, (gap - MARGIN - 36) / WIDTH));
+      dock.style.transformOrigin = `${side} center`;
+      dock.style.transform = `scale(${fit})`;
+    }
+    const slide = side === 'left' ? -64 : 64;
+
+    const num = document.getElementById('num');
+    const show = (v) => {
+      num.textContent = (p.prefix ? String(p.prefix) : '') + v.toLocaleString('en-US', { minimumFractionDigits: decimals, maximumFractionDigits: decimals });
+    };
+    show(value);
+    const unit = document.getElementById('unit');
+    unit.textContent = String(p.unit || '');
+    if (!p.unit) unit.style.display = 'none';
+    num.style.fontSize = `${Math.round(Math.max(40, Math.min(112, (420 - unit.textContent.length * 21) / (num.textContent.length * 0.58))))}px`;
+    show(0);
+
+    const STEP = 28, FLOOR = 40;
+    const panel = document.getElementById('panel');
+    panel.style.height = `${170 + FLOOR + 60 + (count - 1) * STEP + 24}px`;
+
+    const tl = gsap.timeline({ paused: true });
+    tl.fromTo(panel, { opacity: 0, x: slide }, { opacity: 1, x: 0, duration: 0.6, ease: 'expo.out' }, 0);
+    // The number follows t², and token i lands when the number passes i / count: the pile speeds up with the cost.
+    const state = { v: 0 };
+    tl.to(state, { v: value, duration: landAt, ease: 'power1.in', onUpdate: () => show(state.v) }, 0);
+    for (let i = 0; i < count; i++) {
+      const last = i === count - 1;
+      const coin = document.createElement('div');
+      coin.className = 'coin';
+      coin.style.bottom = `${FLOOR + i * STEP}px`;
+      const [top, rim, line] = last ? ['#ff9a5c', '#d9591d', '#ffd2b5'] : ['#ffe5cb', '#c39f80', '#d9b797'];
+      coin.innerHTML = `<svg viewBox="0 0 220 60"><path d="M1 20 V40 A109 19 0 0 0 219 40 V20 Z" fill="${rim}"/>`
+        + `<ellipse cx="110" cy="20" rx="109" ry="19" fill="${top}"/><ellipse cx="110" cy="20" rx="82" ry="12.5" fill="none" stroke="${line}" stroke-width="3"/></svg>`;
+      panel.append(coin);
+      const lands = landAt * Math.sqrt((i + 1) / count);
+      const fall = Math.min(0.24, lands * 0.5);
+      tl.fromTo(coin, { y: -42 }, { y: 0, duration: fall, ease: 'power2.in' }, lands - fall);
+      tl.fromTo(coin, { opacity: 0 }, { opacity: 1, duration: fall * 0.6, ease: 'none' }, lands - fall);
+    }
+    tl.fromTo(num, { scale: 1 }, { scale: 1.09, duration: 0.1, ease: 'power2.out' }, landAt);
+    tl.to(num, { scale: 1, duration: 0.4, ease: 'power3.out' }, landAt + 0.1);
+    tl.to(panel, { opacity: 0, x: slide, duration: 0.3, ease: 'power2.in' }, D - 0.32);
+    window.__timelines = { main: tl };
+  </script>
+</body>
+</html>

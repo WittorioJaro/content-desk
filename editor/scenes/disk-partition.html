@@ -1,0 +1,129 @@
+<!doctype html>
+<!-- Disk partition: a floating drive bar that gets sliced, splitting off one dedicated partition that turns orange and shows
+     its name and size. For partitioning, reserving or allocating part of a drive, budget or quota.
+     GSAP block (pure timeline, exit anchored to duration).
+     props: { total?: "2 TB", label: "Media", size?: "512 GB", share?: 0.35, sliceAt?: 1.1, side?: "auto" } -->
+<html>
+<head>
+<meta charset="utf-8">
+<script type="application/json" id="cd-meta">{
+  "duration": 4.8,
+  "layer": "over",
+  "kind": "graphic",
+  "label": "disk partition",
+  "category": "system",
+  "family": "partition-bar",
+  "motion": "slice-split",
+  "tags": ["disk", "partition", "drive", "volume", "storage", "allocate", "reserve", "slice", "quota", "over"],
+  "intents": ["dedicated partition sliced out of a drive", "reserving part of the storage for one purpose", "splitting a disk into volumes"],
+  "faceSafe": true,
+  "defaults": { "total": "2 TB", "label": "Media", "size": "512 GB", "share": 0.35, "sliceAt": 1.1, "side": "auto" },
+  "propsSchema": {
+    "total": { "type": "string", "description": "optional whole drive size" },
+    "label": { "type": "string", "description": "1-2 word partition name" },
+    "size": { "type": "string", "description": "optional partition size" },
+    "share": { "type": "number", "description": "width of the partition, 0.2-0.8 of the bar" },
+    "sliceAt": { "type": "number", "description": "seconds when the drive is sliced" },
+    "side": { "type": "string", "description": "'auto' | 'left' | 'right' (auto avoids face and PiP)" }
+  }
+}</script>
+<style>
+  .dock {
+    position: absolute;
+    top: 72px;
+    bottom: 72px;
+    width: 640px;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+  }
+  .panel { border-radius: 16px;
+    border: 1px solid rgba(239, 233, 225, 0.2);
+    background: linear-gradient(135deg, rgba(255, 255, 255, 0.07), rgba(255, 255, 255, 0.01)), rgba(23, 27, 32, 0.92);
+    box-shadow: 0 16px 44px rgba(0, 0, 0, 0.36); height: 400px; position: relative; }
+  .head { position: absolute; left: 40px; right: 40px; top: 32px; height: 56px; display: flex; align-items: center; gap: 20px; }
+  .head svg { width: 56px; height: 56px; }
+  .total { font-family: "Fira Mono", monospace; font-weight: 500; font-size: 36px; white-space: nowrap; }
+  .seg { position: absolute; top: 128px; height: 108px; background: #596068; }
+  #rest { left: 40px; border-radius: 12px 0 0 12px; }
+  #part { right: 40px; border-radius: 0 12px 12px 0; }
+  #lit { position: absolute; inset: 0; border-radius: 12px; background: var(--orange); opacity: 0; }
+  #cut { position: absolute; top: 104px; width: 6px; height: 156px; margin-left: -3px; border-radius: 3px; background: var(--cream); transform-origin: 50% 0%; }
+  .name { position: absolute; right: 40px; top: 274px; height: 90px; display: flex; align-items: center; gap: 22px; white-space: nowrap; }
+  #lbl { font-weight: 700; letter-spacing: -0.03em; }
+  #size { font-family: "Fira Mono", monospace; font-weight: 500; color: var(--orange); }
+</style>
+</head>
+<body>
+  <div class="dock" id="dock">
+    <div class="panel" id="panel">
+      <div class="head">
+        <svg viewBox="0 0 56 56" fill="none" stroke="#efe9e1" stroke-width="3.5" stroke-linejoin="round" stroke-linecap="round">
+          <path d="M14 11h28l9 22v12H5V33z"/><path d="M5 33h46M40 39.5h3"/>
+        </svg>
+        <span class="total" id="total"></span>
+      </div>
+      <div class="seg" id="rest"></div>
+      <div class="seg" id="part"><span id="lit"></span></div>
+      <div id="cut"></div>
+      <div class="name" id="name"><span id="lbl"></span><span id="size"></span></div>
+    </div>
+  </div>
+  <script>
+    const p = window.__cdProps || {};
+    const meta = window.__cdMeta || { duration: 4.8 };
+    const D = meta.duration;
+    const share = Math.max(0.2, Math.min(0.8, Number(p.share) || 0.35));
+    const sliceAt = Math.max(0.6, Math.min(Number(p.sliceAt ?? 1.1), D - 1.7));
+
+    // Dock on the side clear of the face, then of the PiP circle, and shrink if the gap beside the face is narrow.
+    const dock = document.getElementById('dock');
+    const face = meta.face && Number.isFinite(meta.face.x) ? meta.face : null;
+    const pip = meta.pipRect || null;
+    const pipSide = pip ? (pip.x + pip.w / 2 > 960 ? 'right' : 'left') : null;
+    let side = p.side;
+    if (side !== 'left' && side !== 'right') {
+      if (face && Math.abs(face.x - 0.5) > 0.04) side = face.x > 0.5 ? 'left' : 'right';
+      else side = pipSide === 'right' ? 'left' : 'right';
+    }
+    const MARGIN = 120, WIDTH = 640;
+    dock.style[side] = `${MARGIN}px`;
+    if (pipSide === side) dock.style.bottom = `${Math.max(72, 1080 - pip.y + 32)}px`;
+    if (face) {
+      const half = (face.h || 0.28) * 1080 * 0.425;
+      const gap = side === 'left' ? face.x * 1920 - half : 1920 - (face.x * 1920 + half);
+      const fit = Math.max(0.6, Math.min(1, (gap - MARGIN - 36) / WIDTH));
+      dock.style.transformOrigin = `${side} center`;
+      dock.style.transform = `scale(${fit})`;
+    }
+    const slide = side === 'left' ? -64 : 64;
+
+    const BAR = 558; // panel inside its border, less the 40 px padding on both sides
+    const partW = Math.round(BAR * share);
+    document.getElementById('part').style.width = `${partW}px`;
+    document.getElementById('rest').style.width = `${BAR - partW}px`;
+    document.getElementById('cut').style.left = `${40 + BAR - partW}px`;
+    document.getElementById('total').textContent = String(p.total || '');
+    const lbl = document.getElementById('lbl');
+    const size = document.getElementById('size');
+    lbl.textContent = String(p.label || 'Media');
+    size.textContent = String(p.size || '');
+    if (!p.size) size.style.display = 'none';
+    const fontSize = Math.max(24, Math.min(50, 530 / ((lbl.textContent.length + size.textContent.length) * 0.6)));
+    lbl.style.fontSize = `${fontSize}px`;
+    size.style.fontSize = `${fontSize * 0.88}px`;
+
+    const tl = gsap.timeline({ paused: true });
+    tl.fromTo('#panel', { opacity: 0, x: slide }, { opacity: 1, x: 0, duration: 0.6, ease: 'expo.out' }, 0);
+    // Slice down through the bar, then the partition parts from it and lights up.
+    tl.fromTo('#cut', { scaleY: 0 }, { scaleY: 1, duration: 0.24, ease: 'power3.in' }, sliceAt);
+    tl.to('#cut', { opacity: 0, duration: 0.25, ease: 'power2.out' }, sliceAt + 0.26);
+    tl.to('#rest', { width: BAR - partW - 18, borderRadius: '12px', duration: 0.45, ease: 'back.out(2)' }, sliceAt + 0.24);
+    tl.to('#part', { y: -14, borderRadius: '12px', duration: 0.5, ease: 'back.out(2)' }, sliceAt + 0.24);
+    tl.to('#lit', { opacity: 1, duration: 0.35, ease: 'power2.out' }, sliceAt + 0.24);
+    tl.fromTo('#name', { opacity: 0, y: -28 }, { opacity: 1, y: 0, duration: 0.5, ease: 'power3.out' }, sliceAt + 0.4);
+    tl.to('#panel', { opacity: 0, x: slide, duration: 0.3, ease: 'power2.in' }, D - 0.32);
+    window.__timelines = { main: tl };
+  </script>
+</body>
+</html>

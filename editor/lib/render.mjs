@@ -15,6 +15,7 @@ import { FFMPEG, must, run, round3, UserError, writeJSON } from './util.mjs';
 import { probe } from './media.mjs';
 import { lutFile, inputTransformFor, isIdentity } from './color.mjs';
 import { toMono, processVoice, truePeakLimiter } from './audio.mjs';
+import { currentOverlayProxy, proxyLosslessAudio } from './proxy.mjs';
 import { createCanvas } from '@napi-rs/canvas';
 import { layout, resolveOverlays, resolveZooms, check, syncPieces, faceFocus, pipCrop, pipLayout, PIP, fullTransitionPlan, overlaySpeed } from '../../app/ui/shared/timeline.mjs';
 import { HOUSE_STYLE, resolveStyle } from '../../app/ui/shared/house-style.mjs';
@@ -60,12 +61,35 @@ export const ENCODERS = {
 };
 const TEN_BIT = { hevc: true, prores: true, h264: false, draft: false };
 
-/** Everything a render needs, resolved once: layout, overlays, probes, LUTs. */
-export async function context(P, edit, { W = edit.width, H = edit.height } = {}) {
+/**
+ * The file an overlay is drawn from: { file, preview }. Drafts (and graphics whose master isn't made yet) use the
+ * small preview, which already has its fit, grade and tone mapping baked in. Preview stills are JPEGs without
+ * transparency, and proxies are 16:9, so images and other frame shapes keep the original.
+ */
+async function overlayInput(P, o, { draft, style, W, H }) {
+  if (o.scene) {
+    const prev = (draft || o.previewOnly) && o.preview ? P.abs(o.preview) : null;
+    return prev && fs.existsSync(prev) ? { file: prev, preview: true } : { file: P.abs(o.file || o.preview), preview: false };
+  }
+  if (draft && Math.abs(W / H - 16 / 9) < 0.01) {
+    const prev = await currentOverlayProxy(P, o, style);
+    if (prev && /\.(mp4|mov)$/i.test(prev)) return { file: prev, preview: true };
+  }
+  return { file: P.abs(o.file), preview: false };
+}
+
+/**
+ * Everything a render needs, resolved once: layout, overlays, probes, LUTs. With `from`/`to` (output seconds) only
+ * the overlays on screen in that range are looked at; `draft` reads their small previews instead of the originals.
+ */
+export async function context(P, edit, { W = edit.width, H = edit.height, from = null, to = null, draft = false } = {}) {
   const { errors } = check(edit);
   if (errors.length) throw new UserError('edit.json has problems; fix them first (cdedit check):\n- ' + errors.join('\n- '));
   const lay = layout(edit), ovs = resolveOverlays(edit, lay), zs = resolveZooms(edit, lay);
-  const { grade } = resolveStyle(edit);
+  const style = resolveStyle(edit), { grade } = style;
+  // A frame of slack: the range is rounded to whole frames when it's rendered.
+  const slack = 1 / edit.fps, T0 = Math.min(from ?? 0, lay.duration) - slack, T1 = Math.max(to ?? Infinity, T0) + 2 * slack;
+  const used = ovs.filter((o) => o.start < T1 && o.end > T0);
   const sources = {};
   for (const [id, s] of Object.entries(edit.sources)) {
     const file = P.abs(s.path), pr = await probe(file);
@@ -73,20 +97,23 @@ export async function context(P, edit, { W = edit.width, H = edit.height } = {})
     sources[id] = { file, probe: pr, lut: isIdentity(lutOpts) ? null : await lutFile(P.luts, lutOpts) };
   }
   const overlays = {};
-  for (const o of ovs) {
-    const file = P.abs(o.file), pr = await probe(file);
+  for (const o of used) {
+    const { file, preview } = await overlayInput(P, o, { draft, style, W, H });
+    let pr = await probe(file);
     let lut = null;
-    if (o.kind === 'broll' && pr.video) {
+    // Previews with transparency are .mov (HEVC with alpha), which ffprobe reports as plain yuv420p.
+    if (preview && /\.mov$/i.test(file) && pr.video) pr = { ...pr, video: { ...pr.video, alpha: true } };
+    if (!preview && o.kind === 'broll' && pr.video) {
       const lutOpts = { input: inputTransformFor(pr.video), correction: o.correct || {}, look: grade.look, strength: grade.strength };
       lut = isIdentity(lutOpts) ? null : await lutFile(P.luts, lutOpts);
-    } else if (pr.video?.hdr) {
+    } else if (!preview && pr.video?.hdr) {
       lut = await lutFile(P.luts, { input: inputTransformFor(pr.video), look: 'none' });
     }
     overlays[o.id] = { file, probe: pr, lut };
   }
   const fpsR = fpsRational(edit.fps);
   const pipCache = new Map();
-  for (const o of ovs) {
+  for (const o of used) {
     if (o.style !== 'pip') continue;
     const g = pipGeometry(W, H, pipCrop(edit, o), o);
     const k = `${g.shape}-${g.w}x${g.h}`;
@@ -363,53 +390,103 @@ async function runFfmpeg(args, onTime) {
 
 // ---- audio ----------------------------------------------------------------------------------------------
 
-/** The cut voice, processed and normalized: a stereo 48 kHz WAV exactly as long as the edit. */
-export async function renderAudio(ctx, outWav, { log } = {}) {
-  const { edit, lay, fps } = ctx;
-  const work = path.dirname(outWav);
-  const voice = path.join(work, 'voice.wav');
-  const usedCounts = new Map();
-  for (const c of lay.clips) usedCounts.set(c.src, (usedCounts.get(c.src) || 0) + 1);
-  const order = Object.keys(ctx.sources).filter((id) => usedCounts.has(id));
-  const args = ['-hide_banner', '-nostdin', '-y', '-v', 'error'];
-  for (const id of order) args.push('-i', ctx.sources[id].file);
-  const graph = [];
-  order.forEach((id, k) => {
-    const pr = ctx.sources[id].probe;
-    if (!pr.audio) throw new UserError(`source ${id} has no audio`);
-    const count = usedCounts.get(id);
-    const split = count === 1 ? `anull[a${k}_0]` : `asplit=${count}${Array.from({ length: count }, (_, j) => `[a${k}_${j}]`).join('')}`;
-    graph.push(`[${audioStream(k, pr)}]aresample=48000,${toMono(pr.audio.channels)},${split}`);
-  });
-  const counters = order.map(() => 0);
-  const pieces = lay.clips.map((c, i) => {
-    const k = order.indexOf(c.src), j = counters[k]++;
+/** The clips (or parts of them) playing in output range [from, to): source in/out, and start/end from `from`. */
+function clipsInRange(lay, from, to) {
+  const out = [];
+  for (const c of lay.clips) {
+    const a = Math.max(c.start, from), b = Math.min(c.end, to);
+    if (b - a < 1e-5) continue;
+    out.push({ ...c, in: c.in + (a - c.start), out: c.out - (c.end - b), start: a - from, end: b - from });
+  }
+  return out;
+}
+
+/**
+ * Cuts `clips` out of their sources and joins them (8 ms fades at each cut) into outFile, `duration` seconds long.
+ * `input(src)` gives { file, filter }: what to read, and the filters before cutting. Each file is read only over
+ * the span its clips need.
+ */
+async function cutVoice(clips, { input, duration, codec, outFile, post = '' }) {
+  const bySrc = new Map();
+  for (const c of clips) bySrc.set(c.src, [...(bySrc.get(c.src) || []), c]);
+  const args = ['-hide_banner', '-nostdin', '-y', '-v', 'error'], graph = [], label = new Map();
+  let k = 0;
+  for (const [src, cs] of bySrc) {
+    const { file, stream, filter } = input(src, k);
+    const base = Math.max(0, Math.min(...cs.map((c) => c.in)));
+    const span = Math.max(...cs.map((c) => c.out)) - base;
+    args.push(...(base > 0 ? ['-ss', base.toFixed(6)] : []), '-t', (span + 0.25).toFixed(6), '-i', file);
+    const pads = cs.map((_, j) => `[a${k}_${j}]`);
+    graph.push(`[${stream}]${filter},${cs.length === 1 ? 'anull' : `asplit=${cs.length}`}${pads.join('')}`);
+    cs.forEach((c, j) => label.set(c, { pad: pads[j], base }));
+    k++;
+  }
+  const pieces = clips.map((c, i) => {
+    const { pad, base } = label.get(c);
     const d = c.out - c.in, fd = Math.min(0.008, d / 4);
     // Pad short source audio tails to exact clip duration so subsequent clips never drift out of sync.
-    graph.push(`[a${k}_${j}]atrim=start=${c.in.toFixed(5)}:end=${c.out.toFixed(5)},asetpts=PTS-STARTPTS,apad=whole_dur=${d.toFixed(6)},atrim=end=${d.toFixed(6)},afade=t=in:d=${fd.toFixed(6)}:curve=hsin,afade=t=out:st=${Math.max(0, d - fd).toFixed(5)}:d=${fd.toFixed(6)}:curve=hsin${c.gain ? `,volume=${Number(c.gain).toFixed(2)}dB` : ''}[p${i}]`);
+    graph.push(`${pad}atrim=start=${(c.in - base).toFixed(5)}:end=${(c.out - base).toFixed(5)},asetpts=PTS-STARTPTS,apad=whole_dur=${d.toFixed(6)},atrim=end=${d.toFixed(6)},afade=t=in:d=${fd.toFixed(6)}:curve=hsin,afade=t=out:st=${Math.max(0, d - fd).toFixed(5)}:d=${fd.toFixed(6)}:curve=hsin${c.gain ? `,volume=${Number(c.gain).toFixed(2)}dB` : ''}[p${i}]`);
     return `[p${i}]`;
   });
-  const targetDur = Math.max(lay.duration, Math.max(1, Math.round(lay.duration * fps)) / fps);
-  graph.push(`${pieces.join('')}concat=n=${pieces.length}:v=0:a=1,apad=whole_dur=${targetDur.toFixed(6)}[voice]`);
-  args.push('-filter_complex', graph.join(';'), '-map', '[voice]', '-c:a', 'pcm_f32le', voice);
-  log?.('audio: cutting voice clips');
-  await must(FFMPEG(), args);
-  log?.('audio: processing and leveling voice');
+  graph.push(`${pieces.join('')}concat=n=${pieces.length}:v=0:a=1${post},apad=whole_dur=${duration.toFixed(6)}[voice]`);
+  await must(FFMPEG(), [...args, '-filter_complex', graph.join(';'), '-map', '[voice]', '-c:a', codec, outFile]);
+}
+
+/**
+ * The cut voice, processed and normalized: a stereo 48 kHz WAV exactly as long as the edit, or as output range
+ * [from, to) of it (the WAV then starts at `from`). `cached`: cut it straight from the sources' leveled proxy
+ * audio when every clip in the range has one, instead of running the voice chain (for drafts).
+ */
+export async function renderAudio(ctx, outWav, { log, from = 0, to = null, cached = false } = {}) {
+  const { edit, lay, fps } = ctx;
   const { audio } = resolveStyle(edit);
+  const end = to ?? Math.max(lay.duration, Math.max(1, Math.round(lay.duration * fps)) / fps);
+  const duration = end - from;
+  const clips = clipsInRange(lay, from, end);
+  if (!clips.length) throw new Error(`no clips to cut audio from in ${from}-${end}`);
+  const flac = new Map();
+  if (cached) {
+    for (const src of new Set(clips.map((c) => c.src))) {
+      const f = edit.sources[src].proxy && proxyLosslessAudio(ctx.P.abs(edit.sources[src].proxy));
+      if (f && f.endsWith('.flac') && fs.existsSync(f)) flac.set(src, f);
+    }
+  }
   let res;
-  try {
-    res = await processVoice(voice, outWav, {
-      preset: audio.preset,
-      lufs: audio.lufs,
-      truePeak: audio.truePeak,
-      channels: 1,
-      stream: '0:a:0',
+  if (cached && clips.every((c) => flac.has(c.src))) {
+    log?.('audio: cutting the leveled voice');
+    await cutVoice(clips, {
+      input: (src, k) => ({ file: flac.get(src), stream: `${k}:a:0`, filter: 'aresample=48000,aformat=channel_layouts=stereo' }),
+      // The proxies are already limited; only a clip turned up can peak over that.
+      post: clips.some((c) => c.gain > 0) ? `,${truePeakLimiter(audio.truePeak)}` : '',
+      duration, codec: 'pcm_s24le', outFile: outWav,
     });
-  } finally {
-    fs.rmSync(voice, { force: true });
+    res = { cached: true }; // leveled when the proxies were made: nothing measured here
+  } else {
+    const voice = path.join(path.dirname(outWav), 'voice.wav');
+    try {
+      log?.('audio: cutting voice clips');
+      await cutVoice(clips, {
+        input: (src, k) => {
+          const { file, probe: pr } = ctx.sources[src];
+          if (!pr.audio) throw new UserError(`source ${src} has no audio`);
+          return { file, stream: audioStream(k, pr), filter: `aresample=48000,${toMono(pr.audio.channels)}` };
+        },
+        duration, codec: 'pcm_f32le', outFile: voice,
+      });
+      log?.('audio: processing and leveling voice');
+      res = await processVoice(voice, outWav, {
+        preset: audio.preset,
+        lufs: audio.lufs,
+        truePeak: audio.truePeak,
+        channels: 1,
+        stream: '0:a:0',
+      });
+    } finally {
+      fs.rmSync(voice, { force: true });
+    }
   }
   // Overlay audio (B-roll/screen recordings with volume > 0) is mixed on top of the normalized voice.
-  const withSound = ctx.ovs.filter((o) => (o.volume || 0) > 0 && !o.sync && o.end > o.start + 1e-4 && ctx.overlays[o.id].probe.audio); // a synced recording's sound is the same speech
+  const withSound = ctx.ovs.filter((o) => (o.volume || 0) > 0 && !o.sync && o.end > o.start + 1e-4 && o.start < end && o.end > from && ctx.overlays[o.id]?.probe.audio); // a synced recording's sound is the same speech
   if (withSound.length) {
     const mixed = outWav.replace(/\.wav$/, '.mix.wav');
     const a = ['-hide_banner', '-nostdin', '-y', '-v', 'error', '-i', outWav];
@@ -419,9 +496,12 @@ export async function renderAudio(ctx, outWav, { log } = {}) {
       const sp = overlaySpeed(o);
       const fi = Math.min(0.15, dur / 3), fo = Math.min(0.2, dur / 3);
       a.push('-ss', String(o.trim || 0), '-t', (dur * sp).toFixed(5), '-i', ctx.overlays[o.id].file);
-      const ms = Math.round(o.start * 1000);
+      // One that began before the range joins in midway, with its fades where they are in the full mix.
+      const skip = Math.max(0, from - o.start);
+      const late = skip ? `,atrim=start=${skip.toFixed(5)},asetpts=PTS-STARTPTS` : '';
+      const ms = Math.round(Math.max(0, o.start - from) * 1000);
       const tempo = sp !== 1 ? `,${atempoChain(sp)},atrim=end=${dur.toFixed(5)}` : '';
-      g.push(`[${audioStream(i + 1, ctx.overlays[o.id].probe)}]aresample=48000,aformat=channel_layouts=stereo${tempo},volume=${o.volume},afade=t=in:d=${fi.toFixed(5)},afade=t=out:st=${Math.max(0, dur - fo).toFixed(5)}:d=${fo.toFixed(5)},adelay=${ms}|${ms}[m${i}]`);
+      g.push(`[${audioStream(i + 1, ctx.overlays[o.id].probe)}]aresample=48000,aformat=channel_layouts=stereo${tempo},volume=${o.volume},afade=t=in:d=${fi.toFixed(5)},afade=t=out:st=${Math.max(0, dur - fo).toFixed(5)}:d=${fo.toFixed(5)}${late},adelay=${ms}|${ms}[m${i}]`);
     });
     g.push(`[0:a]${withSound.map((_, i) => `[m${i}]`).join('')}amix=inputs=${withSound.length + 1}:duration=first:normalize=0,${truePeakLimiter(audio.truePeak)}[out]`);
     a.push('-filter_complex', g.join(';'), '-map', '[out]', '-c:a', 'pcm_s24le', mixed);
@@ -432,7 +512,7 @@ export async function renderAudio(ctx, outWav, { log } = {}) {
       fs.rmSync(mixed, { force: true });
     }
   }
-  return { ...res, duration: lay.duration };
+  return { ...res, duration: to == null ? lay.duration : duration };
 }
 
 // ---- whole render ----------------------------------------------------------------------------------------
@@ -445,17 +525,22 @@ export async function render(P, edit, { quality = 'final', codec = 'hevc', out, 
   const draft = quality === 'draft';
   const W = draft ? 1280 : edit.width, H = draft ? Math.round(1280 * edit.height / edit.width / 2) * 2 : edit.height;
   const encoder = draft ? 'draft' : codec;
-  const ctx = await context(P, edit, { W, H });
+  const ctx = await context(P, edit, { W, H, from, to, draft });
   const work = renderScratch(P.work);
   try {
     const t0 = Date.now();
-    onProgress({ phase: 'audio', done: 0, total: 1, message: 'Processing the voice' });
-    const wav = path.join(work, 'audio.wav');
-    const loud = await renderAudio(ctx, wav, { log: (m) => onProgress({ phase: 'audio', message: m }) });
     const all = Math.max(1, Math.round(ctx.lay.duration * ctx.fps));
     const Fa = Math.max(0, Math.min(all - 1, Math.round(from * ctx.fps))), Fb = Math.max(Fa + 1, Math.min(all, Math.round(Math.min(to, ctx.lay.duration) * ctx.fps)));
     const partial = Fa > 0 || Fb < all;
     const total = Fb - Fa;
+    onProgress({ phase: 'audio', done: 0, total: 1, message: 'Processing the voice' });
+    const wav = path.join(work, 'audio.wav');
+    // A final export of a range is leveled as part of the whole video; a draft only needs the range's own sound.
+    const sliced = draft && partial;
+    const loud = await renderAudio(ctx, wav, {
+      log: (m) => onProgress({ phase: 'audio', message: m }),
+      ...(sliced ? { from: Fa / ctx.fps, to: Fb / ctx.fps, cached: true } : {}),
+    });
     if (ctx.captions?.cues.length) {
       onProgress({ phase: 'captions', done: 0, total: Fb - Fa, message: 'Drawing the captions' });
       ctx.capTrack = await captionTrack({ cues: ctx.captions.cues, style: ctx.captions.style, W, H, fps: ctx.fps, fpsR: ctx.fpsR, F0: Fa, F1: Fb, dir: path.join(work, 'captions'),
@@ -491,7 +576,7 @@ export async function render(P, edit, { quality = 'final', codec = 'hevc', out, 
     await publishExport(target, async temp => {
       // Bound the WAV input only. -shortest can discard the last HEVC frame
       // when sample rounding ends the audio a few microseconds before the video.
-      await must(FFMPEG(), ['-hide_banner', '-nostdin', '-y', '-v', 'error', '-f', 'concat', '-safe', '0', '-i', list, ...(partial ? ['-ss', (Fa / ctx.fps).toFixed(5)] : []), '-t', (total / ctx.fps).toFixed(6), '-i', wav, '-map', '0:v', '-map', '1:a',
+      await must(FFMPEG(), ['-hide_banner', '-nostdin', '-y', '-v', 'error', '-f', 'concat', '-safe', '0', '-i', list, ...(partial && !sliced ? ['-ss', (Fa / ctx.fps).toFixed(5)] : []), '-t', (total / ctx.fps).toFixed(6), '-i', wav, '-map', '0:v', '-map', '1:a',
       '-c:v', 'copy', ...(encoder === 'prores' ? ['-c:a', 'pcm_s24le'] : ['-c:a', 'aac', '-b:a', draft ? '192k' : HOUSE_STYLE.render.audioBitrate]), '-movflags', '+faststart', temp]);
       await verifyExport(temp, total, ctx.fps);
     });
@@ -506,7 +591,7 @@ export async function render(P, edit, { quality = 'final', codec = 'hevc', out, 
 /** One output frame as a PNG (what the export will show at time T): for checking framing, grade and overlays. */
 export async function renderFrame(P, edit, T, outPng, { width = 1920 } = {}) {
   const H = Math.round(width * edit.height / edit.width / 2) * 2;
-  const ctx = await context(P, edit, { W: width, H });
+  const ctx = await context(P, edit, { W: width, H, from: T, to: T });
   const F = Math.min(Math.max(0, Math.round(ctx.lay.duration * ctx.fps) - 1), Math.max(0, Math.round(T * ctx.fps)));
   const scratch = renderScratch(P.work);
   const tmp = path.join(scratch, 'frame.mov');

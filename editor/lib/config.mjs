@@ -2,6 +2,7 @@
 //
 //   ~/Library/Application Support/ContentDesk/        (CONTENT_DESK_HOME overrides)
 //     editor.json                                       settings below
+//     editor/kit-cache/<hash>/                          copy of a brand kit kept elsewhere (see mirrorBrandKit)
 //     broll/index.json, broll/sheets/, broll/proxies/   the B-roll library index (see broll.mjs)
 //
 //   <Project>/                                          the project folder (Content Desk makes it)
@@ -22,6 +23,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { readJSON, writeJSON, UserError } from './util.mjs';
 import { HOUSE_STYLE } from '../../app/ui/shared/house-style.mjs';
@@ -94,8 +96,47 @@ export function brandKit(settings = loadSettings()) {
   return kit;
 }
 
+/** Copies `src` to `dest` unless it's there already with the same size and mtime. Returns the path to read. */
+function mirrorFile(src, dest) {
+  try {
+    const from = fs.statSync(src);
+    const have = fs.statSync(dest, { throwIfNoEntry: false });
+    if (have && have.size === from.size && Math.abs(have.mtimeMs - from.mtimeMs) < 2) return dest;
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    const tmp = `${dest}.tmp-${process.pid}`;
+    try {
+      fs.copyFileSync(src, tmp, fs.constants.COPYFILE_FICLONE);
+      fs.utimesSync(tmp, from.atimeMs / 1000, from.mtimeMs / 1000);
+      fs.renameSync(tmp, dest);
+    } finally { fs.rmSync(tmp, { force: true }); }
+    return dest;
+  } catch (e) {
+    // macOS may refuse the folder now and have allowed it before: an earlier copy still works.
+    return ['EPERM', 'EACCES'].includes(e.code) && fs.existsSync(dest) ? dest : src;
+  }
+}
+
+/**
+ * A kit in a folder macOS guards (~/Documents, ~/Desktop…) hangs the ffmpeg that reads it on a permission prompt, so
+ * its fonts and backgrounds are read from a copy in <dataRoot>/editor/kit-cache. Kits already in the data folder or
+ * the editor are returned as they are, and a file that can't be copied keeps its own path.
+ */
+export function mirrorBrandKit(kit) {
+  const root = path.resolve(kit.root);
+  const within = (dir) => root === dir || root.startsWith(dir + path.sep);
+  if (within(dataRoot()) || within(EDITOR_ROOT)) return kit;
+  const cache = path.join(dataRoot(), 'editor', 'kit-cache', createHash('sha256').update(root).digest('hex').slice(0, 16));
+  const mirror = (file) => mirrorFile(file, path.join(cache, path.relative(kit.root, file)));
+  return {
+    ...kit,
+    fonts: Object.fromEntries(Object.entries(kit.fonts).map(([k, f]) => [k, mirror(f)])),
+    backgroundLoop: mirror(kit.backgroundLoop),
+    backgroundStill: mirror(kit.backgroundStill),
+  };
+}
+
 export function requireBrandKit(settings) {
-  const kit = brandKit(settings);
+  const kit = mirrorBrandKit(brandKit(settings));
   if (!Object.values(kit.fonts).every(file => fs.existsSync(file))) {
     throw new UserError(`The brand kit isn't at ${kit.root} (needs Rubik and Fira Mono in fonts/). Set it with: cdedit settings --brand-kit <folder>`);
   }

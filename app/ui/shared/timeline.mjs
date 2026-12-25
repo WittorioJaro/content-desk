@@ -28,7 +28,9 @@
 // Elements changed or made by hand in the editor (scene overlays): `props` (the scene's props, over its
 // scene.json), `transform` { x, y, scale } (moved and resized on the picture, logical 1920x1080 px), `anim`
 // { in, out, inDur, outDur } (entrance/exit picked from ANIMS), `user: true` (made in the editor: may overlap
-// other elements on the "over" layer). `renderKey` is what the render on disk was made from (needsRender).
+// other elements on the "over" layer). `renderKey` is what the preview on disk was made from (needsRender).
+// Export-size masters are made at export: `previewOnly: true` means only the preview is current, and
+// `masterRenderKey` is what the master in `file` was made from (needsMasterRender).
 
 import { defaultStyleFields, inspectHouseStyle } from './house-style.mjs';
 
@@ -55,12 +57,18 @@ export const CAPTION_STYLES = ['pop', 'karaoke'];
 export function renderKey(o) {
   return JSON.stringify([r3(o.dur), o.props || null, o.transform || null, o.anim || null]);
 }
-/** A scene overlay whose render on disk is missing or out of date (length, props, position or animation). */
+/** A scene overlay whose preview on disk is missing or out of date (length, props, position or animation). */
 export function needsRender(o) {
   if (!o.scene) return false;
-  if (!o.file || o.rendered == null) return true;
+  if (!(o.preview || o.file) || o.rendered == null) return true;
   if (o.renderKey != null) return o.renderKey !== renderKey(o);
   return Math.abs(o.rendered - o.dur) > 0.02 || !!(o.props || o.transform || o.anim);
+}
+/** A scene overlay without a current export-size master. Only the final export needs one: `cdedit render` makes it. */
+export function needsMasterRender(o) {
+  if (!o?.scene) return false;
+  if (o.previewOnly === true || !o.file || /(?:^|\/)preview\.(?:mp4|mov)$/.test(o.file)) return true;
+  return o.masterRenderKey != null ? o.masterRenderKey !== renderKey(o) : needsRender(o);
 }
 const EPS = 0.04; // ~one frame
 
@@ -738,7 +746,7 @@ export function check(edit, { files } = {}) {
     if (!KINDS.includes(o.kind)) E(`overlay ${o.id}: kind must be one of ${KINDS.join(', ')}`);
     if (!LAYERS.includes(o.layer)) E(`overlay ${o.id}: layer must be "full" (replaces the picture) or "over" (on top, with transparency)`);
     if (!o.file && !o.scene) E(`overlay ${o.id}: no file`);
-    if (!o.file && o.scene) W(`overlay ${o.id}: not rendered yet (cdedit graphic render ${o.id})`);
+    if (!o.file && !o.preview && o.scene) W(`overlay ${o.id}: not rendered yet (cdedit graphic render ${o.id})`);
     if (o.transform && !(o.transform.scale > 0.05 && o.transform.scale < 20)) E(`overlay ${o.id}: transform.scale must be between 0.05 and 20`);
     if (o.anim) for (const k of ['in', 'out']) if (o.anim[k] && !ANIMS.includes(o.anim[k])) E(`overlay ${o.id}: anim.${k} must be one of ${ANIMS.join(', ')}`);
     if (!(o.dur > 0)) E(`overlay ${o.id}: dur must be > 0`);

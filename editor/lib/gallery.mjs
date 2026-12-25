@@ -63,7 +63,7 @@ export async function preview(id) {
 
 // Publish only reusable, self-contained designs. Raw project props, paths and footage stay in the project.
 export function publishDesign(dir, cfg, result) {
-  if (!result.file || result.qa?.errors?.length || result.qa?.warnings?.length) return;
+  if (!(result.preview || result.file) || result.qa?.errors?.length || result.qa?.warnings?.length) return;
   if (cfg.template && !cfg.libraryId) return;
   const ext = cfg.html ? 'html' : 'mjs', src=path.join(dir,'scene.'+ext);
   const code=fs.readFileSync(src,'utf8');

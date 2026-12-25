@@ -124,6 +124,15 @@ impl Provider {
             .or_else(|| allowed.first().copied())
     }
 
+    /// The model and effort a job runs with: what the person picked, never swapped for another. Settings and
+    /// defaults only fill in what they left out.
+    fn selection(self, settings: &Value, quick: bool, model: Option<&str>, effort: Option<&str>) -> (String, &'static str) {
+        let raw = model.filter(|name| !name.trim().is_empty()).unwrap_or_else(|| self.model(settings, quick));
+        let model = self.canonical_model(raw);
+        let effort = self.resolve_effort(&model, effort).unwrap_or_else(|| self.default_effort(&model));
+        (model, effort)
+    }
+
     fn canonical_model(self, model: &str) -> String {
         if self == Self::Antigravity {
             for base in ["gemini-4-neon", "gemini-4-carbon"] {
@@ -259,7 +268,16 @@ fn build_prompt(mode: RunMode, editor: &Path, note: Option<&str>) -> String {
             "Make the changes listed in Edit/brief.md, following your quick-change instructions: only what's asked, then `cdedit finish` with one line per note. The full editing instructions (read only the section a note needs) are at {}.",
             skill_file(editor).display()
         ),
-        RunMode::Revision => "Read the latest request in Edit/brief.md and the project history in Edit/conversation.json. History is context only, never reapply old requests. Inspect the current cdedit timeline and relevant frames, transcript and project assets before acting. The disk edit supersedes any remembered state. Follow the Revisions section. For a question or ambiguous request, answer or ask for clarification without changing the cut. For changes, verify the result and preserve unrelated manual work. Always run `cdedit finish` and reply directly to the person with the answer or specific changes and any limitations.".into(),
+        RunMode::Revision => concat!(
+            "Read the latest request in Edit/brief.md and the project history in Edit/conversation.json. History is context only, never reapply old requests. ",
+            "The brief already has the current timeline and, for each pinned note and the playhead, what is on screen, what is nearby, the zooms and the free room. Use that directly instead of running `cdedit timeline` or `cdedit at` for what it shows. ",
+            "Run them only for what is missing, or when edit.json is no longer at the rev the brief names: the disk edit supersedes the brief and any remembered state. ",
+            "Inspect the frames, transcript and project assets the request needs before acting. Follow the Revisions section. ",
+            "When making several changes, batch them: timeline edits in one `cdedit batch`, graphics in one `cdedit graphic render id1 id2 ...`. ",
+            "For a question, an ambiguous request or a text-only request (like timestamps), answer or ask for clarification without changing the cut, and if edit.json was not changed finish immediately with `cdedit finish --no-changes --summary \"...\"`. ",
+            "For changes, verify the result, preserve unrelated manual work and end with `cdedit finish --summary \"...\"`. ",
+            "Always reply directly to the person with the answer or specific changes and any limitations."
+        ).into(),
         RunMode::Continue { revision: true } => match note {
             Some(msg) => format!(
                 "The user paused the revision and left this instruction before resuming:\n\n{msg}\n\nFollow that instruction and continue the revision from where you left off without redoing completed work or discarding existing timeline edits, finish any remaining changes in Edit/brief.md, and end with `cdedit finish`."
@@ -877,9 +895,7 @@ impl EditJobs {
         let mode = if quick { RunMode::Quick } else if resume { RunMode::Revision } else { RunMode::New };
         self.preflight(folder)?;
         let settings = read_json(&self.data_root.join("editor.json"));
-        let raw_model = model.as_deref().filter(|name| !name.trim().is_empty()).unwrap_or_else(|| provider.model(&settings, quick));
-        let model = provider.canonical_model(raw_model);
-        let effort = provider.resolve_effort(&model, effort.as_deref()).unwrap_or_else(|| provider.default_effort(&model));
+        let (model, effort) = provider.selection(&settings, quick, model.as_deref(), effort.as_deref());
         let cmd = self.command(provider.executable(), folder)?;
 
         let e = folder.join("Edit");
@@ -933,11 +949,7 @@ impl EditJobs {
             .or_else(|| prev_job["brief"].as_str().map(String::from))
             .unwrap_or_default();
         let settings = read_json(&self.data_root.join("editor.json"));
-        let raw_model = model.as_deref().filter(|name| !name.trim().is_empty()).unwrap_or_else(|| provider.model(&settings, false));
-        let model = provider.canonical_model(raw_model);
-        let effort = provider
-            .resolve_effort(&model, effort.as_deref().or_else(|| prev_job["effort"].as_str()))
-            .unwrap_or_else(|| provider.default_effort(&model));
+        let (model, effort) = provider.selection(&settings, false, model.as_deref(), effort.as_deref().or_else(|| prev_job["effort"].as_str()));
         let (phase, phases) = resumed_phases(&prev_job);
         let mut steering = prev_job["steering"].as_array().cloned().unwrap_or_default();
         if let Some(msg) = message.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -1596,6 +1608,54 @@ mod tests {
         assert!(task.contains("Skip the pricing page."));
         assert!(task.contains("/shim/cdedit"));
         assert!(task.contains("/repo/SKILL.md"));
+    }
+
+    #[test]
+    fn revision_prompt_uses_the_brief_batches_and_finishes_questions_early() {
+        let prompt = build_prompt(RunMode::Revision, Path::new("/repo/editor"), None);
+        for part in [
+            "Edit/brief.md", "Edit/conversation.json", "never reapply old requests",
+            "instead of running `cdedit timeline` or `cdedit at`", "the disk edit supersedes the brief",
+            "`cdedit batch`", "`cdedit graphic render id1 id2 ...`",
+            "if edit.json was not changed finish immediately with `cdedit finish --no-changes --summary \"...\"`",
+            "end with `cdedit finish --summary \"...\"`", "preserve unrelated manual work",
+        ] {
+            assert!(prompt.contains(part), "missing {part:?} in: {prompt}");
+        }
+        // The full protocol still comes with it.
+        let task = build_task(RunMode::Revision, "LONG SKILL", &prompt, Path::new("/shim/cdedit"), Path::new("/repo/SKILL.md"));
+        assert!(task.contains("LONG SKILL") && task.contains(&prompt));
+    }
+
+    #[test]
+    fn the_selected_model_and_effort_are_never_overridden() {
+        let settings = json!({
+            "model": "configured", "quickModel": "fast",
+            "codex": {"model": "configured", "quickModel": "fast"},
+            "antigravity": {"model": "configured", "quickModel": "fast"},
+        });
+        for provider in [Provider::Claude, Provider::Codex, Provider::Antigravity] {
+            for entry in provider.models(&json!({})) {
+                let model = entry["id"].as_str().unwrap();
+                for &effort in provider.efforts(model) {
+                    for quick in [false, true] {
+                        assert_eq!(provider.selection(&settings, quick, Some(model), Some(effort)), (model.to_string(), effort));
+                    }
+                }
+            }
+            // Nothing picked: a revision takes the configured model, not the quick one.
+            assert_eq!(provider.selection(&settings, false, None, None), ("configured".to_string(), "high"));
+        }
+    }
+
+    #[test]
+    fn conversation_drops_the_original_brief_but_keeps_the_revision_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let request = "**Revision** of the existing edit.\n\nMessage:\nfix it\n\nCurrent playhead: 0:12.0.\n\nCurrent timeline (0:50, 1 clips, 1 overlays):\n  g1 graphic over 0:10.00–0:15.00\n";
+        let job = json!({"id":"one","brief":format!("{request}\n---\nThe original brief:\n\nStyle: **standard**")});
+        write_atomic(&dir.path().join("job.json"), job.to_string().as_bytes()).unwrap();
+        remember_turn(dir.path(), true).unwrap();
+        assert_eq!(read_json(&dir.path().join("conversation.json"))[0]["brief"], request);
     }
 
     #[test]

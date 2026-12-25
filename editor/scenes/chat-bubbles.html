@@ -1,0 +1,142 @@
+<!doctype html>
+<!-- Chat bubbles: 2-4 alternating message bubbles popping in beside the speaker on spoken beats, replies in orange.
+     For a conversation, a viewer question or talking to an assistant. Docks clear of the face and PiP circle.
+     GSAP block (pure timeline, exit anchored to duration).
+     props: { messages: [{ text: "Is it ready?", from: "them" }, { text: "Almost there", from: "me" }], beats?: [0, 1.1, 2.2], side?: "auto" } -->
+<html>
+<head>
+<meta charset="utf-8">
+<script type="application/json" id="cd-meta">{
+  "duration": 5,
+  "layer": "over",
+  "kind": "graphic",
+  "label": "chat bubbles",
+  "category": "ui",
+  "family": "message-thread",
+  "motion": "bubble-pop",
+  "tags": ["chat", "message", "bubbles", "conversation", "reply", "question", "texting", "assistant", "comment", "over"],
+  "intents": ["chat conversation popping in beside the speaker", "question and reply as message bubbles", "texting back and forth with an assistant"],
+  "faceSafe": true,
+  "defaults": {
+    "messages": [
+      { "text": "Is it ready?", "from": "them" },
+      { "text": "Almost there", "from": "me" },
+      { "text": "Perfect!", "from": "them" }
+    ],
+    "beats": [0, 1.1, 2.2],
+    "side": "auto"
+  },
+  "propsSchema": {
+    "messages": {
+      "type": "array",
+      "description": "2-4 short messages [{ text, from: 'them' | 'me' }] (or plain strings, which alternate)"
+    },
+    "beats": { "type": "array", "description": "seconds when each bubble pops (the first opens the graphic, by 0.2 s)" },
+    "side": { "type": "string", "description": "'auto' | 'left' | 'right' (auto avoids face and PiP)" }
+  }
+}</script>
+<style>
+  .dock {
+    position: absolute;
+    top: 72px;
+    bottom: 72px;
+    width: 600px;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+  }
+  .dock { gap: 24px; }
+  .bubble {
+    max-width: 500px;
+    padding: 24px 34px;
+    border-radius: 34px;
+    font-size: 40px;
+    font-weight: 600;
+    line-height: 1.22;
+    letter-spacing: -0.02em;
+    overflow-wrap: anywhere;
+    box-shadow: 0 14px 38px rgba(0, 0, 0, 0.32);
+  }
+  .bubble.them {
+    align-self: flex-start;
+    border-bottom-left-radius: 8px;
+    border: 1px solid rgba(239, 233, 225, 0.2);
+    background: rgba(23, 27, 32, 0.94);
+    color: var(--cream);
+    transform-origin: 0% 100%;
+  }
+  .bubble.me {
+    align-self: flex-end;
+    border-bottom-right-radius: 8px;
+    background: var(--orange);
+    color: #1f1510;
+    transform-origin: 100% 100%;
+  }
+</style>
+</head>
+<body>
+  <div class="dock" id="dock"></div>
+  <script>
+    const p = window.__cdProps || {};
+    const meta = window.__cdMeta || { duration: 5 };
+    const D = meta.duration;
+    const ITEMS = (Array.isArray(p.messages) && p.messages.length >= 2 ? p.messages : [
+      { text: 'Is it ready?', from: 'them' },
+      { text: 'Almost there', from: 'me' },
+      { text: 'Perfect!', from: 'them' },
+    ]).slice(0, 4).map((m, i) => {
+      const o = m && typeof m === 'object' ? m : { text: m };
+      return { text: String(o.text ?? ''), from: o.from === 'me' || o.from === 'them' ? o.from : i % 2 ? 'me' : 'them' };
+    });
+
+    // Dock on the side clear of the face, then of the PiP circle, and shrink if the gap beside the face is narrow.
+    const dock = document.getElementById('dock');
+    const face = meta.face && Number.isFinite(meta.face.x) ? meta.face : null;
+    const pip = meta.pipRect || null;
+    const pipSide = pip ? (pip.x + pip.w / 2 > 960 ? 'right' : 'left') : null;
+    let side = p.side;
+    if (side !== 'left' && side !== 'right') {
+      if (face && Math.abs(face.x - 0.5) > 0.04) side = face.x > 0.5 ? 'left' : 'right';
+      else side = pipSide === 'right' ? 'left' : 'right';
+    }
+    const MARGIN = 120, WIDTH = 600;
+    dock.style[side] = `${MARGIN}px`;
+    if (pipSide === side) dock.style.bottom = `${Math.max(72, 1080 - pip.y + 32)}px`;
+    if (face) {
+      const half = (face.h || 0.28) * 1080 * 0.425;
+      const gap = side === 'left' ? face.x * 1920 - half : 1920 - (face.x * 1920 + half);
+      const fit = Math.max(0.6, Math.min(1, (gap - MARGIN - 36) / WIDTH));
+      dock.style.transformOrigin = `${side} center`;
+      dock.style.transform = `scale(${fit})`;
+    }
+    const slide = side === 'left' ? -64 : 64;
+
+    // One beat per item; missing beats continue the rhythm, and a short graphic squeezes them to keep the hold.
+    const given = Array.isArray(p.beats) ? p.beats.map(Number) : [];
+    const beats = [];
+    ITEMS.forEach((_, i) => {
+      const prev = i ? beats[i - 1] : 0;
+      beats.push(Number.isFinite(given[i]) ? Math.max(prev, given[i]) : i ? prev + 1.1 : 0);
+    });
+    const lastOk = Math.max(0.6, D - 1.5);
+    const squeeze = Math.min(1, lastOk / Math.max(0.01, beats[beats.length - 1]));
+    const at = beats.map((b) => b * squeeze);
+    at[0] = Math.min(at[0], 0.2); // the first bubble is the opening
+
+    const tl = gsap.timeline({ paused: true });
+    const bubbles = ITEMS.map((m, i) => {
+      const el = document.createElement('div');
+      el.className = `bubble ${m.from}`;
+      el.textContent = m.text;
+      dock.append(el);
+      tl.fromTo(el, { scale: 0.5, y: 36 }, { scale: 1, y: 0, duration: 0.55, ease: 'back.out(1.5)' }, at[i]);
+      tl.fromTo(el, { opacity: 0 }, { opacity: 1, duration: 0.2, ease: 'power2.out' }, at[i]);
+      return el;
+    });
+    bubbles.forEach((el, i) => {
+      tl.to(el, { opacity: 0, x: slide, duration: 0.26, ease: 'power2.in' }, D - 0.38 + (i * 0.09) / bubbles.length);
+    });
+    window.__timelines = { main: tl };
+  </script>
+</body>
+</html>

@@ -35,7 +35,7 @@ function ago(iso) {
 const KIND_NAME = { graphic: 'Graphic', title: 'Title', 'lower-third': 'Lower third', broll: 'B-roll', screen: 'Screen recording', image: 'Image' };
 const STYLES = {
   raw: { name: 'Raw', blurb: 'Only clear mistakes cut, natural pauses. Little or nothing on top.', zooms: false, graphics: false, broll: false, screens: false },
-  standard: { name: 'Standard', blurb: 'Keep natural pauses, trim long gaps, occasional zooms, graphics and B-roll where they help.', zooms: true, graphics: true, broll: true, screens: true },
+  standard: { name: 'Standard', blurb: 'Natural pauses, sparse subtle zooms and a visual beat every ~12–18 s: floating and full-frame motion graphics, B-roll, screen demos.', zooms: true, graphics: true, broll: true, screens: true },
   full: { name: 'Full', blurb: 'Fast and visual: frequent zooms, graphics, B-roll and screen recordings.', zooms: true, graphics: true, broll: true, screens: true },
 };
 const EXTRAS = [['zooms', 'Zooms'], ['graphics', 'Graphics & titles'], ['broll', 'B-roll'], ['screens', 'Screen recordings']];
@@ -2450,12 +2450,74 @@ function contextAround(t, pre = 8, post = 9) {
   if (!marked) out.push('▸');
   return out.join(' ');
 }
-/** Overlays/graphics active on screen at output time t (or within 0.35s if paused right at an edge). */
-function overlaysAt(t) {
-  if (!ovs?.length) return '';
-  const hits = ovs.filter((o) => t >= o.start - 0.15 && t <= o.end + 0.15);
-  if (!hits.length) return '';
-  return hits.map((o) => `${o.id} (${o.kind || 'overlay'}, ${o.layer || 'over'}, ${tc(o.start)}–${tc(o.end)}${o.label ? `, “${o.label}”` : ''})`).join('; ');
+// ---------- what the agent gets with a revision, so it can act without asking the toolkit first ----------
+const CONTEXT_LINES = 60;
+/** Output time as m:ss.cc: free room rounded to tenths could overlap its neighbour by a frame or more. */
+function stamp(t) {
+  const cs = Math.round(Math.max(0, t || 0) * 100), m = Math.floor(cs / 6000);
+  return `${m}:${((cs - m * 6000) / 100).toFixed(2).padStart(5, '0')}`;
+}
+const span = (x) => `${stamp(x.start)}–${stamp(x.end)}`;
+/** One line per element: a label with line breaks must not pass for another part of the brief. */
+function overlayLine(o) {
+  const label = String(o.label || '').replace(/\s+/g, ' ').trim();
+  return [o.id, o.kind || 'overlay', o.layer || 'over', span(o), label && `“${label}”`, o.scene && `[${o.scene}]`,
+    o.user && '(made by hand)', o.anchorCut && '(its anchor was cut)'].filter(Boolean).join(' ');
+}
+const zoomLine = (z) => `${z.id} ${z.style || 'push'} ${span(z)} to ${z.to}`;
+/** Everything around output time t, as lines: what `cdedit at` tells about a moment (the words are added apart). */
+function momentLines({ lay, ovs, zms }, at, where) {
+  const t = clamp(at, 0, Math.max(0, lay.duration - 0.01));
+  // Paused right at an element's edge still means that element.
+  const active = ovs.filter((o) => t >= o.start - 0.15 && t <= o.end + 0.15);
+  const near = ovs.filter((o) => !active.includes(o) && o.end > t - 10 && o.start < t + 10);
+  const zooms = zms.filter((z) => z.end > t - 6 && z.start < t + 6);
+  const covers = (o) => t >= o.start && t < o.end;
+  const room = (layer) => {
+    const busy = ovs.filter((o) => o.layer === layer);
+    if (busy.some(covers)) return 'none (taken)';
+    const start = Math.max(0, ...busy.filter((o) => o.end <= t).map((o) => o.end));
+    const end = Math.min(lay.duration, ...busy.filter((o) => o.start > t).map((o) => o.start));
+    return span({ start, end });
+  };
+  const cover = ovs.find((o) => o.layer === 'full' && covers(o));
+  return [
+    `On screen ${where}: ${active.map(overlayLine).join('; ') || 'just the A-roll'}`,
+    cover && `A-roll covered by ${cover.id} until ${stamp(cover.end)}: a zoom won’t show`,
+    near.length && `Nearby (±10 s): ${near.map(overlayLine).join('; ')}`,
+    `Zooms (±6 s): ${zooms.map(zoomLine).join('; ') || 'none'}`,
+    `Free room: full ${room('full')}, over ${room('over')}`,
+  ].filter(Boolean);
+}
+/** The placed elements, one per line and at most `max` of them (zooms keep a quarter when there are too many). */
+function timelineText({ edit, lay, ovs, zms }, max = CONTEXT_LINES) {
+  const nZooms = Math.min(zms.length, Math.max(max - ovs.length, Math.floor(max / 4)));
+  const nOvs = Math.min(ovs.length, max - nZooms);
+  const left = [[ovs.length - nOvs, 'overlay'], [zms.length - nZooms, 'zoom']].filter(([n]) => n > 0).map(([n, name]) => `${n} more ${name}${n === 1 ? '' : 's'}`);
+  return [
+    `Current timeline (${tc(lay.duration, false)}, ${lay.clips.length} clips, ${ovs.length} overlays):`,
+    `  (edit.json rev ${edit.rev || 0}, output times)`,
+    ...ovs.slice(0, nOvs).map((o) => `  ${overlayLine(o)}`),
+    ...(nZooms ? ['  zooms:', ...zms.slice(0, nZooms).map((z) => `  ${zoomLine(z)}`)] : []),
+    ...(left.length ? [`  … ${left.join(' and ')} not listed: cdedit timeline`] : []),
+  ].join('\n');
+}
+/**
+ * The timeline context of a revision: `notes` (the lines for each note, in order), `playhead` (its lines, the
+ * first naming the moment and the selection) and `timeline` (every placed element). Pure.
+ */
+export function revisionContext({ edit, lay, ovs, zms, notes, T, sel }) {
+  const tl = { edit, lay, ovs, zms };
+  const src = TL.outToSrc(lay, T);
+  return {
+    notes: notes.map((n) => momentLines(tl, TL.srcToOut(lay, n.at).t, 'here')),
+    playhead: [
+      `Current playhead: ${tc(T)}${sel ? `, selected: ${sel.type} ${sel.id}` : ''}.`,
+      ...(src ? [`Source moment at playhead: ${src.src}@${src.t}`] : []),
+      ...momentLines(tl, T, 'at playhead'),
+    ],
+    timeline: timelineText(tl),
+  };
 }
 function noteBar() {
   const bar = h('div', 'ev-notebar');
@@ -2527,29 +2589,27 @@ async function sendRevision() {
   const pid = projectId;
   await saving;
   // The notes are this project's: a switch meanwhile sends nothing (they stay for when you come back).
-  if (projectId !== pid || sending || locked()) return false;
+  // Nor is there anything to revise when that save found the timeline gone from disk.
+  if (projectId !== pid || sending || locked() || !edit) return false;
   if (saveError) { toast(`Not sent: your last change isn’t saved (${saveError})`, 'error'); return false; }
   const batch = notes.slice();
   const files = review ? attached() : [];
+  const context = revisionContext({ edit, lay, ovs, zms, notes: batch, T, sel: review ? null : sel });
   const lines = batch.map((n, i) => {
-    const t = noteT(n), said = wordsAround(t), full = contextAround(t), active = overlaysAt(t);
+    const t = noteT(n), said = wordsAround(t), full = contextAround(t);
     const sub = [];
     if (full && full !== said) sub.push(`   Spoken context (±8s, ▸ = pin): “${full}”`);
-    if (active) sub.push(`   On screen here: ${active}`);
-    return `${i + 1}. At ${tc(t)} (${n.at.src}@${n.at.t}${said ? `, around “${said}”` : ''}): ${n.text}${sub.length ? '\n' + sub.join('\n') : ''}`;
+    sub.push(...context.notes[i].map((line) => `   ${line}`));
+    return `${i + 1}. At ${tc(t)} (${n.at.src}@${n.at.t}${said ? `, around “${said}”` : ''}): ${n.text}\n${sub.join('\n')}`;
   });
   const parts = ['**Revision** of the existing edit (keep everything else as it is, and keep my own cuts and the elements I made or changed by hand).'];
   if (message) parts.push(`Message:\n${message}`);
   if (files.length) parts.push(attachedBrief(files));
   if (lines.length) parts.push(`Notes on moments in the video (time on the current cut, then the source moment, which stays right if cuts change):\n${lines.join('\n')}`);
-  const phContext = [
-    `Current playhead: ${tc(T)}${!review && sel ? `, selected: ${sel.type} ${sel.id}` : ''}.`,
-  ];
-  const phActive = overlaysAt(T);
-  if (phActive) phContext.push(`On screen at playhead: ${phActive}.`);
+  const phContext = context.playhead;
   const phSpoken = contextAround(T);
   if (phSpoken) phContext.push(`Spoken at playhead (±8s, ▸ = playhead): “${phSpoken}”`);
-  parts.push(phContext.join('\n'));
+  parts.push(phContext.join('\n'), context.timeline);
   const original = (S.job?.brief || S.brief || '').replace(/^\*\*Revision\*\*[\s\S]*?---\nThe original brief:\n\n/, '');
   const brief = `${parts.join('\n\n')}\n\n---\nThe original brief:\n\n${original}`;
   // Continue the full editing session, keeping new drafts and pins added during launch.
@@ -3075,7 +3135,7 @@ function restore(snap) {
   const x = JSON.parse(snap);
   for (const o of x.overlays || []) {
     const cur = (edit.overlays || []).find((c) => c.id === o.id);
-    if (cur && o.scene) for (const k of ['file', 'preview', 'rendered', 'renderKey']) { if (cur[k] === undefined) delete o[k]; else o[k] = cur[k]; }
+    if (cur && o.scene) for (const k of ['file', 'preview', 'rendered', 'renderedAt', 'renderKey', 'previewOnly', 'masterRenderKey']) { if (cur[k] === undefined) delete o[k]; else o[k] = cur[k]; }
   }
   x.rev = edit.rev + 1;
   return x;
@@ -3100,7 +3160,7 @@ let savedContent = null;
 let conflictGeneration = 0;
 let pendingSaves = 0;
 let saveError = null;     // why the last save didn't land (null: everything you did is on disk)
-const RENDER_FIELDS = ['file', 'preview', 'rendered', 'renderKey', 'minDur'];
+const RENDER_FIELDS = ['file', 'preview', 'rendered', 'renderedAt', 'renderKey', 'minDur', 'previewOnly', 'masterRenderKey'];
 // Only merge background scene renders. A finished agent may have also changed cuts or timing.
 function contentKey(e) {
   const { rev, updatedAt, ...content } = e;
@@ -3174,7 +3234,8 @@ async function saveNow(pid, snapshot, targetRemote, generation) {
 }
 
 // ---------- graphics re-render in the background ----------
-// What you see is drawn live; the files the export uses catch up a moment after you stop changing an element.
+// What you see is drawn live; the preview files catch up a moment after you stop changing an element. Only the
+// preview is rendered here (seconds, not a 4K master on every drag): the export makes the masters it needs.
 const renderTimers = new Map();
 const failedRenders = new Map();
 const renderFailed = o => failedRenders.get(o.id)?.key === TL.renderKey(o);
@@ -3201,7 +3262,7 @@ async function pumpRenders() {
       try {
         await saving;
         if (projectId !== pid) break;
-        const r = await desk.edit.run(pid, ['graphic', 'render', id, '--dur', String(o.dur)], `g:${id}`);
+        const r = await desk.edit.run(pid, ['graphic', 'render', id, '--preview', '--dur', String(o.dur)], `g:${id}`);
         if (!r.ok) throw Error((r.error || 'Render failed').trim().split('\n').pop());
         failedRenders.delete(id);
       } catch (e) {

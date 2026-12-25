@@ -1,6 +1,6 @@
 // Screen recordings of things mentioned in the video — built for Screen-Studio-grade sharpness & smoothness.
 //
-// - Web (`recordWeb`): a scripted browser session captured frame by frame as lossless PNGs at 60 fps (zero JPEG
+// - Web (`recordWeb`): a scripted browser session captured frame by frame as lossless PNGs at 30 fps by default (zero JPEG
 //   text fringing), live-capturing UI transitions after clicks, with a smooth eased vector cursor, press bounce,
 //   click ripple, and HEVC 10-bit output.
 // - Native (`recordNative`): Apple ScreenCaptureKit (native/screenrec.swift, compiled once per Mac) capturing a
@@ -517,11 +517,11 @@ export async function inspectWeb(url, { width = 1920, height = 1080, dismiss = t
 }
 
 /**
- * Records a scripted web session to <dir>/recording.mp4 (60 fps lossless PNG capture -> HEVC 10-bit),
+ * Records a scripted web session to <dir>/recording.mp4 (lossless PNG capture at the timeline's 30 fps unless `fps` says otherwise -> HEVC 10-bit),
  * with automatic zero-jitter DOM auto-blur of sensitive data (passwords, API keys, emails, private IPs,
  * custom selectors/terms) and crisp curved cursor choreography.
  */
-export async function recordWeb(dir, { actions, width = 1920, height = 1080, scale = 2, fps = 60, autoBlur = true, blurText = [], blurSelectors = [], log = () => {} }) {
+export async function recordWeb(dir, { actions, width = 1920, height = 1080, scale = 2, fps = 30, autoBlur = true, blurText = [], blurSelectors = [], log = () => {} }) {
   if (!Array.isArray(actions) || !actions.length) throw new UserError('screen record needs --actions (a JSON list, see the skill)');
   if (actions[0].do !== 'goto') throw new UserError('the first action must be { "do": "goto", "url": ... }');
   fs.mkdirSync(dir, { recursive: true });
@@ -883,8 +883,15 @@ export async function recordNative(dir, { app, windowId, display, seconds = 8, f
  * The brand's screen block: composites the recording at 10-bit 4:4:4 into a rounded shadowed frame over the
  * brand background (preserving up to 60 fps), encodes HEVC 10-bit, and when `cursor.json` telemetry is present
  * renders a spring-smoothed HiDPI cursor + click ripples and optional click-triggered smooth auto-zoom.
+ * `preview`: 1920x1080 at 30 fps, for iterating; frame it again without it before the export.
  */
-export async function frameRecording(dir, kit, { W = 3840, H = 2160, push = 0.04, fps, autoZoom = true, zoomScale = 1.4, cursor = true, autoBlur = true, blurText = [], blurRegions = null, trimPauses = false, inputFile, log = () => {} } = {}) {
+export async function frameRecording(dir, kit, { W = 3840, H = 2160, push = 0.04, fps, autoZoom = true, zoomScale = 1.4, cursor = true, autoBlur = true, blurText = [], blurRegions = null, trimPauses = false, inputFile, preview = false, log = () => {} } = {}) {
+  if (preview) {
+    // Quick look: 1080p at 30 fps (the short side is what's 1080, so portrait edits keep their shape).
+    const k = Math.min(1, 1080 / Math.min(W, H));
+    W = Math.round(W * k / 2) * 2; H = Math.round(H * k / 2) * 2;
+    fps ??= 30;
+  }
   const rec = inputFile ? path.resolve(inputFile) : path.join(dir, 'recording.mp4');
   if (!fs.existsSync(rec)) throw new UserError(`No recording in ${dir}`);
   fs.mkdirSync(dir, { recursive: true });
@@ -996,5 +1003,5 @@ export async function frameRecording(dir, kit, { W = 3840, H = 2160, push = 0.04
   } finally {
     for (const f2 of [maskFile, frameFile, borderFile, ...(cursorMov ? [cursorMov] : [])]) fs.rmSync(f2, { force: true });
   }
-  return { file: out, duration: D, fps: outFps, zooms: zooms.length, cursor: !!cursorMov, blurs: activeBlurs.length };
+  return { file: out, duration: D, fps: outFps, width: W, height: H, zooms: zooms.length, cursor: !!cursorMov, blurs: activeBlurs.length };
 }
