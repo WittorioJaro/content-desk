@@ -12,7 +12,7 @@
 
 Download **Content-Desk-arm64.zip**, unzip it and put **Content Desk.app** in Applications. Quit the old version before replacing it. Your projects and settings stay in their existing folders.
 
-This build is ad-hoc signed and has no Apple notarization. macOS may require approval in System Settings → Privacy & Security. Update archives have a separate cryptographic signature verified by Content Desk.
+This build is signed with Content Desk’s own certificate and has no Apple notarization. Coming from 0.4.0 or older, macOS asks for permissions (microphone, folders) one last time; later updates keep them. macOS may require approval in System Settings → Privacy & Security. Update archives have a separate cryptographic signature verified by Content Desk.
 
 ## Updates
 

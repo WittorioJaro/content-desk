@@ -16,6 +16,8 @@ rust_bin="$repo/app/target/release/content-desk"
 
 scratch=$(mktemp -d "$out/.desk-bench-XXXXXX")
 trap 'rm -rf "$scratch"' EXIT
+# Automated: the app opens nothing in Finder or the browser (app/desktop/src/opener.rs).
+export WD_E2E=1
 export CONTENT_DESK_PROJECTS="$scratch/projects"
 template="$scratch/seed-template"
 node "$here/bigseed.js" "$template" "$pieces"

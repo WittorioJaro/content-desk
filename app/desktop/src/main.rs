@@ -15,6 +15,7 @@ mod harness;
 mod macos;
 mod mediacache;
 mod mediaserver;
+mod opener;
 mod projectfiles;
 mod recorder;
 mod remote_edit;
@@ -669,7 +670,7 @@ async fn export_cover(core: State<'_, C>, request: Request<'_>) -> Result<Option
     let name = header_name(&request, "cover");
     let safe = safe_name(&name, &[], 60, "cover");
     let dir = lock(&core.shared).ws.store.covers_dir.clone();
-    let target = if std::env::var("WD_E2E").as_deref() == Ok("1") {
+    let target = if opener::automated() {
         Some(dir.join(format!("{safe}.png")))
     } else {
         let d2 = dir.clone();
@@ -683,24 +684,21 @@ async fn export_cover(core: State<'_, C>, request: Request<'_>) -> Result<Option
 #[tauri::command]
 fn reveal(core: State<'_, C>, which: String) {
     let st = lock(&core.shared).ws.store.clone();
-    let open = |args: &[&std::ffi::OsStr]| {
-        let _ = std::process::Command::new("/usr/bin/open").args(args).spawn();
-    };
     match which.as_str() {
-        "inbox" => open(&[st.inbox_dir.as_os_str()]),
-        "covers" => open(&[st.covers_dir.as_os_str()]),
-        "data" => open(&[st.root.as_os_str()]),
-        "state" => open(&["-R".as_ref(), st.state_file.as_os_str()]),
-        w if Path::new(w).starts_with(&st.covers_dir) => open(&["-R".as_ref(), w.as_ref()]),
-        _ => {}
-    }
+        "inbox" => opener::open(&st.inbox_dir),
+        "covers" => opener::open(&st.covers_dir),
+        "data" => opener::open(&st.root),
+        "state" => opener::reveal(&st.state_file),
+        w if Path::new(w).starts_with(&st.covers_dir) => opener::reveal(w),
+        _ => false,
+    };
 }
 
 /// Opens a spark's source in the default browser. Only http(s) links with a host.
 #[tauri::command]
 fn open_link(url: String) -> bool {
     match wd_core::workspace::valid_server_url(&url) {
-        Some(u) => std::process::Command::new("/usr/bin/open").arg(u.as_str()).spawn().is_ok(),
+        Some(u) => opener::open(u.as_str()),
         None => false,
     }
 }
@@ -744,7 +742,7 @@ fn rec_snapshot(core: State<'_, C>) -> Value {
 fn reveal_project(core: State<'_, C>, id: String) -> Value {
     match core.project_folder(&id) {
         Ok(f) => {
-            let _ = std::process::Command::new("/usr/bin/open").arg(&f).spawn();
+            opener::open(&f);
             json!({ "ok": true, "folder": f })
         }
         Err(e) => json!({ "ok": false, "error": e }),
@@ -1104,7 +1102,7 @@ async fn edit_download_export(core: State<'_, C>, path: String) -> Result<Value,
         .map_err(|e| e.to_string())?;
     match res {
         Ok(saved) => {
-            let _ = std::process::Command::new("/usr/bin/open").arg("-R").arg(&saved).spawn();
+            opener::reveal(&saved);
             Ok(json!({ "ok": true, "path": saved }))
         }
         Err(e) => Ok(json!({ "ok": false, "error": e })),
@@ -1303,7 +1301,7 @@ fn ui_log(line: String) {
 #[tauri::command]
 fn reveal_path(path: String) -> bool {
     let p = PathBuf::from(&path);
-    p.exists() && std::process::Command::new("/usr/bin/open").arg("-R").arg(&p).spawn().is_ok()
+    p.exists() && opener::reveal(&p)
 }
 
 #[tauri::command]
@@ -1386,7 +1384,7 @@ fn save_image(core: State<'_, C>, request: Request<'_>) -> Value {
 
 #[tauri::command]
 async fn pick_images(core: State<'_, C>) -> Result<Value, String> {
-    if std::env::var("WD_E2E").as_deref() == Ok("1") {
+    if opener::automated() {
         return Ok(json!({ "ok": true, "images": [] }));
     }
     let files = on_main(&core.app, macos::pick_images).await.unwrap_or_default();
@@ -1598,11 +1596,11 @@ fn on_menu(app: &AppHandle, id: &str) {
         }
         "open-inbox" => {
             let p = lock(&core.shared).ws.store.inbox_dir.clone();
-            let _ = std::process::Command::new("/usr/bin/open").arg(p).spawn();
+            opener::open(p);
         }
         "show-data" => {
             let p = lock(&core.shared).ws.store.state_file.clone();
-            let _ = std::process::Command::new("/usr/bin/open").arg("-R").arg(p).spawn();
+            opener::reveal(p);
         }
         "zoom-reset" => zoom(&|_| 1.0),
         "zoom-in" => zoom(&|z| z * 1.1),
@@ -1729,6 +1727,7 @@ fn install_crash_logging() {
 }
 
 fn main() {
+    opener::init();
     install_crash_logging();
     T0.get_or_init(std::time::Instant::now);
     mark("main");

@@ -292,6 +292,8 @@ final class TakeManager: ObservableObject {
     }
 
     func reveal(_ take: Take) {
+        // The app sets this for automated runs (app/desktop/src/opener.rs): they open nothing.
+        if ProcessInfo.processInfo.environment["WD_E2E"] == "1" { return rlog("automated run, not opening: \(take.folder.path)") }
         if let out = take.output, FileManager.default.fileExists(atPath: out.path) {
             NSWorkspace.shared.activateFileViewerSelecting([out])
         } else {

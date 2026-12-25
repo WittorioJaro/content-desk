@@ -7,7 +7,7 @@ import { probe } from './media.mjs';
 import { verifyExport } from './export-file.mjs';
 import { fpsRational } from './render.mjs';
 import { layout } from '../../app/ui/shared/timeline.mjs';
-import { readJSON, writeJSON, UserError } from './util.mjs';
+import { openWith, readJSON, writeJSON, UserError } from './util.mjs';
 
 const settings = () => path.join(dataRoot(), 'archive.json');
 const config = () => readJSON(settings(), {});
@@ -146,7 +146,8 @@ export async function archive(P, action, flags) {
   if (action === 'discover') return { choices: await discover() };
   if (action === 'mount') {
     if (!/^[a-zA-Z0-9][a-zA-Z0-9.-]*\.local$/i.test(flags.host)) throw new UserError('Invalid Bonjour host.');
-    await new Promise((resolve, reject) => execFile('/usr/bin/open', ['smb://' + flags.host], err => err ? reject(err) : resolve()));
+    const opened = await openWith(['smb://' + flags.host]);
+    if (opened.code !== 0) throw new UserError(opened.stderr.trim() || 'Finder could not open that server.');
     return { opened: true };
   }
   if (action === 'save') {

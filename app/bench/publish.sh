@@ -11,10 +11,12 @@ mode="${1:-local}"
 # The development build keeps its window storage apart from the installed app's.
 app="${CONTENT_DESK_APP:-$PWD/app/target/debug/content-desk}"
 [ -n "${CONTENT_DESK_APP:-}" ] || export CONTENT_DESK_EDITOR="$PWD/editor" # a packaged app brings its own
-# Behind a locked screen every window counts as hidden, and WebKit would stop the page's timers.
-export WD_WK_FEATURES="${WD_WK_FEATURES:-HiddenPageDOMTimerThrottlingEnabled=0,HiddenPageDOMTimerThrottlingAutoIncreases=0,PageVisibilityBasedProcessSuppressionEnabled=0,HiddenPageCSSAnimationSuspensionEnabled=0}"
 out="$PWD/build/publish-check/$mode"
 rm -rf "$out"; mkdir -p "$out"
+# Automated: neither copy of the app opens anything in Finder or the browser (app/desktop/src/opener.rs).
+export WD_E2E=1 WD_OPEN_LOG="$out/opened.log"
+# Behind a locked screen every window counts as hidden, and WebKit would stop the page's timers.
+export WD_WK_FEATURES="${WD_WK_FEATURES:-HiddenPageDOMTimerThrottlingEnabled=0,HiddenPageDOMTimerThrottlingAutoIncreases=0,PageVisibilityBasedProcessSuppressionEnabled=0,HiddenPageCSSAnimationSuspensionEnabled=0}"
 work=$(mktemp -d "${TMPDIR:-/tmp}/desk-publish-XXXXXX")
 host="" watcher=""
 clean() {
@@ -27,6 +29,7 @@ clean() {
   rm -rf "$work"
 }
 trap clean EXIT
+app/bench/finder-windows.sh > "$out/finder-before"
 
 mkdir -p "$work/src/Edit/transcripts" "$work/src/Recordings/TAKE_1" "$work/archive" "$work/finder"
 node --input-type=module - "$work/src" <<'JS'
@@ -104,5 +107,10 @@ fi
 sed "s#__WORK__#$work#g; s#__MODE__#$mode#g" app/bench/publish.js > "$work/publish.js"
 CONTENT_DESK_HOME="$client_home" WD_BENCH="$out/result.json" WD_BENCH_JS="$work/publish.js" perl -e 'alarm 80; exec @ARGV' caffeinate -disu "$app" 2> "$out/app.log" || true
 cat "$out/result.json"; echo
+app/bench/finder-windows.sh --since "$out/finder-before"
 grep -q '"done":true' "$out/result.json"
+# Outside a check the export is shown in Finder, so the app must have asked for it.
+if [ "$mode" = local ]; then
+  grep -q -- '^-R .*/Exports/' "$out/opened.log" || { echo "The app didn't ask to show the export in Finder." >&2; exit 1; }
+fi
 (cd "$project" && shasum -c --quiet "$work/before") && echo "Every original file is back, unchanged."
