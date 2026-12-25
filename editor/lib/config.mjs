@@ -3,6 +3,7 @@
 //   ~/Library/Application Support/ContentDesk/        (CONTENT_DESK_HOME overrides)
 //     editor.json                                       settings below
 //     editor/kit-cache/<hash>/                          copy of a brand kit kept elsewhere (see mirrorBrandKit)
+//     editor/brands/<id>/                               brands made on the Brand page (see brand/store.mjs)
 //     broll/index.json, broll/sheets/, broll/proxies/   the B-roll library index (see broll.mjs)
 //
 //   <Project>/                                          the project folder (Content Desk makes it)
@@ -27,6 +28,7 @@ import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { readJSON, writeJSON, UserError } from './util.mjs';
 import { HOUSE_STYLE } from '../../app/ui/shared/house-style.mjs';
+import { kitTheme } from './brand/theme.mjs';
 
 export const EDITOR_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -79,9 +81,32 @@ export function saveSettings(patch) {
   return loadSettings();
 }
 
-/** The brand kit's files, checked. */
-export function brandKit(settings = loadSettings()) {
-  const root = settings.brandKit;
+export const brandsDir = () => path.join(dataRoot(), 'editor', 'brands');
+/** A brand's id as it may appear in a path: what `brand new` makes, and nothing that could leave the folder. */
+export const isBrandId = (id) => typeof id === 'string' && /^[a-z0-9][a-z0-9-]{0,47}$/.test(id);
+
+/**
+ * The folder of a brand: 'house' is the built-in kit, 'kit' (or nothing, as in projects from before brands) the one
+ * set for this Mac, anything else one of the brands made here. A brand that's gone falls back to this Mac's.
+ */
+export function brandRoot(settings, id) {
+  if (id === 'house') return DEFAULTS.brandKit;
+  if (isBrandId(id) && id !== 'kit') {
+    const dir = path.join(brandsDir(), id);
+    if (fs.existsSync(path.join(dir, 'tokens.json'))) return dir;
+  }
+  return settings.brandKit;
+}
+/** The kit a video is drawn with: its own brand (`edit.brand`), else this Mac's. */
+export const kitForEdit = (edit, settings = loadSettings()) => requireBrandKit(settings, edit?.brand);
+
+/** The brand kit's files, checked. `id` picks a brand; without one it's this Mac's kit. */
+export function brandKit(settings = loadSettings(), id) {
+  return kitAt(brandRoot(settings, id));
+}
+
+/** The kit in a folder. `kit.theme` is null when it has the house look (see brand/theme.mjs). */
+export function kitAt(root) {
   const f = (p) => path.join(root, p);
   const kit = {
     root,
@@ -93,6 +118,10 @@ export function brandKit(settings = loadSettings()) {
     mark: f('brand/favicon-mark.svg'),
     docs: ['README.md', '01-principles.md', '02-design-tokens.md', '03-motion.md', '04-visual-vocabulary.md', '05-qa-checklist.md'].map(f),
   };
+  let theme;
+  Object.defineProperty(kit, 'theme', { enumerable: true, configurable: true, get: () => (theme === undefined ? (theme = kitTheme(root, { fontCache: path.join(dataRoot(), 'editor', 'fonts'), bundled: DEFAULTS.brandKit })) : theme) });
+  // A brand made here keeps its loop and still as plain names; the hand-made kit's names stay as they were.
+  if (!fs.existsSync(kit.backgroundLoop)) { kit.backgroundLoop = f('background/loop.mp4'); kit.backgroundStill = f('background/still.png'); }
   return kit;
 }
 
@@ -127,17 +156,19 @@ export function mirrorBrandKit(kit) {
   if (within(dataRoot()) || within(EDITOR_ROOT)) return kit;
   const cache = path.join(dataRoot(), 'editor', 'kit-cache', createHash('sha256').update(root).digest('hex').slice(0, 16));
   const mirror = (file) => mirrorFile(file, path.join(cache, path.relative(kit.root, file)));
+  const theme = kit.theme && { ...kit.theme, faces: kit.theme.faces.map((f) => (f.file.startsWith(root + path.sep) ? { ...f, file: mirror(f.file) } : f)) };
   return {
     ...kit,
+    theme,
     fonts: Object.fromEntries(Object.entries(kit.fonts).map(([k, f]) => [k, mirror(f)])),
     backgroundLoop: mirror(kit.backgroundLoop),
     backgroundStill: mirror(kit.backgroundStill),
   };
 }
 
-export function requireBrandKit(settings) {
-  const kit = mirrorBrandKit(brandKit(settings));
-  if (!Object.values(kit.fonts).every(file => fs.existsSync(file))) {
+export function requireBrandKit(settings, id) {
+  const kit = mirrorBrandKit(brandKit(settings, id));
+  if (!kit.theme && !Object.values(kit.fonts).every(file => fs.existsSync(file))) {
     throw new UserError(`The brand kit isn't at ${kit.root} (needs Rubik and Fira Mono in fonts/). Set it with: cdedit settings --brand-kit <folder>`);
   }
   return kit;
