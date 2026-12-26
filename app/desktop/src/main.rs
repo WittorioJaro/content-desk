@@ -10,15 +10,19 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod brandjob;
 mod editjob;
 mod harness;
+mod jobqueue;
 mod macos;
 mod mediacache;
 mod mediaserver;
 mod opener;
+mod overview;
 mod projectfiles;
 mod recorder;
 mod remote_edit;
+mod takemove;
 
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -39,6 +43,7 @@ use wd_core::projects::{self, Projects};
 use wd_core::{bridge, doc, store, tools};
 use recorder::Recorder;
 use editjob::EditJobs;
+use brandjob::BrandJobs;
 
 const SAVE_DELAY: Duration = Duration::from_millis(250);
 const SYNC_DEBOUNCE: Duration = Duration::from_secs(3);
@@ -70,8 +75,9 @@ pub struct Core {
     projects: Mutex<Projects>,
     recorder: Arc<Recorder>,
     edit: Arc<EditJobs>,
+    brands: Arc<BrandJobs>,
     remote_edit: Mutex<Option<Arc<remote_edit::RemoteEditManager>>>,
-    quit_warned: AtomicBool,
+    quit_warned: Mutex<Option<std::time::Instant>>, // when; a second quit soon after means it
     touched: Mutex<HashMap<String, u64>>,
 }
 
@@ -305,6 +311,10 @@ impl Core {
 
     /// The project's folder, made now if needed (with its drafts written into it).
     fn project_folder(&self, id: &str) -> Result<PathBuf, String> {
+        // A short is only found, never made here.
+        if projects::split_id(id).ok_or("No such project")?.1.is_some() {
+            return mlock(&self.projects).folder(id).ok_or_else(|| "No such project".into());
+        }
         let (title, article, images) = {
             let d = lock(&self.shared);
             let a = d.ws.article(id).ok_or("No such project")?.clone();
@@ -332,8 +342,9 @@ impl Core {
                 if mlock(&core.touched).get(&id) != Some(&token) {
                     return;
                 }
-                // Never move a folder a take is being written into.
-                if core.recorder.busy() {
+                // Never move a folder a take is being written into, or one that is being edited or exported.
+                let now = mlock(&core.projects).folder(&id);
+                if core.recorder.busy() || now.is_some_and(|f| core.edit.in_use(&f)) {
                     continue;
                 }
                 mlock(&core.touched).remove(&id);
@@ -807,7 +818,7 @@ impl remote_edit::RemoteEditBackend for RemoteBackend {
         remote_edit::local_hostname()
     }
     fn is_running(&self) -> bool {
-        self.core.edit.running().is_some()
+        self.core.edit.any_running()
     }
     fn open(&self, id: &str) -> Value {
         match self.resolve_folder(id) {
@@ -859,11 +870,7 @@ impl remote_edit::RemoteEditBackend for RemoteBackend {
         }
     }
     fn cancel(&self, id: Option<&str>) -> bool {
-        let folder = id.and_then(|pid| self.resolve_folder(pid).ok());
-        if id.is_some() && folder.is_none() {
-            return false;
-        }
-        self.core.edit.cancel_for(folder.as_deref())
+        id.and_then(|pid| self.resolve_folder(pid).ok()).is_some_and(|f| self.core.edit.cancel_for(&f))
     }
     fn run(&self, id: &str, args: Vec<String>, tag: String) -> Value {
         match self.resolve_folder(id) {
@@ -892,11 +899,20 @@ impl remote_edit::RemoteEditBackend for RemoteBackend {
         }
         self.core.edit.cancel_run_for(folder.as_deref(), tag)
     }
+    fn overview(&self, ids: &[String]) -> Value {
+        self.core.overview(ids)
+    }
+    fn line(&self, op: &str, id: Option<&str>, value: Option<usize>) -> Value {
+        self.core.edit_line(op, id.map(|i| self.resolve_folder(i)), value)
+    }
     fn allowed_roots(&self) -> Arc<Mutex<Vec<PathBuf>>> {
         self.core.edit.allowed_roots()
     }
     fn subscribe(&self) -> tokio::sync::broadcast::Receiver<(String, Value)> {
         self.core.edit.subscribe()
+    }
+    fn brand(&self, op: &str, payload: &Value) -> Value {
+        self.core.brand(op, payload)
     }
     fn update_check(&self) -> Value {
         let host = self.host_name();
@@ -927,6 +943,78 @@ impl remote_edit::RemoteEditBackend for RemoteBackend {
 }
 
 impl Core {
+    fn overview(&self, ids: &[String]) -> Value {
+        let mut out = serde_json::Map::new();
+        for id in ids.iter().take(overview::MAX_IDS) {
+            let folder = mlock(&self.projects).folder(id);
+            let status = folder.map(|f| {
+                // Its thumbnail and (once it is edited) its changes.
+                self.edit.ensure_allowed(&f);
+                let mut v = overview::status(&f, self.edit.live(&f));
+                if matches!(projects::split_id(id), Some((_, None))) {
+                    v["shorts"] = projects::shorts(&f)
+                        .into_iter()
+                        .map(|slug| {
+                            let child = f.join("Shorts").join(&slug);
+                            let mut c = overview::status(&child, self.edit.live(&child));
+                            c["id"] = json!(format!("{id}/shorts/{slug}"));
+                            c["slug"] = json!(slug);
+                            c
+                        })
+                        .collect();
+                }
+                v
+            });
+            out.insert(id.clone(), status.unwrap_or(Value::Null));
+        }
+        self.edit.make_thumbs();
+        json!({ "ok": true, "projects": out, "limit": self.edit.limit(), "maxLimit": editjob::MAX_PARALLEL_EDITS,
+            "mediaBase": self.edit.media_base(), "toolkit": self.edit.toolkit() })
+    }
+
+    fn edit_line(&self, op: &str, folder: Option<Result<PathBuf, String>>, value: Option<usize>) -> Value {
+        let named = || folder.clone().unwrap_or_else(|| Err("No such project".into()));
+        let r = match op {
+            "limit" => value.ok_or_else(|| "How many at once?".to_string()).and_then(|n| self.edit.set_limit(n)).map(|n| json!({ "ok": true, "limit": n })),
+            "start" => named().and_then(|f| self.edit.start_queued(&f)).map(|_| json!({ "ok": true })),
+            "discard" => named().map(|f| json!({ "ok": self.edit.discard_queued(&f) })),
+            _ => Err(format!("Unknown: {op}")),
+        };
+        r.unwrap_or_else(|e| json!({ "ok": false, "error": e }))
+    }
+
+    fn move_take(&self, from: &str, to: &str, take: &str) -> Result<PathBuf, String> {
+        if matches!(projects::split_id(to), Some((_, Some(_)))) {
+            return Err("A short uses its video’s takes. Move it to the video instead.".into());
+        }
+        let from = mlock(&self.projects).folder(from).ok_or("That video has no takes.")?;
+        if self.recorder.take_busy(take) {
+            return Err("That take is still being copied or synced. Move it when it’s done.".into());
+        }
+        if self.edit.in_use(&from) {
+            return Err("That video is being edited right now. Move the take when the edit is done.".into());
+        }
+        let to = self.project_folder(to)?;
+        if self.edit.in_use(&to) {
+            return Err("The other video is being edited right now. Move the take when that’s done.".into());
+        }
+        let moved = takemove::move_take(&from, &to, take)?;
+        self.recorder.reload_takes();
+        for f in [&from, &to] {
+            self.edit.changed(f, "takes");
+        }
+        Ok(moved)
+    }
+
+    /// A request of the Brand page to this Mac. `toolkit`: what's installed, and where the page draws from.
+    fn brand(&self, op: &str, payload: &Value) -> Value {
+        if op == "toolkit" {
+            self.edit.allow_default_roots(&mlock(&self.projects).root());
+            return json!({ "ok": true, "toolkit": self.edit.toolkit() });
+        }
+        self.brands.call(op, payload)
+    }
+
     fn remote_mgr(&self) -> Option<Arc<remote_edit::RemoteEditManager>> {
         mlock(&self.remote_edit).clone()
     }
@@ -938,6 +1026,24 @@ impl Core {
 
 fn edit_folder(core: &C, id: &str) -> Result<PathBuf, String> {
     core.project_folder(id)
+}
+
+/// One request of the Brand page (brandjob.rs), answered by the Mac that edits. Brings what drawing needs along.
+#[tauri::command]
+async fn brand_call(core: State<'_, C>, op: String, payload: Value) -> Result<Value, String> {
+    let core = core.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(client) = core.remote_client() {
+            return client.brand(&op, &payload, core.edit.remote_media_base().as_deref());
+        }
+        let mut r = core.brand(&op, &payload);
+        if let Some(o) = r.as_object_mut() {
+            o.insert("mediaBase".into(), json!(core.edit.media_base()));
+        }
+        r
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 /// Opens the Edit step on a project: its timeline, the agent job, the brief, takes and exports.
@@ -1057,8 +1163,8 @@ async fn edit_cancel(core: State<'_, C>, id: Option<String>) -> Result<bool, Str
             .await
             .map_err(|e| e.to_string());
     }
-    let folder = id.as_deref().and_then(|pid| edit_folder(&core, pid).ok());
-    Ok(core.edit.cancel_for(folder.as_deref()))
+    // Several projects can be edited at once: only ever stop the one that was named.
+    Ok(id.as_deref().and_then(|pid| edit_folder(&core, pid).ok()).is_some_and(|f| core.edit.cancel_for(&f)))
 }
 
 /// Runs one `cdedit` command for the project (re-render a graphic, export…); output streams as `edit:run`.
@@ -1087,7 +1193,46 @@ async fn edit_run_cancel(core: State<'_, C>, tag: String, id: Option<String>) ->
             .map_err(|e| e.to_string());
     }
     let folder = id.as_deref().and_then(|pid| edit_folder(&core, pid).ok());
+    if id.is_some() && folder.is_none() {
+        return Ok(false);
+    }
     Ok(core.edit.cancel_run_for(folder.as_deref(), &tag))
+}
+
+/// What is going on with many projects at once, for the lists of videos (overview.rs). Makes no folders.
+#[tauri::command]
+async fn edit_overview(core: State<'_, C>, ids: Vec<String>) -> Result<Value, String> {
+    let core = core.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || match core.remote_client() {
+        Some(client) => client.overview(&ids, core.edit.remote_media_base().as_deref()),
+        None => core.overview(&ids),
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// The line of edits: `limit` (how many at once), `start` (one that is left waiting), `discard` (forget it).
+#[tauri::command]
+async fn edit_line(core: State<'_, C>, op: String, id: Option<String>, value: Option<usize>) -> Result<Value, String> {
+    let core = core.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || match core.remote_client() {
+        Some(client) => client.line(&op, id.as_deref(), value),
+        None => core.edit_line(&op, id.as_deref().map(|i| edit_folder(&core, i)), value),
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// Moves a finished take to another video (takemove.rs). Recording happens on this Mac, so this does too.
+#[tauri::command]
+async fn rec_move_take(core: State<'_, C>, from: String, to: String, take: String) -> Result<Value, String> {
+    let core = core.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || match core.move_take(&from, &to, &take) {
+        Ok(folder) => json!({ "ok": true, "folder": folder }),
+        Err(e) => json!({ "ok": false, "error": e }),
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -1473,7 +1618,7 @@ async fn run_app_update(app: &AppHandle, install: Option<String>, deferred_resta
     if version != update.version { return Err("The release changed. Check for updates again.".into()); }
     let core = app.state::<C>().inner().clone();
     let idle = || {
-        if core.recorder.busy() || core.edit.busy() {
+        if core.recorder.busy() || core.edit.busy() || core.brands.busy() {
             return Err("Finish recording, transferring, editing or exporting first.".to_string());
         }
         lock(&core.shared).ws.flush().map_err(|e| e.to_string())
@@ -1559,6 +1704,10 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         &item("step-record", "Record", Some("CmdOrCtrl+Digit2"))?,
         &item("step-edit", "Edit & Export", Some("CmdOrCtrl+Digit3"))?,
         &item("step-publish", "Publish", Some("CmdOrCtrl+Digit4"))?,
+        &item("step-brand", "Brand", Some("CmdOrCtrl+Digit5"))?,
+        &sep()?,
+        &item("next-video", "Next Video in the List", Some("Ctrl+Tab"))?,
+        &item("previous-video", "Previous Video in the List", Some("Ctrl+Shift+Tab"))?,
         &sep()?,
         &item("articles", "Projects", Some("CmdOrCtrl+O"))?,
         &item("prompts", "Sparks", Some("CmdOrCtrl+I"))?,
@@ -1736,8 +1885,8 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             app_update, init, op, check_inbox, open_link, set_sync, sync_now, export_cover, reveal, select_cover, cover_settings, consider_covers, suggest_covers,
             cover_image, read_image, save_image, pick_images, clipboard_write, clipboard_image, drag_prepare, start_drag,
-            rec_open, rec_close, rec_send, rec_snapshot, reveal_project, project_info,
-            open_gallery, edit_open, edit_leave, edit_state, edit_save, edit_start, edit_resume, edit_cancel, edit_run, edit_run_cancel, edit_download_export,
+            rec_open, rec_close, rec_send, rec_snapshot, rec_move_take, edit_overview, edit_line, reveal_project, project_info,
+            brand_call, open_gallery, edit_open, edit_leave, edit_state, edit_save, edit_start, edit_resume, edit_cancel, edit_run, edit_run_cancel, edit_download_export,
             remote_edit_status, remote_edit_set_host, remote_edit_set_client, remote_edit_test,
             remote_edit_update_check, remote_edit_update_install, remote_edit_host_health,
             files_list, files_add, files_add_bytes, files_stop,
@@ -1832,6 +1981,7 @@ fn main() {
             let desk = Desk::open(data_root.clone());
             mark("workspace loaded");
             let icon = app.path().resource_dir().map(|d| d.join("icon.icns")).unwrap_or_default();
+            let edit = EditJobs::new(handle.clone(), data_root.clone());
             let core: C = Arc::new(Core {
                 shared: Arc::new(Mutex::new(desk)),
                 app: handle.clone(),
@@ -1851,9 +2001,10 @@ fn main() {
                 icon,
                 projects: Mutex::new(Projects::load(&data_root)),
                 recorder: Recorder::new(handle.clone()),
-                edit: EditJobs::new(handle.clone(), data_root.clone()),
+                edit: edit.clone(),
+                brands: BrandJobs::new(data_root.clone(), Arc::new(move |event, payload| edit.emit(event, payload))),
                 remote_edit: Mutex::new(None),
-                quit_warned: AtomicBool::new(false),
+                quit_warned: Mutex::new(None),
                 touched: Mutex::new(HashMap::new()),
             });
             {
@@ -1947,10 +2098,12 @@ fn main() {
                 api.prevent_exit();
                 core.focus_window();
                 core.toast("error", "A take is still recording, copying or syncing. Quit again once it’s done.");
-            } else if core.edit.busy() && !core.quit_warned.swap(true, Ordering::SeqCst) {
+            } else if (core.edit.busy() || core.brands.busy())
+                && !mlock(&core.quit_warned).replace(std::time::Instant::now()).is_some_and(|at| at.elapsed().as_secs() < 30)
+            {
                 api.prevent_exit();
                 core.focus_window();
-                core.toast("error", "An edit or export is still running and will stop if you quit. Quit again to stop it.");
+                core.toast("error", "An edit, export or style is still running and will stop if you quit. Quit again to stop it.");
             }
         }
         RunEvent::Exit => {
@@ -1961,6 +2114,7 @@ fn main() {
                 cache.clear_all();
             }
             core.edit.shutdown();
+            core.brands.shutdown();
             if let Some(mgr) = mlock(&core.remote_edit).take() {
                 mgr.shutdown();
             }

@@ -2,6 +2,7 @@
 // left to right and leaves a clean hub and spokes with one orange hub. No labels: the wipe says it.
 // props: { hub?: "server", spokes?: ["laptop","phone","cloud","film","house"], wipeAt?: 1.8 }
 export const meta = { duration: 5, layer: 'full', label: 'before / after' };
+export const cues = [{ kind: 'in', at: '.12' }, { kind: 'move', at: 'or(wipeAt,1.8)+.45' }];
 
 function rng(seed) { return () => { seed = (seed * 16807) % 2147483647; return seed / 2147483647; }; }
 

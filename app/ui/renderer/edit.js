@@ -1,4 +1,4 @@
-// Step 3, Edit & export. The editing is done by an agent (editjob.rs uses the content-desk-edit
+// Edit & export. The editing is done by an agent (editjob.rs uses the content-desk-edit
 // skill and the cdedit toolkit); this step is where you brief it, watch it work, nudge what it made and export.
 //
 // Views:  empty (no takes yet) · brief (what you want) · job (the first edit in progress) · editor.
@@ -12,9 +12,18 @@ import { addFiles, hasFiles, showProjectFolder, fileSize, FILE_ICON } from './fi
 import * as TL from '../shared/timeline.mjs';
 import * as HS from '../shared/house-style.mjs';
 import * as CAP from '../shared/captions.mjs';
+import { createCaptions, captionStyleName } from './captions-panel.js';
+import { DEFAULT_THEME, lighter } from '../shared/theme.mjs';
+import { footageTheme } from '../shared/restyle.mjs';
+import { createShorts } from './shorts-panel.js';
+import { isVertical, clipWindow, windowPosition } from '../shared/frame.mjs';
 import * as Host from './scenehost.js';
+import { copyAttached } from '../shared/sounds.mjs';
 import { interacting, onSettle } from './stable.js';
+import { exportPart, nth } from './videos.js';
+import * as Brands from './brands.js';
 import { createPlayer, webCodecsSupported } from './player.js';
+import { createSoundUI, soundLines } from './soundui.js';
 
 const desk = window.desk;
 const $ = (s, r = document) => r.querySelector(s);
@@ -34,11 +43,11 @@ function ago(iso) {
 }
 const KIND_NAME = { graphic: 'Graphic', title: 'Title', 'lower-third': 'Lower third', broll: 'B-roll', screen: 'Screen recording', image: 'Image' };
 const STYLES = {
-  raw: { name: 'Raw', blurb: 'Only clear mistakes cut, natural pauses. Little or nothing on top.', zooms: false, graphics: false, broll: false, screens: false },
-  standard: { name: 'Standard', blurb: 'Natural pauses, sparse subtle zooms and a visual beat every ~12–18 s: floating and full-frame motion graphics, B-roll, screen demos.', zooms: true, graphics: true, broll: true, screens: true },
-  full: { name: 'Full', blurb: 'Fast and visual: frequent zooms, graphics, B-roll and screen recordings.', zooms: true, graphics: true, broll: true, screens: true },
+  raw: { name: 'Raw', blurb: 'Only clear mistakes cut, natural pauses. Little or nothing on top.', zooms: false, graphics: false, broll: false, screens: false, music: false, sfx: false },
+  standard: { name: 'Standard', blurb: 'Natural pauses, sparse subtle zooms and a visual beat every ~12–18 s: floating and full-frame motion graphics, B-roll, screen demos.', zooms: true, graphics: true, broll: true, screens: true, music: false, sfx: true },
+  full: { name: 'Full', blurb: 'Fast and visual: frequent zooms, graphics, B-roll and screen recordings.', zooms: true, graphics: true, broll: true, screens: true, music: true, sfx: true },
 };
-const EXTRAS = [['zooms', 'Zooms'], ['graphics', 'Graphics & titles'], ['broll', 'B-roll'], ['screens', 'Screen recordings']];
+const EXTRAS = [['zooms', 'Zooms'], ['graphics', 'Graphics & titles'], ['broll', 'B-roll'], ['screens', 'Screen recordings'], ['captions', 'Captions'], ['music', 'Music'], ['sfx', 'Sound effects']];
 
 // ---------- state ----------
 let projectId = null;
@@ -47,7 +56,7 @@ let S = null;              // state from editjob.rs
 let edit = null;           // working copy of Edit/edit.json
 let lay = null, ovs = [], zms = [], fullPlan = { order: [], rank: new Map(), suppressFadeOut: new Set() };
 let undoStack = [], redoStack = [];
-let sel = null;            // { type: 'overlay' | 'zoom' | 'clip', id }
+let sel = null;            // { type: 'overlay' | 'zoom' | 'clip' | 'caption', id }
 let T = 0;
 let playing = false;
 let raf = 0;
@@ -55,9 +64,15 @@ let pps = null;            // timeline pixels per second (null = fit)
 let forceBrief = false;
 let words = [];            // [{ w, t }] kept words on the output clock (for snapping and the A-roll row)
 let wordsKey = '';
-const rendering = new Set();
+// Renders and exports go on when you move to another video, so what's running is kept per video; these are the
+// ones of the video you're on.
+const renderingOf = new Map(); // project id -> ids of the graphics being rendered
+const ofProject = (map, pid, make) => { if (!map.has(pid)) map.set(pid, make()); return map.get(pid); };
+let rendering = new Set();
 const renderQueue = [];
 let exportState = null;    // { message, progress, file?, error? }
+const exportsOf = new Map(); // project id -> its last export's state
+const setExport = (pid, st) => { if (st) exportsOf.set(pid, st); else exportsOf.delete(pid); if (pid === projectId) exportState = st; };
 let codec = store.get('editCodec', 'hevc');
 let toastTimer = 0;
 
@@ -98,10 +113,63 @@ function derive({ preview = false } = {}) {
   zms = TL.resolveZooms(edit, lay);
   fullPlan = TL.fullTransitionPlan(ovs, fps());
   T = clamp(T, 0, Math.max(0, lay.duration - 0.001));
+  SU.derive(!preview);
   if (!preview) syncEngine();
 }
 
-const goTo = (step) => document.querySelector(`#steps .step[data-step="${step}"]`)?.click();
+// What the window does for this step: say something wherever you are, name a video, open one in another area.
+let host = { toast: null, title: () => '', go() {} };
+const goTo = (area) => host.go(area, projectId);
+// ---------- the video's brand ----------
+// `edit.brand` (an id from the Brand page; none: this Mac's kit). Its look draws the live graphics; its key tells which
+// rendered ones are in another brand's colors. Until it's known (undefined) nothing is called stale.
+let look = null, brandKey, brandLoaded = null, brandSeq = 0;
+const captionTheme = () => (look ? footageTheme(look.theme) : DEFAULT_THEME);
+let brandList = null;       // [{ id, name, isDefault, ready }] for the pickers; null until asked (or on an older host)
+async function syncBrand({ force = false } = {}) {
+  if (!edit || !S?.toolkit?.ok) return;
+  const want = `${S.mediaBase}|${edit.brand || 'kit'}`;
+  if (brandLoaded === want && !force) return;
+  brandLoaded = want;
+  const seq = ++brandSeq; // a newer look asked for meanwhile wins
+  let r = await Brands.run('show', edit.brand || 'kit');
+  // A style that was removed: the export falls back to this Mac's kit, so the window does too.
+  if (!r.ok && !r.unsupported && edit?.brand) r = await Brands.run('show', 'kit');
+  if (seq !== brandSeq || brandLoaded !== want || !edit) return;
+  if (!r.ok) { brandLoaded = null; if (!r.unsupported) console.warn('brand', r.error); return; }
+  const next = await Brands.lookOf(r.data.theme, media).catch((e) => { console.warn('brand', e); return null; });
+  if (seq !== brandSeq || brandLoaded !== want || !edit) return;
+  if (brandKey === r.data.key && (look?.key || '') === (next?.key || '')) return;
+  look = next; brandKey = r.data.key;
+  Host.setBrand(look);
+  if (!built) return;
+  E.pip.style.borderColor = look ? `color-mix(in srgb, ${lighter(look.theme)} 92%, transparent)` : '';
+  buildOverlayEls(); renderTimeline(); gfxDirty = true; frame(true); renderSide(); renderExport();
+  queueRerenders();
+}
+async function loadBrandList(then) {
+  const r = await Brands.run('list');
+  brandList = r.ok ? r.data.filter((b) => b.ready) : [];
+  then?.();
+}
+/** A menu of brands. `value` null means the default; `onPick(brand)`. */
+function brandSelect(value, onPick) {
+  const s = h('select', 'ev-select');
+  for (const b of brandList || []) { const o = h('option', '', b.name); o.value = b.id; s.append(o); }
+  s.value = value || brandList?.find((b) => b.isDefault)?.id || '';
+  s.addEventListener('change', () => onPick(brandList.find((b) => b.id === s.value)));
+  return s;
+}
+
+// Music and effects: the row, the inspector, the library section and what plays them (soundui.js).
+const SU = createSoundUI({
+  desk, store, media, tc, toast, change: (...a) => change(...a), select: (...a) => select(...a), field, slider, block, libPress, locked,
+  play: () => play(), pause: () => pause(), seek: (t) => seek(t), removeSel: () => removeSel(), diag: (m) => diag(m),
+  run: (args, tag, pid) => desk.edit.run(pid, args, tag), saved: () => saving,
+  openLibrary: () => caps.openTab('library'),
+  get projectId() { return projectId; }, get edit() { return edit; }, get lay() { return lay; }, get ovs() { return ovs; }, get T() { return T; },
+  get pps() { return curPps(); }, get scroll() { return E.scroll; }, get transcripts() { return loadWords.cache || {}; }, get toolkitOk() { return !!S?.toolkit?.ok; },
+});
 
 // ---------- loading ----------
 let lastAssetMtimes = '';
@@ -178,6 +246,7 @@ async function load(fresh) {
   lastMediaBase = nextBase;
   S = fresh;
   updateRemoteBadge();
+  followExport(fresh);
   // The agent is changing the timeline: what you could undo no longer applies.
   if (fresh.running) { undoStack = []; redoStack = []; }
   const e = fresh.edit && fresh.edit.version ? fresh.edit : null;
@@ -194,13 +263,24 @@ async function load(fresh) {
     syncOverlays(true);
     frame(true);
   }
-  else if (!e) { edit = null; }
+  else if (!e) { pause(); edit = null; }
   render();
+}
+
+/** An export this window didn't start (it was reloaded, or started from another Mac): shown while it runs. */
+function followExport(fresh) {
+  const now = fresh.exporting, st = exportState;
+  if (now && (!st || st.done)) {
+    let last = now.last;
+    try { if (typeof last === 'string') last = JSON.parse(last); } catch { last = null; }
+    setExport(projectId, { followed: true, folder: fresh.folder, remote: !!fresh.remote, progress: exportPart(last), message: now.waiting ? 'Waiting for another export to finish' : last?.message || 'Exporting…' });
+  } else if (!now && st?.followed && !st.done) setExport(projectId, null);
 }
 
 function adopt(e) {
   edit = e;
   derive();
+  syncBrand();
   if (sel && !findSel()) sel = null;
   loadWords();
   if (built) {
@@ -239,31 +319,36 @@ async function loadWords() {
   if (key !== wordsKey) {
     wordsKey = key;
     // Filled first, then swapped in whole: whatever caches what it's made from (captions) sees a new object.
-    const cache = {};
-    for (const src of Object.keys(edit.sources)) {
+    const cache = {}, folder = S.folder;
+    // The addresses are worked out now: by the time the first one is here you may be on another video.
+    for (const [src, url] of Object.keys(edit.sources).map((src) => [src, media(`Edit/transcripts/${src}.json`)])) {
       try {
-        const r = await fetch(media(`Edit/transcripts/${src}.json`));
+        const r = await fetch(url);
         if (r.ok) cache[src] = (await r.json()).words || [];
       } catch {}
     }
+    if (wordsKey !== key || S?.folder !== folder || !edit) return;
     loadWords.cache = cache;
     gfxDirty = true;
     if (built && visible && !playing) frame(false);
+    caps.refresh();
+    if (sel?.type !== 'overlay' && caps.tab === 'captions' && visible) renderSide();
   }
   const cache = loadWords.cache || {};
   words = [];
   for (const c of lay.clips) {
     for (const w of cache[c.src] || []) if (w.s >= c.in - 0.02 && w.s < c.out) words.push({ w: w.w, t: c.start + Math.max(0, w.s - c.in), src: c.src, s: w.s });
   }
-  if (built && curPps() >= 18) renderTimeline();
+  SU.derive();
+  if (built && (curPps() >= 18 || SU.list.length)) renderTimeline();
 }
 
 // ---------- view ----------
 function decideView() {
   if (!S) return 'empty';
-  if (forceBrief && !S.running) return 'brief';
+  if (forceBrief && !S.running && !S.queued) return 'brief';
   if (hasPreviews() && !(S.running && !S.job?.revision && !S.job?.ready)) return 'editor';
-  if (S.running) return 'job';
+  if (S.running || S.queued) return 'job';
   const st = S.job?.state;
   if (S.job && !hasPreviews() && (st === 'failed' || st === 'cancelled' || st === 'running')) return 'job';
   if (!S.takes.length) return 'empty';
@@ -298,8 +383,8 @@ function renderEmpty() {
   const rem = S?.remote;
   const remoteOn = !!lastRemoteStatus?.client?.enabled;
   if (!S && remoteOn && lastOpenError) {
-    const host = lastRemoteStatus?.client?.hostName || lastRemoteStatus?.client?.url || 'remote Mac';
-    card.append(h('span', 'ev-kicker', `Step 3 · Remote (${host})`), h('h2', '', 'Remote Mac unreachable'),
+    const hostName = lastRemoteStatus?.client?.hostName || lastRemoteStatus?.client?.url || 'remote Mac';
+    card.append(h('span', 'ev-kicker', `Edit · Remote (${hostName})`), h('h2', '', 'Remote Mac unreachable'),
       h('p', '', lastOpenError));
     const row = h('div', 'ev-row');
     row.append(
@@ -311,7 +396,7 @@ function renderEmpty() {
     return;
   }
   if (S?.archived?.offloaded) {
-    card.append(h('span', 'ev-kicker', 'Step 3'), h('h2', '', 'This project is archived'),
+    card.append(h('span', 'ev-kicker', 'Edit'), h('h2', '', 'This project is archived'),
       h('p', '', `Its recordings and edit are in ${S.archived.destination}. Restore them to edit or export again.`));
     const back = h('div', 'ev-row');
     back.append(button('ev-btn', 'Go to Publish to restore', () => goTo('publish')));
@@ -319,7 +404,7 @@ function renderEmpty() {
     p.append(card);
     return;
   }
-  card.append(h('span', 'ev-kicker', rem ? `Step 3 · Remote (${rem.host})` : 'Step 3'), h('h2', '', 'Edit & export'),
+  card.append(h('span', 'ev-kicker', rem ? `Edit · Remote (${rem.host})` : 'Edit'), h('h2', '', 'Edit & export'),
     h('p', '', rem
       ? `Connected to ${rem.host}, but this project has no takes on that Mac yet. Record takes on ${rem.host} or switch back to local editing.`
       : 'Record some takes first. Once they’re in, an editor cuts the pauses and bad takes, adds zooms, graphics, B-roll and screen recordings, grades the picture and levels the sound. You nudge what it made, then export.'));
@@ -328,7 +413,7 @@ function renderEmpty() {
     row.append(button('ev-btn', 'Remote Edit settings', () => window.__desk?.openOverlay?.('sync')),
       button('ev-btn ghost', 'Show project files', () => showProjectFolder(projectId), { ic: 'folder' }));
   } else {
-    row.append(button('ev-btn', 'Go to Record', () => goTo('record')),
+    row.append(button('ev-btn', 'Record this', () => goTo('record')),
       button('ev-btn ghost', 'Edit on another Mac…', () => window.__desk?.openOverlay?.('sync')),
       button('ev-btn ghost', 'Show project folder', () => showProjectFolder(projectId), { ic: 'folder' }));
   }
@@ -344,7 +429,7 @@ function parseBrief(md) {
 function composeBrief(b) {
   const st = STYLES[b.style];
   const yes = (k) => (b[k] ? 'yes' : 'no');
-  return `# Edit brief\n\nStyle: **${b.style}** (${st.blurb})\n\n- Zooms: ${yes('zooms')}\n- Graphics, titles and lower thirds: ${yes('graphics')}\n- B-roll: ${yes('broll')}\n- Screen recordings: ${yes('screens')}\n\n## Instructions\n${b.text.trim() || '(none)'}\n`;
+  return `# Edit brief\n\nStyle: **${b.style}** (${st.blurb})${b.brand ? `\nBrand: **${b.brand.name}** (${b.brand.id})` : ''}\n\n- Zooms: ${yes('zooms')}\n- Graphics, titles and lower thirds: ${yes('graphics')}\n- B-roll: ${yes('broll')}\n- Screen recordings: ${yes('screens')}\n- Captions: ${yes('captions')}\n- Music: ${yes('music')}\n- Sound effects: ${yes('sfx')}\n\n## Instructions\n${b.text.trim() || '(none)'}\n`;
 }
 let briefDraft = null;
 let resumeDraft = '';
@@ -466,21 +551,23 @@ function syncAllPickers() {
     btn.disabled = !editingAgent()?.installed || !!S?.busyElsewhere;
   }
 }
-function setModelSelection(providerId, modelId) {
+function setModelSelection(providerId, modelId, pid = projectId) {
   store.set('editProvider', providerId);
-  store.set('editProvider:' + projectId, providerId);
+  store.set('editProvider:' + pid, providerId);
   if (modelId) {
     store.set(`editModel:${providerId}`, modelId);
-    store.set(`editModel:${projectId}:${providerId}`, modelId);
+    store.set(`editModel:${pid}:${providerId}`, modelId);
   }
   syncAllPickers();
 }
-function setEffortSelection(level) {
+function setEffortSelection(level, pid = projectId) {
   if (!level) return;
   store.set('editEffort', level);
-  store.set('editEffort:' + projectId, level);
+  store.set('editEffort:' + pid, level);
   syncAllPickers();
 }
+// Whose agent a picker picks: the video you're on, or the ones a shared brief is for.
+const onScreen = { get st() { return S; }, get pid() { return projectId; } };
 function effortBars(level) {
   const meta = EFFORT_META[level] || EFFORT_META.high;
   const el = h('span', `ev-bars${meta.peak ? ' peak' : ''}`);
@@ -524,7 +611,7 @@ function wirePopover(wrap, btn, menu, renderMenu, menuWidth, menuHeight) {
   });
 }
 
-function modelPickerControl(quick = false) {
+function modelPickerControl(quick = false, who = onScreen) {
   const wrap = h('div', 'ev-mpick');
   const btn = h('button', 'ev-mpick-btn');
   btn.type = 'button';
@@ -536,8 +623,8 @@ function modelPickerControl(quick = false) {
   menu.setAttribute('role', 'listbox');
 
   const renderTrigger = () => {
-    const agent = editingAgent();
-    const mid = editingModel(agent, quick);
+    const agent = editingAgent(who.st, who.pid);
+    const mid = editingModel(agent, quick, who.st, who.pid);
     const label = agent ? modelDisplayName(agent.id, mid) : 'No agent';
     const glyph = agent && ICON[agent.id] ? agent.id : 'spark';
     btn.replaceChildren(
@@ -550,9 +637,9 @@ function modelPickerControl(quick = false) {
 
   const renderMenu = () => {
     menu.replaceChildren();
-    const curAgent = editingAgent();
-    const curModel = editingModel(curAgent, quick);
-    for (const agent of S?.toolkit?.providers || []) {
+    const curAgent = editingAgent(who.st, who.pid);
+    const curModel = editingModel(curAgent, quick, who.st, who.pid);
+    for (const agent of who.st?.toolkit?.providers || []) {
       const group = h('div', `ev-mpick-group${agent.installed ? '' : ' off'}`);
       const gh = h('div', 'ev-mpick-gh');
       gh.append(icon(ICON[agent.id] ? agent.id : 'spark', `mp-glyph p-${agent.id}`), h('span', '', AGENT_NAMES[agent.id] || agent.id));
@@ -572,7 +659,7 @@ function modelPickerControl(quick = false) {
         if (m.blurb) opt.append(h('span', 'mp-opt-blurb', m.blurb));
         opt.addEventListener('click', (e) => {
           e.stopPropagation();
-          setModelSelection(agent.id, m.id);
+          setModelSelection(agent.id, m.id, who.pid);
           closePickerMenus();
           btn.focus();
         });
@@ -589,7 +676,7 @@ function modelPickerControl(quick = false) {
   return wrap;
 }
 
-function reasoningPickerControl(quick = false) {
+function reasoningPickerControl(quick = false, who = onScreen) {
   const wrap = h('div', 'ev-rpick');
   const btn = h('button', 'ev-mpick-btn ev-rpick-btn');
   btn.type = 'button';
@@ -601,9 +688,9 @@ function reasoningPickerControl(quick = false) {
   menu.setAttribute('role', 'listbox');
 
   const renderTrigger = () => {
-    const agent = editingAgent();
-    const mid = editingModel(agent, quick);
-    const level = editingEffort(agent, mid);
+    const agent = editingAgent(who.st, who.pid);
+    const mid = editingModel(agent, quick, who.st, who.pid);
+    const level = editingEffort(agent, mid, who.st, who.pid);
     btn.disabled = !agent?.installed;
     btn.replaceChildren(
       effortBars(level),
@@ -615,10 +702,10 @@ function reasoningPickerControl(quick = false) {
 
   const renderMenu = () => {
     menu.replaceChildren();
-    const agent = editingAgent();
-    const mid = editingModel(agent, quick);
+    const agent = editingAgent(who.st, who.pid);
+    const mid = editingModel(agent, quick, who.st, who.pid);
     const allowed = modelEfforts(agent, mid);
-    const current = editingEffort(agent, mid);
+    const current = editingEffort(agent, mid, who.st, who.pid);
     const gh = h('div', 'ev-mpick-gh');
     gh.append(h('span', '', 'Reasoning effort'));
     menu.append(gh);
@@ -636,7 +723,7 @@ function reasoningPickerControl(quick = false) {
       if (meta.blurb) opt.append(h('span', 'mp-opt-blurb', meta.blurb));
       opt.addEventListener('click', (e) => {
         e.stopPropagation();
-        setEffortSelection(lv);
+        setEffortSelection(lv, who.pid);
         closePickerMenus();
         btn.focus();
       });
@@ -651,9 +738,9 @@ function reasoningPickerControl(quick = false) {
   return wrap;
 }
 
-function agentPicker(quick = false) {
+function agentPicker(quick = false, who = onScreen) {
   const row = h('div', 'ev-pickers');
-  row.append(modelPickerControl(quick), reasoningPickerControl(quick));
+  row.append(modelPickerControl(quick, who), reasoningPickerControl(quick, who));
   return row;
 }
 function resumableSession() {
@@ -692,25 +779,20 @@ function resumeNoteInput(onSubmit, compact = false) {
   return ta;
 }
 
-function renderBrief() {
-  const p = panes.brief;
-  if (!briefDraft) {
-    const saved = store.get('editBrief', { style: 'standard', ...STYLES.standard });
-    briefDraft = { style: saved.style || 'standard', zooms: saved.zooms ?? true, graphics: saved.graphics ?? true, broll: saved.broll ?? true, screens: saved.screens ?? true, text: parseBrief(S.brief) };
-  }
-  const b = briefDraft;
-  if (held(p)) return;
-  p.innerHTML = '';
-  const card = h('div', 'ev-card wide ev-drop');
-  card.append(h('span', 'ev-kicker', `Step 3 · ${S.takes.length} take${S.takes.length === 1 ? '' : 's'}`), h('h2', '', hasClips() ? 'Edit again' : 'How should it be edited?'));
+const savedBrief = () => {
+  const saved = store.get('editBrief', { style: 'standard', ...STYLES.standard });
+  return { style: saved.style || 'standard', zooms: saved.zooms ?? true, graphics: saved.graphics ?? true, broll: saved.broll ?? true, screens: saved.screens ?? true, captions: saved.captions ?? false, music: saved.music ?? !!STYLES[saved.style]?.music, sfx: saved.sfx ?? !!STYLES[saved.style || 'standard']?.sfx, text: '' };
+};
+const keepBrief = (b) => store.set('editBrief', { style: b.style, zooms: b.zooms, graphics: b.graphics, broll: b.broll, screens: b.screens, captions: b.captions, music: b.music, sfx: b.sfx });
+/** The choices of a brief: a style, and what goes on top. They change `b` in place. `own`: the brand the video has. */
+function briefChoices(b, own = null) {
   const styles = h('div', 'ev-styles');
   for (const [k, st] of Object.entries(STYLES)) {
     const c = h('button', `ev-style${b.style === k ? ' on' : ''}`);
     c.append(h('b', '', st.name), h('span', '', st.blurb));
-    c.addEventListener('click', () => { b.style = k; Object.assign(b, { zooms: st.zooms, graphics: st.graphics, broll: st.broll, screens: st.screens }); paint(); });
+    c.addEventListener('click', () => { b.style = k; Object.assign(b, { zooms: st.zooms, graphics: st.graphics, broll: st.broll, screens: st.screens, music: st.music, sfx: st.sfx }); paint(); });
     styles.append(c);
   }
-  card.append(styles);
   const extras = h('div', 'ev-extras');
   for (const [k, label] of EXTRAS) {
     const t = h('button', `ev-chip${b[k] ? ' on' : ''}`);
@@ -718,16 +800,55 @@ function renderBrief() {
     t.addEventListener('click', () => { b[k] = !b[k]; paint(); });
     extras.append(t);
   }
-  card.append(extras);
-  const mediaRow = h('div', 'ev-row');
-  mediaRow.append(button('ev-btn ghost sm', 'Open project folder', () => showProjectFolder(projectId), { ic: 'folder' }),
-    h('span', 'ev-hint', 'Add B-roll and screen recordings here before starting, or paste them below. The editor will check them against the transcript.'));
-  card.append(mediaRow);
+  const brandRow = h('div', 'ev-row ev-brandrow');
+  const paintBrands = () => {
+    if (!(brandList?.length > 1)) return;
+    b.brand = brandList.find((x) => x.id === (b.brand?.id || own)) || brandList.find((x) => x.isDefault) || null;
+    brandRow.replaceChildren(h('span', 'ev-hint', 'Brand'), brandSelect(b.brand?.id, (x) => { b.brand = x; }));
+  };
+  paintBrands();
+  loadBrandList(paintBrands);
   // Your own picks update the buttons in place (a rebuild waits while the text box has focus).
   function paint() {
     [...styles.children].forEach((c, i) => c.classList.toggle('on', Object.keys(STYLES)[i] === b.style));
     [...extras.children].forEach((t, i) => { const on = !!b[EXTRAS[i][0]]; if (t.classList.contains('on') !== on) { t.classList.toggle('on', on); t.firstChild.replaceWith(icon(on ? 'check' : 'x')); } });
   }
+  return [styles, extras, brandRow];
+}
+/** One brief for several videos (overview.js): the same choices, words and agent for each. */
+export function sharedBrief(toolkit) {
+  const who = { st: { toolkit }, pid: 'several' }, b = savedBrief();
+  const node = h('div', 'ev-shared');
+  const ta = h('textarea', 'ev-text');
+  ta.rows = 3;
+  ta.placeholder = 'Anything else, for all of them? e.g. “keep the intro long”, “no B-roll in the first minute”';
+  ta.setAttribute('aria-label', 'Instructions for all of them');
+  ta.addEventListener('input', () => { b.text = ta.value; });
+  const pickers = agentPicker(false, who);
+  node.append(...briefChoices(b), ta);
+  return {
+    node, pickers,
+    get ready() { return !!editingAgent(who.st, who.pid)?.installed; },
+    take() {
+      keepBrief(b);
+      const agent = editingAgent(who.st, who.pid), model = editingModel(agent, false, who.st, who.pid);
+      return { brief: composeBrief(b), provider: agent.id, model, effort: editingEffort(agent, model, who.st, who.pid) };
+    },
+  };
+}
+function renderBrief() {
+  const p = panes.brief;
+  if (!briefDraft) briefDraft = { ...savedBrief(), text: parseBrief(S.brief) };
+  const b = briefDraft;
+  if (held(p)) return;
+  p.innerHTML = '';
+  const card = h('div', 'ev-card wide ev-drop');
+  card.append(h('span', 'ev-kicker', `${S.takes.length} take${S.takes.length === 1 ? '' : 's'}`), h('h2', '', hasClips() ? 'Edit again' : 'How should it be edited?'));
+  card.append(...briefChoices(b, edit?.brand));
+  const mediaRow = h('div', 'ev-row');
+  mediaRow.append(button('ev-btn ghost sm', 'Open project folder', () => showProjectFolder(projectId), { ic: 'folder' }),
+    h('span', 'ev-hint', 'Add B-roll and screen recordings here before starting, or paste them below. The editor will check them against the transcript.'));
+  card.append(mediaRow);
   const ta = h('textarea', 'ev-text');
   ta.placeholder = 'Anything else? e.g. “keep the intro long”, “show the Notion pricing page when I mention it”, “a graphic for the 3 steps”, “cut the part about school”';
   ta.value = b.text;
@@ -746,10 +867,10 @@ function renderBrief() {
   go.dataset.startBtn = '1';
   row.append(go);
   card.append(row);
-  card.append(h('p', 'ev-fine', hasClips() ? 'A new edit replaces the current timeline. To change a few things, use “Ask for changes” in the editor instead.' : 'Takes about 10–25 minutes for a 10-minute take. You can leave this step meanwhile.'));
+  card.append(h('p', 'ev-fine', hasClips() ? 'A new edit replaces the current timeline. To change a few things, use “Ask for changes” in the editor instead.' : 'Takes about 10–25 minutes for a 10-minute take. You can work on other videos meanwhile.'));
   p.append(card);
   async function start() {
-    store.set('editBrief', { style: b.style, zooms: b.zooms, graphics: b.graphics, broll: b.broll, screens: b.screens });
+    keepBrief(b);
     go.disabled = true;
     const pid = projectId;
     const files = attached();
@@ -783,12 +904,40 @@ function logEntry(e) {
   else n.append(h('span', 'lg-text', e.text));
   return n;
 }
+/** The edit you asked for that hasn't started: it's in line, or the app quit before its turn came. */
+const queuedText = (q) => (q.state === 'queued'
+  ? { kicker: 'In line', head: q.position > 1 ? `Starts after ${q.position - 1} other${q.position > 2 ? 's' : ''}` : 'Starts next', text: 'Other videos are being edited. This one starts by itself when it’s its turn.' }
+  : { kicker: 'Not started', head: 'This edit hasn’t started', text: q.error || 'Content Desk quit before its turn came, or you took it out of the line. The project is as it was.' });
+async function queuedAct(op) {
+  const pid = projectId;
+  const r = op === 'cancel' ? await desk.edit.cancel(pid) : await desk.edit.line(op, pid);
+  if (r?.ok === false && r.error) (projectId === pid ? toast : host.toast || toast)(r.error, 'error');
+  if (projectId === pid) await refresh();
+}
+function queuedButtons(cls = 'ev-btn') {
+  return S.queued.state === 'queued'
+    ? [button(`${cls} ghost`, 'Take it out of the line', () => queuedAct('cancel'), { ic: 'x' })]
+    : [button(`${cls} primary`, 'Start now', () => queuedAct('start'), { ic: 'play' }), button(`${cls} ghost`, 'Forget it', () => queuedAct('discard'), { title: 'Drops this request. The project stays as it is.' })];
+}
+function renderQueued(p) {
+  const key = JSON.stringify([projectId, S.queued]);
+  if (key === jobKey && p.querySelector('.ev-queued')) return;
+  if (held(p)) return;
+  jobKey = key; logBox = null;
+  p.innerHTML = '';
+  const t = queuedText(S.queued), left = h('div', 'ev-job-main ev-queued');
+  const row = h('div', 'ev-row');
+  row.append(...queuedButtons());
+  left.append(h('span', 'ev-kicker', t.kicker), h('h2', 'ev-job-msg', t.head), h('p', 'ev-hint', t.text), row);
+  p.append(left);
+}
 let logBox = null, logShown = 0, jobKey = '';
 function renderJob() {
   const p = panes.job;
   const job = S.job || {};
   // The log grows while the editor works: new lines are appended (and followed only if you're at the bottom),
   // the rest is rebuilt only when it changes. It used to be rebuilt per file event, losing your scroll.
+  if (S.queued && !S.running) { renderQueued(p); return; }
   const key = JSON.stringify([S.running, S.busyElsewhere, job.state, job.message, job.phases, job.startedAt, job.revision, job.quick, S.session?.sessionId, S.session?.provider, S.session?.folder, projectId, S.toolkit?.ok]);
   if (key === jobKey && logBox?.isConnected) {
     const log = S.log || [];
@@ -876,8 +1025,10 @@ const keysDown = new Set();
 
 // Review and Timeline share the same player, notes and edit. Only Timeline needs
 // the filmstrips, tracks, selection handles and inspector.
-let review = true, sending = false;
+let review = true;
+const sending = new Set(); // project ids whose message is on its way to the agent
 function setReview(value) {
+  if (value && built) caps.finish();
   review = value;
   panes.editor.classList.toggle('review', value);
   for (const [btn, active] of [[E.reviewBtn,value],[E.timelineBtn,!value]]) {
@@ -1092,7 +1243,8 @@ function threadPanel() {
   E.activity.setAttribute('role', 'status');
   E.resume = button('ev-btn sm ev-resume-pill', 'Resume', () => resumeJob(E.resume), { ic: 'play', title: 'Continue the stopped session from where it left off' });
   E.resume.hidden = true;
-  E.statusBar.append(E.statusDot, E.activity, E.resume);
+  E.queue = h('span', 'ev-queue');
+  E.statusBar.append(E.statusDot, E.activity, E.queue, E.resume);
 
   const form = h('div', 'ev-compose');
   E.pendingNotes = h('div', 'ev-pending');
@@ -1139,7 +1291,7 @@ function threadPanel() {
 }
 function updateSend() {
   const running = locked();
-  const ready = !sending && !attaching && !running && !S?.busyElsewhere && !!editingAgent()?.installed && (notes.length > 0 || !!E.message.value.trim());
+  const ready = !sending.has(projectId) && attaching?.pid !== projectId && !running && !S?.queued && !S?.busyElsewhere && !!editingAgent()?.installed && (notes.length > 0 || !!E.message.value.trim());
   E.chatSend.disabled = !ready;
   E.chatSend.hidden = running;
   E.chatSend.classList.toggle('ready', ready);
@@ -1379,8 +1531,6 @@ function renderConversation() {
   const changed = E.chatProject !== projectId;
   E.chatProject = projectId;
   if (changed) {
-    E.message.value = store.get('editDraft:' + projectId, '');
-    E.noteIn.value = '';
     renderAttached();
   }
   const curAgent = editingAgent();
@@ -1410,13 +1560,15 @@ function renderConversation() {
     if (stick) requestAnimationFrame(() => { if (E.historyKey === historyKey) { box.scrollTop = box.scrollHeight; E.syncScrollHint?.(); } });
     else E.syncScrollHint?.();
   }
-  const canResume = !locked() && ['failed', 'cancelled', 'running'].includes(job.state) && !!resumableSession()?.installed;
+  const canResume = !locked() && !S.queued && ['failed', 'cancelled', 'running'].includes(job.state) && !!resumableSession()?.installed;
   E.resume.disabled = false;
   E.resume.hidden = !canResume;
-  const statusText = locked() ? lastActivity() || job.message || 'Editing…'
+  const statusText = S.queued && !locked() ? `${queuedText(S.queued).kicker}. ${queuedText(S.queued).head}.` : locked() ? lastActivity() || job.message || 'Editing…'
     : S.busyElsewhere ? 'Another project is being edited.'
     : !editingAgent()?.installed ? 'Choose an installed model to edit.'
     : canResume ? 'Previous edit stopped early.' : '';
+  const queueKey = S.queued && !locked() ? JSON.stringify(S.queued) : '';
+  if (E.queue.dataset.key !== queueKey) { E.queue.dataset.key = queueKey; E.queue.replaceChildren(...(queueKey ? queuedButtons('ev-btn sm') : [])); }
   E.activity.textContent = statusText;
   E.statusBar.classList.toggle('working', locked());
   E.statusBar.hidden = !statusText && !canResume;
@@ -1434,9 +1586,9 @@ function buildEditor() {
   E.va = h('video', 'on'); E.vb = h('video');
   for (const v of [E.va, E.vb]) { v.playsInline = true; v.preload = 'auto'; v.disablePictureInPicture = true; }
   E.aroll.append(E.stageCanvas, E.va, E.vb);
-  wc = webCodecsSupported() ? createPlayer(E.stageCanvas, { onFrame: () => { if (!playing) drawPip(true); }, onDiag: diag }) : null;
+  wc = webCodecsSupported() ? createPlayer(E.stageCanvas, { onFrame: () => { if (!playing) drawPip(true); }, onDiag: diag, sounds: SU.player }) : null;
   // Rebind only an active player when macOS reports a change of audio route.
-  navigator.mediaDevices?.addEventListener('devicechange', () => wc?.outputChanged());
+  navigator.mediaDevices?.addEventListener('devicechange', () => { wc?.outputChanged(); SU.player.rest(true); });
   E.ovs = h('div', 'ev-ovs');
   E.gfxFull = h('canvas', 'ev-gfx full');
   E.gfxOver = h('canvas', 'ev-gfx over');
@@ -1448,7 +1600,7 @@ function buildEditor() {
   for (const c of ['tl', 'tr', 'bl', 'br']) { const k = h('b', `hd ${c}`); k.dataset.h = c; E.selbox.append(k); }
   E.stage.append(E.aroll, E.ovs, E.gfxFull, E.pip, E.gfxOver, E.guideX, E.guideY, E.selbox);
   E.stage.addEventListener('pointerdown', onStageDown);
-  E.stage.addEventListener('dblclick', (e) => { if (e.target.closest('.ev-selbox')) focusField('text'); });
+  E.stage.addEventListener('dblclick', (e) => { if (e.target.closest('.ev-selbox')) focusField('text'); else caps.stageDouble(e); });
   wrap.append(E.stage);
   const tr = h('div', 'ev-transport');
   E.tcNow = h('span', 'ev-tc now', '0:00.0');
@@ -1465,7 +1617,7 @@ function buildEditor() {
   E.remoteBadge.hidden = true;
   E.remoteBadge.append(h('i', 'ev-rdot'), h('span', '', 'Remote'));
   E.remoteBadge.addEventListener('click', () => window.__desk?.openOverlay?.('sync'));
-  const r = h('div', 'ev-tr-r'); r.append(E.remoteBadge, E.undoBtn, E.redoBtn, ex);
+  const r = h('div', 'ev-tr-r'); r.append(E.remoteBadge, E.undoBtn, E.redoBtn, shorts.wrap(), ex);
   tr.append(l, noteBar(), r);
   updateRemoteBadge();
   reviewControls();
@@ -1502,6 +1654,7 @@ function buildEditor() {
 let mediaReleased = false;
 function releaseMedia() {
   if (!built) return;
+  SU.reset();
   wc?.release();
   E.stageCanvas?.classList.remove('on');
   for (const v of [E.va, E.vb]) {
@@ -1548,6 +1701,7 @@ function ensureLiveHost() {
       syncOverlays(true);
       frame(true);
       renderSide();
+      caps.refresh();
     })
     .catch((e) => {
       console.warn('live graphics unavailable', e);
@@ -1561,8 +1715,11 @@ function renderEditor() {
   if (!built) buildEditor();
   if (!E.loaded || E.loaded !== S.folder) {
     E.loaded = S.folder;
+    E.message.value = store.get('editDraft:' + projectId, '');
+    renderAttached();
     setReview(review);
     mediaReleased = false;
+    SU.derive();
     E.va.removeAttribute('src'); E.vb.removeAttribute('src');
     E.va.dataset.src = E.vb.dataset.src = '';
     A = { el: E.va, clip: -1 }; B = { el: E.vb, clip: -1 };
@@ -1572,17 +1729,21 @@ function renderEditor() {
     seek(T);
   } else if (mediaReleased) {
     mediaReleased = false;
+    SU.derive();
     buildOverlayEls();
     syncEngine();
     seek(T);
   }
   ensureLiveHost();
   E.stage.style.setProperty('--ar', `${edit.width} / ${edit.height}`);
+  E.stage.style.setProperty('--arn', String(edit.width / edit.height));
+  E.stage.classList.toggle('vertical', isVertical(edit));
   if (!review) loadStrips();
   renderTimeline();
   renderSide();
   renderTransport();
   renderExport();
+  shorts.loaded();
 }
 
 // ---------- player ----------
@@ -1664,7 +1825,8 @@ function cueNext(i, delay = 0) {
 // as one preview file in the background (cdedit flat, ~1 s after an edit: only changed clips re-render), and
 // plays from that when it matches the timeline. Right after an edit, until it's ready, the two players play.
 let flat = null;                 // { key, url, segs: [{ start, dur }] } (segs[i]: clip i's place in the file)
-let flatBusy = false, flatAgain = false, flatTimer = 0, flatTried = '';
+const flatting = new Set();       // project ids whose file is being made
+let flatAgain = false, flatTimer = 0, flatTried = '';
 let flatMemo = { lay: null, key: '', clips: null };
 function flatSpec() {
   if (flatMemo.lay !== lay) {
@@ -1683,10 +1845,10 @@ function wantFlat() {
   flatTimer = setTimeout(buildFlat, 700);
 }
 async function buildFlat() {
-  if (flatBusy) { flatAgain = true; return; }
+  if (flatting.has(projectId)) { flatAgain = true; return; }
   if (!edit || !lay?.clips.length) return;
   const { key, clips } = flatSpec(), pid = projectId;
-  flatBusy = true; flatTried = key;
+  flatting.add(pid); flatTried = key;
   const t0 = performance.now();
   try {
     const r = await desk.edit.run(pid, ['flat', '--clips', JSON.stringify(clips), '--fps', String(fps()), '--json', 'compact'], 'flat');
@@ -1700,8 +1862,8 @@ async function buildFlat() {
   } catch (e) {
     diag(`preview file failed: ${e?.message || e}`);
   } finally {
-    flatBusy = false;
-    if (flatAgain) { flatAgain = false; wantFlat(); }
+    flatting.delete(pid);
+    if (flatAgain && projectId === pid) { flatAgain = false; wantFlat(); }
   }
 }
 /** Timeline time -> time in the flat file, and back. */
@@ -1774,6 +1936,7 @@ function play(r = 1) {
   if (playing && r === rate) return;
   if (r > 0 && T >= lay.duration - 0.05) seek(0);
   setRate(r);
+  SU.hush();
   playing = true;
   clockAt = 0;
   if (wcOn()) {
@@ -1798,6 +1961,7 @@ function pause() {
     if (wcOn()) T = wc.T;
   }
   A.el?.pause(); B.el?.pause();
+  SU.player.rest();
   for (const r of ovEls.values()) if (r.el.tagName === 'VIDEO') r.el.pause();
   renderTransport();
   frame(true);
@@ -1819,11 +1983,11 @@ function glide(mediaT, dt, now, lo, hi) {
   if (T < before - 0.05 || T > before + 0.5) diag(`playhead jumped ${tc(before)} → ${tc(T)} (clip ${A.clip}, element at ${A.el.currentTime.toFixed(2)} s)`);
 }
 function tick(now) {
-  try { advanceFrame(now); }
+  try { advanceFrame(now); if (playing && !wcEnabled()) SU.player.follow(T, A.el?.paused || A.el?.seeking ? 0 : rate); }
   catch(e) {
     diag('Playback paused: '+String(e));
     playing=false;
-    wc?.pause(); A.el?.pause(); B.el?.pause();
+    wc?.pause(); A.el?.pause(); B.el?.pause(); SU.player.rest();
     for (const {el} of ovEls.values()) el.pause?.();
     renderTransport();
     toast('Playback paused. Press play to resume. '+String(e), 'error');
@@ -2152,7 +2316,7 @@ function crop(z, [fx, fy]) {
   const l = clamp(fx - 1 / (2 * z), 0, 1 - 1 / z), t = clamp(fy - 1 / (2 * z), 0, 1 - 1 / z);
   return `scale(${z}) translate(${(-l * 100).toFixed(3)}%, ${(-t * 100).toFixed(3)}%)`;
 }
-let lastCropStr = '', lastTcNow = '', lastNoteAt = '';
+let lastWindow = '', lastCropStr = '', lastTcNow = '', lastNoteAt = '';
 let gfxDirty = true;
 let stageLayoutDirty = true, stageW = 0, stageH = 0;
 let tlLayoutDirty = true, tlVw = 0, tlSw = 0, lastPhX = -1;
@@ -2161,6 +2325,9 @@ function frame(videoChanged = true) {
   if (!built || !lay) return;
   const f = TL.framingAt(edit, lay, zms, T);
   const cStr = crop(f.scale, f.focus);
+  // A vertical video shows a window of the recording, the same one the export cuts out.
+  const wStr = isVertical(edit) ? windowPosition(clipWindow(edit, lay.clips.find((c) => T >= c.start && T < c.end) || lay.clips.at(-1))) : '';
+  if (wStr !== lastWindow) { lastWindow = wStr; for (const v of E.aroll.children) v.style.objectPosition = wStr; }
   if (cStr !== lastCropStr) { lastCropStr = cStr; E.aroll.style.transform = cStr; }
   if (!wcOn()) {
     const g = lay.clips[A.clip]?.gain || 0;
@@ -2177,17 +2344,6 @@ function frame(videoChanged = true) {
   drawPip(videoChanged);
   playhead();
 }
-/** The burned-in captions (when the project has them on), from the transcripts through the cut: cached per layout. */
-let capMemo = { lay: null, words: null, set: '', cues: null };
-function captionCues() {
-  const set = edit && CAP.captionSettings(edit);
-  if (!set || !loadWords.cache) return null;
-  const k = JSON.stringify(set);
-  if (capMemo.lay !== lay || capMemo.words !== loadWords.cache || capMemo.set !== k) {
-    capMemo = { lay, words: loadWords.cache, set: k, cues: CAP.captionCues(edit, loadWords.cache, { lay }) };
-  }
-  return capMemo.cues;
-}
 /** Scene graphics drawn live: "full" ones under the speaker's circle, "over" ones on top of everything; captions last. */
 function drawGfx() {
   // Fast path: skip layout reads and clearing two full-Retina canvases when no live graphics are active.
@@ -2202,8 +2358,8 @@ function drawGfx() {
       if (sc) (active ||= []).push([o, sc, oR]);
     }
   }
-  const cues = captionCues();
-  const capOn = !!cues && CAP.cueAt(cues, T) >= 0;
+  const cues = caps.cues;
+  const capOn = CAP.cueAt(cues, T) >= 0;
   if (!active && !capOn && !gfxDirty) {
     if (liveFullOpaque) { liveFullOpaque = false; syncArollVisibility(); }
     if (!playing) placeSelBox();
@@ -2216,8 +2372,9 @@ function drawGfx() {
     stageLayoutDirty = false;
   }
   // Keep the backing buffer an exact 16:9 multiple so 1080 * (w / 1920) === hh with zero bottom-edge gap.
-  const u = stageW > 0 ? Math.max(1, Math.round((stageW * dpr) / 16)) : 0;
-  const w = u * 16, hh = u * 9;
+  const [sw, sh] = isVertical(edit) ? [9, 16] : [16, 9];
+  const u = stageW > 0 ? Math.max(1, Math.round((stageW * dpr) / sw)) : 0;
+  const w = u * sw, hh = u * sh;
   const ctxs = {};
   for (const [layer, cv] of [['full', E.gfxFull], ['over', E.gfxOver]]) {
     if (cv.width !== w || cv.height !== hh) { cv.width = w; cv.height = hh; }
@@ -2252,7 +2409,8 @@ function drawGfx() {
   liveFullOpaque = nextLiveFullOpaque;
   syncArollVisibility();
   if (capOn && w > 0) {
-    CAP.drawCaptions(ctxs.over, T, cues, { style: CAP.captionSettings(edit).style, scale: w / 1920 });
+    const o = caps.drawOptions();
+    CAP.drawCaptions(ctxs.over, T, cues, { ...o, theme: captionTheme(), scale: w / o.frame.w });
     gfxDirty = true;
   }
   placeSelBox();
@@ -2308,6 +2466,7 @@ function renderTransport() {
   E.undoBtn.disabled = !undoStack.length || locked();
   E.redoBtn.disabled = !redoStack.length || locked();
   renderStash();
+  shorts.draw();
 }
 
 // ---------- your elements on the picture: select, move, resize from a corner ----------
@@ -2353,11 +2512,13 @@ function onStageDown(e) {
   const cur = stageElement();
   if (handle && cur) return dragElement(e, cur, handle);
   if (cur && e.target.closest('.ev-selbox')) return dragElement(e, cur, 'move');
+  if (caps.stageDown(e)) return;
   if (!playing) {
     const o = elementAt(x, y);
     if (o) { select({ type: 'overlay', id: o.id }); placeSelBox(); return dragElement(e, o, 'move'); }
   }
   if (cur) { select(null); placeSelBox(); return; }
+  if (shorts.stageDown(e, toggle)) return;
   toggle();
 }
 function dragElement(e, o, handle) {
@@ -2500,6 +2661,7 @@ function timelineText({ edit, lay, ovs, zms }, max = CONTEXT_LINES) {
     ...ovs.slice(0, nOvs).map((o) => `  ${overlayLine(o)}`),
     ...(nZooms ? ['  zooms:', ...zms.slice(0, nZooms).map((z) => `  ${zoomLine(z)}`)] : []),
     ...(left.length ? [`  … ${left.join(' and ')} not listed: cdedit timeline`] : []),
+    ...soundLines(edit, lay, ovs, stamp),
   ].join('\n');
 }
 /**
@@ -2557,7 +2719,7 @@ function renderStash() {
   const n = notes.length;
   E.stashBtn.parentElement.classList.toggle('on', n > 0);
   E.stashBtn.textContent = `${n} note${n === 1 ? '' : 's'}`;
-  E.sendBtn.disabled = !n || locked() || !editingAgent()?.installed || !!S?.busyElsewhere;
+  E.sendBtn.disabled = !n || locked() || !!S?.queued || !editingAgent()?.installed || !!S?.busyElsewhere;
   E.sendBtn.title = locked() ? 'The editor is working on the video: send when it’s done' : 'Send all your notes to the editor (⌘Enter in the box)';
   if (E.notesPop.classList.contains('on')) renderNotesPop();
 }
@@ -2580,17 +2742,18 @@ function renderNotesPop() {
 let notesPopKey = '';
 /** Sends every note as a revision to the same editing session. */
 async function sendRevision() {
-  if (sending || attaching || S?.busyElsewhere) return false;
+  if (sending.has(projectId) || attaching?.pid === projectId || S?.busyElsewhere) return false;
   const message = review ? E.message.value.trim() : '';
   if (!notes.length && !message) return false;
   if (!editingAgent()?.installed) { toast('Select an installed editing agent first.', 'error'); return false; }
   if (locked()) { toast('The editor is working on the video. Send your notes when it’s done.', 'error'); return false; }
+  if (S?.queued) { toast('Your last request is still waiting to start. Take it out of the line to send another.', 'error'); return false; }
   pause();
   const pid = projectId;
   await saving;
   // The notes are this project's: a switch meanwhile sends nothing (they stay for when you come back).
   // Nor is there anything to revise when that save found the timeline gone from disk.
-  if (projectId !== pid || sending || locked() || !edit) return false;
+  if (projectId !== pid || sending.has(pid) || locked() || !edit) return false;
   if (saveError) { toast(`Not sent: your last change isn’t saved (${saveError})`, 'error'); return false; }
   const batch = notes.slice();
   const files = review ? attached() : [];
@@ -2609,11 +2772,12 @@ async function sendRevision() {
   const phContext = context.playhead;
   const phSpoken = contextAround(T);
   if (phSpoken) phContext.push(`Spoken at playhead (±8s, ▸ = playhead): “${phSpoken}”`);
+  if (isVertical(edit)) parts.splice(1, 0, `This is a vertical short, ${edit.width}×${edit.height}: follow the Vertical shorts section of your instructions.`);
   parts.push(phContext.join('\n'), context.timeline);
   const original = (S.job?.brief || S.brief || '').replace(/^\*\*Revision\*\*[\s\S]*?---\nThe original brief:\n\n/, '');
   const brief = `${parts.join('\n\n')}\n\n---\nThe original brief:\n\n${original}`;
   // Continue the full editing session, keeping new drafts and pins added during launch.
-  sending = true;
+  sending.add(pid);
   updateSend();
   try {
     const r = await desk.edit.start(pid, brief, true, editingModel(), false, editingAgent()?.id, editingEffort());
@@ -2628,18 +2792,21 @@ async function sendRevision() {
     renderAttached();
     E.notesPop.classList.remove('on');
     await load(r.state);
-    toast('Sent. The editor is on it.');
+    toast(r.state?.queued ? 'Sent. It starts when another edit finishes.' : 'Sent. The editor is on it.');
     return true;
   } catch (e) { toast(String(e),'error'); return false; }
-  finally { sending = false; if (S) updateSend(); }
+  finally { sending.delete(pid); if (S) updateSend(); }
 }
 
 // ---------- timeline ----------
+// Top to bottom: [key, name, tooltip, height in px, share of the extra height you drag open]. `over` is per lane.
 const ROWS = [
-  ['over', 'Titles & text', 'On top of the picture: titles, text, lower thirds, your logos'],
-  ['full', 'B-roll & graphics', 'Full-frame: B-roll, animations, screen recordings'],
-  ['zoom', 'Zooms', 'Push-ins and punch-ins on the A-roll'],
-  ['aroll', 'A-roll', 'Your takes, cut. Drag a clip’s edge to trim it; B for the blade'],
+  ['over', 'Titles & text', 'On top of the picture: titles, text, lower thirds, your logos', null, 0.15],
+  ['full', 'B-roll & graphics', 'Full-frame: B-roll, animations, screen recordings', 34, 0.25],
+  ['zoom', 'Zooms', 'Push-ins and punch-ins on the A-roll', 22, 0],
+  ['captions', 'Captions', 'What you say, on the picture. Double-click one to edit it; C edits or adds one at the playhead', 28, 0],
+  ['aroll', 'A-roll', 'Your takes, cut. Drag a clip’s edge to trim it; B for the blade', 64, 0.55],
+  ['sound', 'Music & sound', 'Music on top, sound effects under it', () => SU.rowHeight(), 0.05],
 ];
 const LANE = 28;
 // ---------- the timeline's height: drag its top edge (double-click: default / tall) ----------
@@ -2649,8 +2816,8 @@ let tlExtra = clamp(Number(store.get(TL_KEY, 0)) || 0, 0, 2000);
 /** Row heights for `nLanes` title lanes: { rows (grid template), lane (one title lane's height) }. */
 function tlRows(nLanes) {
   const n = Math.max(1, nLanes), e = tlExtra;
-  const over = n * LANE + 6 + Math.round(e * 0.15), full = 34 + Math.round(e * 0.25), aroll = 64 + Math.round(e * 0.6);
-  return { rows: `24px ${over}px ${full}px 22px ${aroll}px`, lane: (over - 6) / n };
+  const px = Object.fromEntries(ROWS.map(([k, , , base, share]) => [k, ((typeof base === 'function' ? base() : base) ?? n * LANE + 6) + Math.round(e * share)]));
+  return { rows: `24px ${ROWS.map(([k]) => `${px[k]}px`).join(' ')}`, lane: (px.over - 6) / n };
 }
 /** The most the timeline can grow and still leave room for the picture. */
 function tlMaxExtra() {
@@ -2683,7 +2850,7 @@ function buildTimelineShell() {
   E.tl.append(timelineGrip());
   E.heads = h('div', 'tl-heads');
   E.heads.append(h('div', 'tl-head ruler-head'));
-  for (const [k, name, tip] of ROWS) { const d = h('div', `tl-head ${k}`, name); d.title = tip; E.heads.append(d); }
+  for (const [k, name, tip] of ROWS) { const d = h('div', `tl-head ${k}`, name); d.title = tip; E.heads.append(d); if (k === 'sound') SU.buildHead(d); }
   E.scroll = h('div', 'tl-scroll');
   E.inner = h('div', 'tl-inner');
   E.ruler = h('div', 'tl-ruler');
@@ -2692,6 +2859,7 @@ function buildTimelineShell() {
   for (const [k] of ROWS) { E.rows[k] = h('div', `tl-row ${k}`); E.inner.append(E.rows[k]); }
   E.arollCv = h('canvas', 'tl-aroll-cv');
   E.rows.aroll.append(E.arollCv);
+  SU.buildRow(E.rows.sound);
   E.range = h('div', 'tl-range');
   E.playhead = h('div', 'tl-playhead');
   E.snapline = h('div', 'tl-snap');
@@ -2710,7 +2878,8 @@ function buildTimelineShell() {
   tools.append(l, rr);
   E.tl.append(E.heads, E.scroll, tools);
   E.scroll.addEventListener('pointerdown', onTimelineDown);
-  E.scroll.addEventListener('scroll', () => { cancelAnimationFrame(E.arollRaf); E.arollRaf = requestAnimationFrame(drawAroll); });
+  E.scroll.addEventListener('dblclick', (e) => caps.rowDouble(e));
+  E.scroll.addEventListener('scroll', () => { cancelAnimationFrame(E.arollRaf); E.arollRaf = requestAnimationFrame(() => { drawAroll(); SU.drawWave(); caps.drawRow(); }); });
   E.scroll.addEventListener('wheel', (e) => {
     if (!e.ctrlKey && !e.metaKey) return;
     e.preventDefault();
@@ -2728,6 +2897,7 @@ function renderTools() {
   E.snapBtn.classList.toggle('on', snapping);
   E.tl.classList.toggle('blade', mode === 'blade');
   const { in: a, out: b } = marks;
+  shorts.draw();
   E.marksInfo.textContent = a != null || b != null ? `In ${a != null ? tc(a) : '–'} · Out ${b != null ? tc(b) : '–'}${a != null && b != null ? ` · ${(b - a).toFixed(1)} s · Backspace removes it` : ''}` : '';
 }
 function fitPps() { return Math.max(0.5, ((E.scroll?.clientWidth || 800) - 24) / Math.max(1, lay?.duration || 1)); }
@@ -2740,6 +2910,8 @@ function setPps(v, { anchor, x } = {}) {
   renderTimeline();
   E.scroll.scrollLeft = a * curPps() - px;
   drawAroll();
+  SU.drawWave();
+  caps.drawRow();
 }
 const xOf = (t) => t * curPps();
 
@@ -2760,16 +2932,18 @@ function renderTimeline() {
   }
   const { rows, lane: laneH } = tlRows(lanes.length);
   E.inner.style.gridTemplateRows = rows; E.heads.style.gridTemplateRows = rows;
-  // ruler
-  E.ruler.innerHTML = '';
+  // ruler: the ticks are kept while the scale is (at high zoom a long video has thousands, too many for every drag)
+  const ticks = `${k}|${lay.duration}`, keep = E.ticks?.dataset.for === ticks;
+  for (const n of [...E.ruler.children]) if (!keep || n !== E.ticks) n.remove();
+  if (!keep) { E.ticks = h('div', 'tl-ticks'); E.ticks.dataset.for = ticks; E.ruler.append(E.ticks); }
   const steps = [0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600];
   const step = steps.find((s) => s * k >= 64) || 600;
-  for (let t = 0; t <= lay.duration + 1e-6; t += step / 2) {
+  for (let t = 0; !keep && t <= lay.duration + 1e-6; t += step / 2) {
     const major = Math.abs(t / step - Math.round(t / step)) < 1e-6;
     const m = h('i', major ? 'major' : 'minor');
     m.style.left = `${xOf(t)}px`;
     if (major) m.append(h('span', '', step < 1 ? tc(t) : tc(t, false)));
-    E.ruler.append(m);
+    E.ticks.append(m);
   }
   for (const n of notes) {
     const b = h('b', 'tl-note');
@@ -2799,7 +2973,7 @@ function renderTimeline() {
     bl.classList.add(`k-${o.kind}`);
     if (o.user) bl.classList.add('mine');
     if (o.anchorCut) bl.classList.add('moved');
-    if (rendering.has(o.id) || TL.needsRender(o)) bl.classList.add('rendering');
+    if (rendering.has(o.id) || TL.needsRender(o, brandKey)) bl.classList.add('rendering');
     bl.title = `${o.label || o.id} · ${KIND_NAME[o.kind] || o.kind} · ${tc(o.start)}–${tc(o.end)}${o.note ? `\n${o.note}` : ''}`;
     if (o.layer === 'over') { bl.style.top = `${3 + laneOf.get(o.id) * laneH}px`; bl.style.height = `${laneH - 4}px`; bl.style.bottom = 'auto'; }
     (o.layer === 'over' ? E.rows.over : E.rows.full).append(bl);
@@ -2818,9 +2992,11 @@ function renderTimeline() {
     if (k * (c.end - c.start) > 14) bl.append(h('i', 'grip l'), h('i', 'grip r'));
     E.rows.aroll.append(bl);
   });
+  caps.refresh();
   tlLayoutDirty = true;
   playhead();
   drawAroll();
+  SU.renderRow();
   E.zoomFit.classList.toggle('on', pps == null);
   renderTools();
 }
@@ -2844,6 +3020,7 @@ function playhead() {
     return;
   }
   if (!E.playhead) return;
+  caps.tick();
   const x = xOf(T);
   if (Math.abs(x - lastPhX) >= 0.2 || !playing) {
     lastPhX = x;
@@ -2865,28 +3042,32 @@ function playhead() {
 // ---------- the A-roll track: filmstrip + waveform ----------
 let strips = {}; // src -> { proxy, meta, img, peaks, rate }
 async function loadStrips() {
-  if (!edit || loadStrips.busy) return;
-  loadStrips.busy = true;
+  // Every video has an A1: these go into the set of the one they were asked for, never the one you're on by then.
+  const mine = strips, pid = projectId;
+  if (!edit || loadStrips.busy === mine) return;
+  loadStrips.busy = mine;
   let missing = false;
   try {
-    for (const [src, s] of Object.entries(edit.sources)) {
-      if (!s.proxy || strips[src]?.proxy === s.proxy) continue;
+    for (const [src, s, at] of Object.entries(edit.sources).map(([src, s]) => [src, s, ['strip.json', 'peaks.json', 'strip.jpg'].map((f) => media(`Edit/proxies/${src}-${f}`, f.endsWith('jpg') ? s.proxy : undefined))])) {
+      if (!s.proxy || mine[src]?.proxy === s.proxy) continue;
       try {
-        const meta = await (await fetch(media(`Edit/proxies/${src}-strip.json`), { cache: 'no-store' })).json();
-        const pk = await (await fetch(media(`Edit/proxies/${src}-peaks.json`), { cache: 'no-store' })).json();
+        const meta = await (await fetch(at[0], { cache: 'no-store' })).json();
+        const pk = await (await fetch(at[1], { cache: 'no-store' })).json();
         if (meta.proxy !== s.proxy || pk.proxy !== s.proxy) throw new Error('old');
         const img = new Image();
-        img.src = media(`Edit/proxies/${src}-strip.jpg`, s.proxy);
+        img.src = at[2];
         await img.decode();
-        strips[src] = { proxy: s.proxy, meta, img, peaks: Uint8Array.from(pk.peaks), rate: pk.rate };
+        if (strips !== mine) return;
+        mine[src] = { proxy: s.proxy, meta, img, peaks: Uint8Array.from(pk.peaks), rate: pk.rate };
       } catch { missing = true; }
     }
-  } finally { loadStrips.busy = false; }
+  } finally { if (loadStrips.busy === mine) loadStrips.busy = null; }
+  if (strips !== mine) return;
   drawAroll();
   if (missing && !loadStrips.asked && !locked() && S?.toolkit?.ok) {
     loadStrips.asked = true;
-    const r = await desk.edit.run(projectId, ['strip'], 'strip');
-    if (r.ok) loadStrips();
+    const r = await desk.edit.run(pid, ['strip'], 'strip');
+    if (r.ok && strips === mine) loadStrips();
   }
 }
 function drawAroll() {
@@ -2902,7 +3083,7 @@ function drawAroll() {
   c.clearRect(0, 0, vw, hh);
   // Frames take a bit over half the row (bigger when the timeline is taller), the waveform the rest.
   const k = curPps(), x0 = sc.scrollLeft, top = 3, th = clamp(Math.round((hh - 8) * 0.55), 34, 110), wTop = top + th + 2, wH = hh - wTop - 3, mid = wTop + wH / 2;
-  const tw = th * 16 / 9;
+  const tall = isVertical(edit), tw = tall ? th * edit.width / edit.height : th * 16 / 9;
   for (const cl of lay.clips) {
     const a = xOf(cl.start) - x0, b = xOf(cl.end) - x0;
     if (b < 0 || a > vw) continue;
@@ -2913,12 +3094,13 @@ function drawAroll() {
     const st = strips[cl.src];
     if (st) {
       const { step, cols, n, tw: w0, th: h0 } = st.meta;
+      const part = tall ? clipWindow(edit, cl) : { x: 0, y: 0, w: 1, h: 1 };
       // Frames: one every `tw` px, each showing the source moment at its middle.
       const first = a + Math.max(0, Math.floor(-a / tw)) * tw;
       for (let x = first; x < Math.min(b, vw); x += tw) {
         const tSrc = cl.in + (x - a + tw / 2) / k;
         const i = clamp(Math.floor(tSrc / step), 0, n - 1);
-        c.drawImage(st.img, (i % cols) * w0, Math.floor(i / cols) * h0, w0, h0, x, top, tw, th);
+        c.drawImage(st.img, ((i % cols) + part.x) * w0, (Math.floor(i / cols) + part.y) * h0, part.w * w0, part.h * h0, x, top, tw, th);
       }
       // The waveform under it.
       c.fillStyle = 'rgba(120,200,170,.85)';
@@ -2967,6 +3149,7 @@ function snapPoints(excludeId) {
     }
   }
   for (const z of zms) if (z.id !== excludeId) pts.push(z.start, z.end);
+  for (const s of SU.list) if (s.id !== excludeId && s.kind === 'music') pts.push(s.start, s.end);
   for (const w of words) pts.push(w.t);
   if (marks.in != null) pts.push(marks.in);
   if (marks.out != null) pts.push(marks.out);
@@ -3007,15 +3190,17 @@ function onTimelineDown(e) {
     addEventListener('pointermove', move); addEventListener('pointerup', up); addEventListener('pointercancel', up); addEventListener('blur', up);
     return;
   }
+  if (target.dataset.type === 'caption') { caps.rowDown(e, target); return; }
   const type = target.dataset.type, id = target.dataset.id;
   select({ type, id }, { reveal: false });
   if (locked()) { if (type === 'clip') seek(t0); return; }
-  const grip = e.target.classList.contains('grip') ? (e.target.classList.contains('l') ? 'start' : 'end') : 'move';
+  const fade = e.target.classList.contains('fade') && (e.target.classList.contains('in') ? 'fadeIn' : 'fadeOut');
+  const grip = fade || (e.target.classList.contains('grip') ? (e.target.classList.contains('l') ? 'start' : 'end') : 'move');
   if (type === 'clip' && grip === 'move') { seek(t0); return; }
   e.preventDefault();
   const base = JSON.stringify(edit);
   const x0 = e.clientX;
-  const item = type === 'clip' ? lay.clips.find((c) => c.id === id) : (type === 'overlay' ? ovs : zms).find((o) => o.id === id);
+  const item = type === 'clip' ? lay.clips.find((c) => c.id === id) : (type === 'overlay' ? ovs : type === 'sound' ? SU.list : zms).find((o) => o.id === id);
   const pts = type === 'clip' ? [] : snapPoints(id);
   let draft = null, moved = false;
   const maxDur = type === 'overlay' ? mediaDuration(item) : null;
@@ -3029,6 +3214,8 @@ function onTimelineDown(e) {
     if (type === 'clip') {
       if (grip === 'start') TL.trimClip(draft, id, { in: item.in + dt });
       else TL.trimClip(draft, id, { out: item.out + dt });
+    } else if (type === 'sound') {
+      hit = SU.drag(draft, item, grip, dt, (t) => snap(t, pts, useSnap));
     } else if (grip === 'move') {
       const len = item.end - item.start;
       const a = snap(item.start + dt, pts, useSnap), b = snap(item.end + dt, pts, useSnap);
@@ -3120,6 +3307,7 @@ function humanize(msg) {
 function apply(next, { side = true } = {}) {
   edit = next;
   derive();
+  syncBrand();
   loadWords();
   Host.prune(edit.overlays, assetStamp);
   buildOverlayEls();
@@ -3135,7 +3323,7 @@ function restore(snap) {
   const x = JSON.parse(snap);
   for (const o of x.overlays || []) {
     const cur = (edit.overlays || []).find((c) => c.id === o.id);
-    if (cur && o.scene) for (const k of ['file', 'preview', 'rendered', 'renderedAt', 'renderKey', 'previewOnly', 'masterRenderKey']) { if (cur[k] === undefined) delete o[k]; else o[k] = cur[k]; }
+    if (cur && o.scene) for (const k of ['file', 'preview', 'rendered', 'renderedAt', 'renderKey', 'previewOnly', 'masterRenderKey', 'brandKey', 'masterBrandKey']) { if (cur[k] === undefined) delete o[k]; else o[k] = cur[k]; }
   }
   x.rev = edit.rev + 1;
   return x;
@@ -3159,8 +3347,9 @@ let savedRev = 0;
 let savedContent = null;
 let conflictGeneration = 0;
 let pendingSaves = 0;
+const unsaved = new Map(); // project id -> why its last change isn't on disk
 let saveError = null;     // why the last save didn't land (null: everything you did is on disk)
-const RENDER_FIELDS = ['file', 'preview', 'rendered', 'renderedAt', 'renderKey', 'minDur', 'previewOnly', 'masterRenderKey'];
+const RENDER_FIELDS = ['file', 'preview', 'rendered', 'renderedAt', 'renderKey', 'minDur', 'previewOnly', 'masterRenderKey', 'brandKey', 'masterBrandKey'];
 // Only merge background scene renders. A finished agent may have also changed cuts or timing.
 function contentKey(e) {
   const { rev, updatedAt, ...content } = e;
@@ -3172,6 +3361,8 @@ function contentKey(e) {
   });
   return JSON.stringify(content);
 }
+/** The same, whatever order the fields are in (a save and a read put them in another one). */
+const contentOf = (e) => JSON.stringify(JSON.parse(contentKey(e)), (k, v) => (v && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => (a < b ? -1 : 1))) : v));
 function save() {
   if (!edit || !projectId) return saving;
   const snapshot = JSON.parse(JSON.stringify(edit));
@@ -3182,6 +3373,7 @@ function save() {
   saving = saving.then(() => generation === conflictGeneration && saveNow(pid, snapshot, targetRemote, generation)).catch((e) => {
     saveError = e?.message || String(e);
     if (projectId === pid && generation === conflictGeneration) toast(`Not saved: ${saveError}`, 'error');
+    unsaved.set(pid, saveError);
   }).finally(() => { pendingSaves--; });
   return saving;
 }
@@ -3193,7 +3385,7 @@ async function saveNow(pid, snapshot, targetRemote, generation) {
   if (!r.ok && r.conflict && !r.edit) {
     // The timeline is gone from disk (a new edit started and archived it): nothing to save onto.
     conflictGeneration++;
-    saveError = null;
+    saveError = null; unsaved.delete(pid);
     toast('The edit was replaced on disk (a new edit started), so your change wasn’t saved.', 'error');
     edit = null; saveEpoch++;
     if (S) S.edit = null;
@@ -3216,7 +3408,7 @@ async function saveNow(pid, snapshot, targetRemote, generation) {
     }
   }
   if (r.ok) {
-    saveError = null; saveEpoch++;
+    saveError = null; saveEpoch++; unsaved.delete(pid);
     savedRev = r.edit.rev; savedContent = contentKey(r.edit);
     if (edit && edit.rev <= r.edit.rev) edit.rev = r.edit.rev;
     if (S) S.edit = r.edit;
@@ -3230,7 +3422,7 @@ async function saveNow(pid, snapshot, targetRemote, generation) {
     if (S) S.edit = r.edit;
     edit = null;
     adopt(r.edit);
-  } else { saveError = r.error || 'unknown error'; toast(`Not saved: ${saveError}`, 'error'); }
+  } else { saveError = r.error || 'unknown error'; unsaved.set(pid, saveError); toast(`Not saved: ${saveError}`, 'error'); }
 }
 
 // ---------- graphics re-render in the background ----------
@@ -3238,47 +3430,50 @@ async function saveNow(pid, snapshot, targetRemote, generation) {
 // preview is rendered here (seconds, not a 4K master on every drag): the export makes the masters it needs.
 const renderTimers = new Map();
 const failedRenders = new Map();
-const renderFailed = o => failedRenders.get(o.id)?.key === TL.renderKey(o);
-const failedScene = () => edit?.overlays?.find(o => TL.needsRender(o) && renderFailed(o));
+const failKey = o => TL.renderKey(o) + (brandKey || '');
+const renderFailed = o => failedRenders.get(o.id)?.key === failKey(o);
+const failedScene = () => edit?.overlays?.find(o => TL.needsRender(o, brandKey) && renderFailed(o));
 function queueRerenders() {
   if (!edit || locked()) return;
   for (const o of edit.overlays || []) {
-    if (!TL.needsRender(o) || renderFailed(o) || rendering.has(o.id) || renderQueue.includes(o.id)) continue;
+    if (!TL.needsRender(o, brandKey) || renderFailed(o) || rendering.has(o.id) || renderQueue.includes(o.id)) continue;
     clearTimeout(renderTimers.get(o.id));
     renderTimers.set(o.id, setTimeout(() => { renderTimers.delete(o.id); if (!renderQueue.includes(o.id)) renderQueue.push(o.id); pumpRenders(); }, 1200));
   }
 }
-const rendersPending = () => !!(rendering.size || renderQueue.length || renderTimers.size || (edit?.overlays || []).some((o) => TL.needsRender(o)));
+const pumping = new Set(); // project ids whose graphics are being rendered, one after another
+const rendersPending = () => !!(rendering.size || renderQueue.length || renderTimers.size || (edit?.overlays || []).some((o) => TL.needsRender(o, brandKey)));
 async function pumpRenders() {
-  if (pumpRenders.busy || !renderQueue.length) return;
-  pumpRenders.busy = true;
-  const pid = projectId;
+  if (pumping.has(projectId) || !renderQueue.length) return;
+  const pid = projectId, rendering = ofProject(renderingOf, pid, () => new Set());
+  pumping.add(pid);
   try {
     while (renderQueue.length && projectId === pid && edit) {
       const id = renderQueue.shift();
       const o = (edit.overlays || []).find((x) => x.id === id);
-      if (!o || !TL.needsRender(o)) continue;
+      if (!o || !TL.needsRender(o, brandKey)) continue;
       rendering.add(id); renderTimeline();
       try {
         await saving;
         if (projectId !== pid) break;
         const r = await desk.edit.run(pid, ['graphic', 'render', id, '--preview', '--dur', String(o.dur)], `g:${id}`);
         if (!r.ok) throw Error((r.error || 'Render failed').trim().split('\n').pop());
-        failedRenders.delete(id);
+        if (projectId === pid) failedRenders.delete(id);
       } catch (e) {
         if (projectId === pid) {
-          failedRenders.set(id, {key:TL.renderKey(o), message:String(e?.message || e)});
+          failedRenders.set(id, {key:failKey(o), message:String(e?.message || e)});
           toast(`Couldn’t render ${o.label || id}: ${e?.message || e}`, 'error');
         }
       } finally {
         rendering.delete(id);
       }
-      await refresh();
+      if (projectId === pid) await refresh();
     }
   } finally {
     // Always let go: a stuck flag stopped every later render (and an export waited on them for 10 minutes).
-    pumpRenders.busy = false;
+    pumping.delete(pid);
   }
+  if (!edit) return;
   renderTimeline(); renderExport();
   queueRerenders();
 }
@@ -3288,6 +3483,8 @@ function findSel() {
   if (!sel || !edit) return null;
   if (sel.type === 'clip') return lay.clips.find((c) => c.id === sel.id);
   if (sel.type === 'zoom') return zms.find((z) => z.id === sel.id);
+  if (sel.type === 'sound') return SU.list.find((s) => s.id === sel.id);
+  if (sel.type === 'caption') return caps.find(sel.id);
   return ovs.find((o) => o.id === sel.id);
 }
 /**
@@ -3297,6 +3494,7 @@ function findSel() {
 function select(s, { reveal = true } = {}) {
   sel = s;
   E.inner?.querySelectorAll('.sel').forEach((n) => n.classList.remove('sel'));
+  caps.selected(reveal);
   const n = s && E.inner?.querySelector(`[data-type="${s.type}"][data-id="${CSS.escape(s.id)}"]`);
   if (n) {
     n.classList.add('sel');
@@ -3319,24 +3517,61 @@ function editOverlay(id, fn, opts) {
 function nudge(dt) {
   const it = findSel();
   if (!it || sel.type === 'clip') return;
+  if (sel.type === 'caption') { caps.nudge(dt); return; }
   change((d) => TL.moveItem(d, it.id, clamp(it.start + dt, 0, lay.duration - 0.1)), { merge: `nudge:${it.id}` });
 }
 function removeSel() {
   const it = findSel();
   if (!it || locked()) return;
+  if (sel.type === 'caption') { caps.hide(it); return; }
   change((d) => (sel.type === 'clip' ? TL.removeClip(d, it.id) : TL.removeItem(d, it.id)));
   sel = null;
   renderSide(); placeSelBox();
 }
 function duplicateSel() {
   const it = findSel();
+  if (it && sel.type === 'sound' && !locked()) return SU.duplicate(it.id);
   if (!it || sel.type !== 'overlay' || locked()) return;
   const o = (edit.overlays || []).find((q) => q.id === it.id);
   if (o.scene) return addElement('copy', { from: o, at: it.end });
   const id = freshId(o.kind === 'screen' ? 'r' : 'b');
   const at = TL.outToSrc(lay, Math.min(it.end, lay.duration - 0.5));
-  if (change((d) => { d.overlays.push({ ...JSON.parse(JSON.stringify(o)), id, at: { src: at.src, t: at.t }, user: true }); })) select({ type: 'overlay', id });
+  if (change((d) => { d.overlays.push({ ...JSON.parse(JSON.stringify(o)), id, at: { src: at.src, t: at.t }, user: true }); copyAttached(d, o.id, id); })) select({ type: 'overlay', id });
 }
+
+/** The caption fonts are made with the first graphic: on a Mac that has none yet, captions ask for them. */
+async function captionFonts() {
+  if (look || captionFonts.asked === loadedRemoteKey || !Host.ready() || [...document.fonts].some((f) => /^"?Rubik 800/.test(f.family))) return;
+  captionFonts.asked = loadedRemoteKey;
+  const pid = projectId, r = await desk.edit.run(pid, ['captions', 'fonts'], 'fonts');
+  if (!r.ok || projectId !== pid || !visible) return;
+  Host.reset();
+  ensureLiveHost();
+}
+
+// ---------- captions: the row, typing in place, the panel (captions-panel.js) ----------
+const caps = createCaptions({
+  E, get theme() { return captionTheme(); },
+  get edit() { return edit; }, get lay() { return lay; }, get T() { return T; }, get words() { return loadWords.cache; },
+  get sel() { return sel; }, set sel(v) { sel = v; },
+  get locked() { return locked(); }, get playing() { return playing; }, get review() { return review; }, get mode() { return mode; }, get snapping() { return snapping; },
+  pps: () => curPps(), timeAt, snapPoints, snap, showSnap, select, change, commit, preview, stagePreview, seek, play: () => play(), pause, toast, renderSide,
+  slider, field, stepper, fonts: captionFonts,
+  redraw() { renderTimeline(); syncOverlays(true); gfxDirty = true; frame(); renderSide(); },
+  redrawStage() { gfxDirty = true; if (!playing) frame(false); },
+});
+
+const shorts = createShorts({
+  E, get edit() { return edit; }, get lay() { return lay; }, get T() { return T; }, get S() { return S; }, get sel() { return sel; }, get marks() { return marks; },
+  get projectId() { return projectId; }, get locked() { return locked(); },
+  go: (id) => host.go('edit', id), run: (...a) => desk.edit.run(...a), cancel: (id) => desk.edit.cancel(id),
+  settled: async () => { await saving; return saveError; },
+  agent: () => ({ id: editingAgent()?.id, ready: !!editingAgent()?.installed, model: editingModel(), effort: editingEffort() }),
+  start: (id, brief, a) => desk.edit.start(id, brief, true, a.model, true, a.id, a.effort),
+  picker: () => agentPicker(), load: (st) => load(st), scale: () => TL.framingAt(edit, lay, zms, T).scale,
+  previewFrame(draft) { const keep = edit; edit = draft; derive({ preview: true }); frame(false); edit = keep; derive({ preview: true }); },
+  change, commit, slider, field, seek, play: () => play(), pause, toast,
+});
 
 // ---------- side panel: the library, or the inspector of what's selected ----------
 let sideDirty = false, sideHeld = false;
@@ -3367,6 +3602,7 @@ let resettingStyle = false;
 async function resetProjectStyle() {
   if (resettingStyle || locked() || !edit) return;
   resettingStyle = true;
+  const pid = projectId;
   const next = JSON.parse(JSON.stringify(edit));
   HS.resetToHouseStyle(next);
   if (!commit(next)) { resettingStyle = false; return; }
@@ -3374,7 +3610,8 @@ async function resetProjectStyle() {
   toast('Reset to house style. Updating previews…');
   try {
     await saving;
-    const r = await desk.edit.run(projectId, ['proxy'], 'proxy');
+    const r = await desk.edit.run(pid, ['proxy'], 'proxy');
+    if (projectId !== pid) return;
     if (r.ok) { await refresh(); toast('Previews updated to house style.'); }
     else toast('House style saved; preview update failed.', 'error');
   } finally {
@@ -3415,7 +3652,7 @@ function renderSide() {
     // Your notes, being done: one line of what it's doing right now, no phases.
     const j = h('section', 'ev-sec job quick');
     const head = h('div', 'ev-job-head');
-    head.append(h('i', 'ev-spin'), h('h4', '', 'Working on your notes'));
+    head.append(h('i', 'ev-spin'), h('h4', '', shorts.looking() ? 'Looking for moments' : 'Working on your notes'));
     E.jobLine = h('p', 'ev-job-line', lastActivity() || S.job?.message || '');
     j.append(head, E.jobLine, button('ev-btn ghost sm', 'Stop', () => desk.edit.cancel(projectId), { ic: 'x' }));
     s.append(j);
@@ -3451,7 +3688,8 @@ function renderSide() {
   const styleCard = edit ? styleDeviationCard(HS.inspectHouseStyle(edit), false) : null;
   if (styleCard) s.append(styleCard);
   const it = findSel();
-  s.append(it ? inspector(it) : libraryPanel());
+  if (it) s.append(sel.type === 'caption' ? caps.inspector(it) : inspector(it));
+  else s.append(caps.tabs(), caps.tab === 'captions' ? caps.panel() : libraryPanel());
   s.scrollTop = keepScroll;
 }
 
@@ -3481,7 +3719,7 @@ function loadLibrary() {
 }
 window.addEventListener?.('focus', () => {
   if (visible && !library?.busy && current==='editor') {
-    library=null;
+    library=null; SU.reload();
     if (current==='editor' && !sel) renderSide();
   }
 });
@@ -3500,13 +3738,15 @@ function libraryPanel() {
     grid.append(card);
   }
   sec.append(grid);
-  wrap.append(sec);
+  // The templates are drawn for a wide frame: a short would cut their sides off.
+  if (!isVertical(edit)) wrap.append(sec);
+  wrap.append(SU.libraryPanel());
   const files = h('section', 'ev-sec');
   files.append(h('h4', '', 'Your files'));
   loadLibrary();
   if (!library || library.busy) files.append(h('p', 'ev-hint', 'Looking in the project folder…'));
   else {
-    const items = (library.items || []).filter((a) => ['image', 'screen', 'footage'].includes(a.type));
+    const items = (library.items || []).filter((a) => (isVertical(edit) ? ['screen', 'footage'] : ['image', 'screen', 'footage']).includes(a.type));
     if (!items.length) files.append(h('p', 'ev-hint', 'Put logos, screenshots, photos and screen recordings in the project folder and they show up here.'));
     if (items.length) files.append(button('ev-btn sm', 'Include project media', () => {
       addNote('Across the whole edit, run cdedit assets with sync and inspect the project B-roll and screen recordings. Place each relevant file on the matching spoken passage, preserving all cuts. Report unused files and why.', T);
@@ -3566,7 +3806,7 @@ async function addElement(tpl, { props, at = T, label, transform, from } = {}) {
   if (from) for (const k of ['props', 'transform', 'anim']) if (from[k]) o[k] = JSON.parse(JSON.stringify(from[k]));
   if (props && from) o.props = { ...(o.props || {}), ...props };
   if (transform) o.transform = transform;
-  if (change((d) => { (d.overlays ||= []).push(o); d.rev = (d.rev || 0) + 1; })) {
+  if (change((d) => { (d.overlays ||= []).push(o); if (from) copyAttached(d, from.id, id); d.rev = (d.rev || 0) + 1; })) {
     pause();
     // Into it, past its entrance, so you see what you added.
     const start = TL.srcToOut(lay, o.at).t;
@@ -3582,6 +3822,7 @@ async function addElement(tpl, { props, at = T, label, transform, from } = {}) {
 /** Adds a library item at output time `at`; resolves to the new overlay's id. */
 function libAdd(item, { at = T } = {}) {
   if (item.kind === 'tpl') return addElement(item.tpl, { at });
+  if (item.kind === 'sound') return SU.add(item.item, { at });
   if (item.kind === 'img') return addElement('image', { props: { image: item.file }, label: item.name, at });
   return addMedia(item.a, at);
 }
@@ -3591,7 +3832,7 @@ function dropTarget(x, y) {
   let r = inside(E.stage);
   if (r) { const k = 1920 / r.width; return { where: 'stage', p: { x: (x - r.left) * k, y: (y - r.top) * k } }; }
   r = inside(E.scroll);
-  if (r) return { where: 'timeline', t: clamp((x - r.left + E.scroll.scrollLeft) / curPps(), 0, Math.max(0, lay.duration - 0.5)) };
+  if (r) return { where: 'timeline', t: clamp((x - r.left + E.scroll.scrollLeft) / curPps(), 0, Math.max(0, lay.duration - 0.5)), on: document.elementFromPoint(x, y)?.closest?.('.tl-block.ovl')?.dataset.id };
   return null;
 }
 function libPress(el, item, onClick) {
@@ -3643,6 +3884,7 @@ function libPress(el, item, onClick) {
  * that moment; a recording made with you goes where it was recorded, nearest to it).
  */
 async function libDrop(item, tg) {
+  if (item.kind === 'sound') { SU.add(item.item, tg.where === 'timeline' ? { at: tg.t, on: tg.on } : {}); return; }
   if (tg.where === 'timeline') { libAdd(item, { at: tg.t }); return; }
   const id = await libAdd(item, { at: T });
   if (!id || item.kind === 'media' || item.full) return;
@@ -3691,7 +3933,7 @@ function addMedia(a, prefer = T) {
   let spot;
   if (a.sync) {
     o.sync = { src: a.sync.src, start: a.sync.start, duration: a.duration };
-    o.style = 'pip';
+    if (!isVertical(edit)) o.style = 'pip'; // a short has no room for the circle
     const ps = TL.syncPieces({ start: 0, end: lay.duration, sync: o.sync }, lay);
     if (!ps.length) { toast('The part of the video this was recorded with was cut.', 'error'); return; }
     spot = freeSpot(ps, 'full', prefer, 8);
@@ -3727,6 +3969,7 @@ function inspector(it) {
     pic.append(field('Zoom', ...slider(100, 150, 1, Math.round((it.zoom || 1) * 100), (v) => `${v}%`,
       (v) => editClip((c) => { if (v <= 100) delete c.zoom; else c.zoom = v / 100; }, 'czoom'))));
     pic.append(h('p', 'ev-hint', 'Pushes in toward your face for the whole clip.'));
+    if (isVertical(edit)) pic.append(...shorts.framing(it));
     sec.append(pic);
     const snd = h('div', 'ev-group');
     snd.append(h('h5', '', 'Sound'));
@@ -3742,13 +3985,14 @@ function inspector(it) {
     sec.append(h('p', 'ev-hint', 'Drag its edges on the timeline to trim it. ⌘B cuts at the playhead.'));
     return sec;
   }
+  if (sel.type === 'sound') return SU.inspector(it, sec, top);
   const isZoom = sel.type === 'zoom';
   top.append(h('span', `ev-badge k-${isZoom ? 'zoom' : it.kind}`, isZoom ? 'Zoom' : it.user && it.scene ? 'Your element' : KIND_NAME[it.kind] || it.kind));
-  if (!isZoom && (rendering.has(it.id) || TL.needsRender(it))) top.append(h('span', 'ev-badge busy', rendering.has(it.id) ? 'Rendering…' : 'Changed'));
+  if (!isZoom && (rendering.has(it.id) || TL.needsRender(it, brandKey))) top.append(h('span', 'ev-badge busy', rendering.has(it.id) ? 'Rendering…' : 'Changed'));
   sec.append(top, h('h3', 'ev-title', isZoom ? `${it.style === 'punch' ? 'Punch-in' : 'Push-in'}` : it.label || it.id));
   if (!isZoom && it.anchorCut) sec.append(h('p', 'ev-warn', 'The moment this was placed on was cut, so it moved to the next kept moment.'));
   if (!isZoom && it.scene) sec.append(...elementControls(it));
-  if (!isZoom && it.layer === 'full' && !it.scene && it.kind !== 'image') {
+  if (!isZoom && it.layer === 'full' && !it.scene && it.kind !== 'image' && !isVertical(edit)) {
     const seg = h('div', 'ev-seg');
     for (const [k, name, tip] of [['full', 'Full screen', 'Only the recording'], ['pip', 'A-roll on top', 'The recording, with your A-roll camera overlaid on top']]) {
       seg.append(button((it.style || 'full') === k ? 'on' : '', name, () => editOverlay(it.id, (o) => { if (k === 'full') { delete o.style; delete o.pipPos; delete o.pipShape; delete o.pipSize; } else o.style = k; }), { title: tip }));
@@ -3802,8 +4046,7 @@ function inspector(it) {
   return sec;
 }
 /** A range slider with its value beside it; `onInput(value)` on every move. Returns [slider, value label]. */
-function slider(min, max, step, value, fmt, onInput) {
-  const neutral = min <= 0 && max >= 0 ? 0 : min; // double-click goes back to it
+function slider(min, max, step, value, fmt, onInput, neutral = min <= 0 && max >= 0 ? 0 : min) { // neutral: double-click goes back to it
   const sl = h('input', 'ev-range'); sl.type = 'range'; sl.min = String(min); sl.max = String(max); sl.step = String(step); sl.value = String(value);
   sl.disabled = locked();
   const val = h('b', 'ev-val', fmt(value));
@@ -3816,7 +4059,7 @@ function slider(min, max, step, value, fmt, onInput) {
 /** The controls of a scene element: its text and style (the scene's fields), size and place, animation. */
 function elementControls(it) {
   const out = [];
-  if (it.scene?.endsWith('.html')) return [h('p','ev-hint', TL.needsRender(it) ? 'Preparing animation…' : 'Rendered motion graphic')];
+  if (it.scene?.endsWith('.html')) return [h('p','ev-hint', TL.needsRender(it, brandKey) ? 'Preparing animation…' : 'Rendered motion graphic')];
   const st = assetStamp(it);
   const sc = Host.ready() ? Host.scene(it, S.folder, media, () => renderSide(), st) : null;
   if (!sc) {
@@ -3943,7 +4186,7 @@ function renderExport() {
     const msg = exportState.message || 'Exporting…';
     if (exportLive.line.textContent !== msg) exportLive.line.textContent = msg;
   }
-  const key = JSON.stringify([!!busy, codec, edit.captions || null, edit.width, edit.height, lay.duration, fps(), effStyle, styleInfo, locked(), rendersPending(), exportState?.error, exportState?.file, (S.exports || []).slice(0, 4)]);
+  const key = JSON.stringify([!!busy, codec, edit.brand || null, brandList?.map((b) => b.id + b.name), edit.captions || null, edit.width, edit.height, lay.duration, fps(), effStyle, styleInfo, locked(), rendersPending(), exportState?.error, exportState?.file, (S.exports || []).slice(0, 4)]);
   if (key === exportKey || held(p)) return;
   exportKey = key;
   exportLive = null;
@@ -3954,16 +4197,14 @@ function renderExport() {
     seg.append(button(codec === k ? 'on' : '', name, () => { codec = k; store.set('editCodec', k); renderExport(); }, { title: tip }));
   }
   p.append(field('Format', seg));
-  // Burned-in captions: off unless asked for (the house style keeps them off; they're for short-form cuts).
-  const capSeg = h('div', 'ev-seg');
-  const capNow = edit.captions?.style || 'off';
-  for (const [k, name, tip] of [['off', 'Off', 'No captions (house style)'], ['pop', 'Pop', '2-3 words at a time, the word being said in orange'], ['karaoke', 'Karaoke', 'A line on a dark pill, words light up as they are said']]) {
-    capSeg.append(button(capNow === k ? 'on' : '', name, () => {
-      change((d) => { if (k === 'off') delete d.captions; else d.captions = { style: k }; d.rev = (d.rev || 0) + 1; });
-      gfxDirty = true; frame(true); renderExport();
-    }, { title: tip, disabled: locked() }));
+  if (!brandList) loadBrandList(() => { exportKey = ''; renderExport(); });
+  else if (brandList.length > 1) {
+    const s = brandSelect(edit.brand || (brandList.some((b) => b.id === 'kit') ? 'kit' : 'house'), (b) => { change((e) => { if (b.id === 'kit') delete e.brand; else e.brand = b.id; }); });
+    s.disabled = locked();
+    p.append(field('Brand', s));
   }
-  p.append(field('Captions', capSeg));
+  // Captions are made on the timeline; here you only see whether they'll be in the video.
+  p.append(field('Captions', button('ev-link', caps.on ? `On · ${captionStyleName(edit.captions.style)}` : 'Off', () => { toggleExport(false); setReview(false); caps.openPanel(); }, { title: 'Open the Captions panel' })));
   p.append(h('p', 'ev-hint', `${edit.width}×${edit.height} · ${Math.round(fps() * 100) / 100} fps · ${tc(lay.duration, false)} · voice at ${effStyle.audio.lufs} LUFS`));
   p.append(h('p', 'ev-hint ev-style-summary', `House style v${HS.HOUSE_STYLE.version} · ${effStyle.grade.look} ${effStyle.grade.strength} · ${effStyle.audio.preset} · ${effStyle.audio.truePeak} dBTP`));
   const devBox = styleDeviationCard(styleInfo, true);
@@ -3973,10 +4214,11 @@ function renderExport() {
     const line = h('p', 'ev-job-line', exportState.message || 'Exporting…');
     exportLive = { fill, line };
     p.append(bar, line);
-    p.append(button('ev-btn ghost sm', 'Stop', () => { exportState.cancelled = true; desk.edit.cancelRun('export', projectId); }, { ic: 'x' }));
+    p.append(button('ev-btn ghost sm', 'Stop', () => { exportState.cancelled = true; exportState.message = 'Stopping…'; renderExport(); desk.edit.cancelRun('export', projectId); }, { ic: 'x' }));
   } else {
     const row = h('div', 'ev-row');
     row.append(button(`ev-btn${exportState?.file ? '' : ' primary'}`, 'Export video', doExport, { ic: 'export', disabled: locked(), title: locked() ? 'The editor is working on the video' : '' }));
+    row.append(button('ev-btn ghost', 'Save subtitles (.srt)', (e) => saveSubtitles(e.currentTarget), { disabled: locked(), title: 'The captions as a file, to upload with the video. Works with captions off too' }));
     p.append(row);
     if (rendersPending()) p.append(h('p', 'ev-hint', 'Some graphics are still rendering; the export waits for them.'));
     if (exportState?.error) p.append(h('p', 'ev-warn', exportState.error));
@@ -4015,61 +4257,91 @@ function renderExport() {
   }
 }
 let exportKey = '', exportLive = null;
+/** Writes the captions as an .srt beside the exports (from another Mac: downloads it). */
+async function saveSubtitles(btn) {
+  const pid = projectId;
+  btn.disabled = true;
+  try {
+    await saving;
+    if (projectId !== pid) return;
+    if (saveError) throw Error(`Your last change isn’t saved (${saveError}).`);
+    const r = await desk.edit.run(pid, ['captions', 'srt', '--json', 'compact'], 'srt');
+    if (!r.ok) throw Error(/not permitted/i.test(r.error || '') ? `${S?.remote?.host || 'The other Mac'} has an older Content Desk that can’t save subtitles. Update it there, then try again.` : (r.error || 'Couldn’t save the subtitles').trim().split('\n').pop());
+    const { file } = JSON.parse(r.out.trim().split('\n').pop());
+    const name = file.split('/').pop();
+    if (S?.remote) {
+      const d = await desk.edit.downloadExport(file);
+      if (!d?.ok) throw Error(d?.error || 'Download failed');
+      toast(`Saved ${name} to Downloads`);
+    } else toast(`Saved ${name} in the project’s Exports folder`);
+  } catch (e) { if (projectId === pid) toast(e?.message || String(e), 'error'); }
+  finally { btn.disabled = false; }
+}
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function doExport() {
-  pause();
-  // Everything below exports the project you pressed Export in; a switch meanwhile stops before the render starts.
+  // Everything below exports the project you pressed Export in. Moving to another video meanwhile doesn't stop it.
   const pid = projectId;
+  if (!pid || (exportState && !exportState.done)) return;
+  pause();
+  const st = { message: 'Saving', progress: 0, folder: S?.folder, remote: !!S?.remote };
   const mine = () => projectId === pid && exportState === st;
-  const st = exportState = { message: 'Saving', progress: 0 };
+  const stop = (error) => { setExport(pid, error ? { done: true, error } : null); if (projectId === pid) renderExport(); };
+  setExport(pid, st);
   renderExport();
   await saving;
-  if (!mine()) return;
   // Graphics you changed render first (they're drawn live here, the export needs the files).
-  if (rendersPending()) {
+  if (mine() && rendersPending()) {
     failedRenders.clear(); // an explicit export retries each failed scene once
-    exportState.message = 'Finishing graphics';
+    st.message = 'Finishing graphics';
     renderExport();
-    for (const t of [...renderTimers.keys()]) { clearTimeout(renderTimers.get(t)); renderTimers.delete(t); if (!renderQueue.includes(t)) renderQueue.push(t); }
-    queueRerenders();
-    for (const t of [...renderTimers.keys()]) { clearTimeout(renderTimers.get(t)); renderTimers.delete(t); if (!renderQueue.includes(t)) renderQueue.push(t); }
+    const now = () => { for (const t of [...renderTimers.keys()]) { clearTimeout(renderTimers.get(t)); renderTimers.delete(t); if (!renderQueue.includes(t)) renderQueue.push(t); } };
+    now(); queueRerenders(); now();
     pumpRenders();
     const t0 = Date.now();
-    while (mine() && rendersPending() && !failedScene() && Date.now() - t0 < 10 * 60 * 1000 && !st.cancelled) { await sleep(400); if (!pumpRenders.busy && renderQueue.length) pumpRenders(); if (!pumpRenders.busy && !renderQueue.length && !renderTimers.size && rendersPending()) { queueRerenders(); for (const t of [...renderTimers.keys()]) { clearTimeout(renderTimers.get(t)); renderTimers.delete(t); renderQueue.push(t); } pumpRenders(); } }
-    if (!mine()) return;
-    if (st.cancelled) { exportState = null; renderExport(); return; }
-    const bad=failedScene();
-    if (bad) {
-      exportState={done:true,error:`${bad.label || bad.id}: ${failedRenders.get(bad.id).message}`};
-      renderExport(); return;
-    }
-    await saving;
-    if (!mine()) return;
+    while (mine() && rendersPending() && !failedScene() && Date.now() - t0 < 10 * 60 * 1000 && !st.cancelled) { await sleep(400); if (!mine()) break; if (!pumping.has(pid) && renderQueue.length) pumpRenders(); if (!pumping.has(pid) && !renderQueue.length && !renderTimers.size && rendersPending()) { queueRerenders(); now(); pumpRenders(); } }
+    const bad = mine() && failedScene();
+    if (bad && !st.cancelled) return stop(`${bad.label || bad.id}: ${failedRenders.get(bad.id).message}`);
+    if (mine()) await saving;
   }
+  if (st.cancelled) return stop();
+  if (mine()) {
+    if (!edit) return stop();
+    const errs = TL.check(edit).errors;
+    if (errs.length) return stop(humanize(errs[0]));
+  }
+  await runExport(pid, st);
+}
+/** Renders a video as it is on disk, on screen or not. The toolkit makes the graphics that are out of date first. */
+async function runExport(pid, st) {
+  if (exportsOf.get(pid) !== st) setExport(pid, st);
+  const fresh = () => { if (projectId === pid && visible) renderExport(); };
   // The export renders what's on disk: a change that didn't save would be missing from it.
-  if (saveError) { exportState = { done: true, error: `Your last change isn’t saved (${saveError}). Make it again, then export.` }; renderExport(); return; }
-  if (!edit) { exportState = null; renderExport(); return; }
-  const errs = TL.check(edit).errors;
-  if (errs.length) { exportState = { done: true, error: humanize(errs[0]) }; renderExport(); return; }
-  exportState.message = 'Starting';
-  renderExport();
+  if (unsaved.has(pid)) { setExport(pid, { done: true, error: `Your last change isn’t saved (${unsaved.get(pid)}). Make it again, then export.` }); fresh(); return; }
+  while (renderingOf.get(pid)?.size && !st.cancelled) await sleep(300);
   let r;
-  try { r = await desk.edit.run(pid, ['render', '--progress', 'json', '--codec', codec], 'export'); }
-  catch (e) { r = { ok: false, error: e?.message || String(e) }; }
-  const file = st.file;
-  if (projectId !== pid) {
-    // Finished after you left: say so, but leave the project you're in alone.
-    if (r.ok) toast('The export of the project you left is done. It’s in that project’s Exports folder.');
+  if (st.cancelled) r = { ok: false, cancelled: true };
+  else {
+    st.message = 'Starting';
+    fresh();
+    try { r = await desk.edit.run(pid, ['render', '--progress', 'json', '--codec', codec], 'export'); }
+    catch (e) { r = { ok: false, error: e?.message || String(e) }; }
+  }
+  const stopped = st.cancelled || r.cancelled;
+  setExport(pid, r.ok ? { done: true, file: st.file } : stopped ? null : { done: true, error: (r.error || 'Export failed').split('\n').filter(Boolean).pop() });
+  if (projectId !== pid || !visible) {
+    // Finished while you were elsewhere: say so, and leave what you're on alone.
+    const name = host.title(pid) || 'A video';
+    if (r.ok) (host.toast || toast)(`${name} is exported.`);
+    else if (!stopped) (host.toast || toast)(`${name} didn’t export: ${exportsOf.get(pid)?.error}`, 'error');
     return;
   }
-  exportState = r.ok ? { done: true, file } : { done: true, error: (r.error || 'Export failed').split('\n').filter(Boolean).pop() };
   await refresh();
   if (r.ok) {
     if (S?.remote) {
       toast(`Exported on ${S.remote.host}. Click it in Recent to download to this Mac.`);
     } else {
       toast('Exported. It’s in the project’s Exports folder.');
-      if (file) desk.edit.revealPath(file);
+      if (st.file) desk.edit.revealPath(st.file);
     }
   }
   renderExport();
@@ -4080,6 +4352,7 @@ const KEYS = [
   ['Playback', [['Space', 'Play / pause'], ['J  K  L', 'Shuttle back / stop / forward (press again: faster)'], ['K + J / L', 'One frame back / forward'], ['← / →', 'One frame'], ['⇧← / ⇧→', 'One second'], ['↑ / ↓', 'Previous / next edit'], ['Home / End', 'Start / end']]],
   ['Marking', [['I / O', 'Mark in / out'], ['X', 'Mark the clip under the playhead'], ['⌥I  ⌥O  ⌥X', 'Clear in / out / both']]],
   ['Cutting', [['⌘B  or  ⌘\\', 'Cut the clip at the playhead'], ['B / A', 'Blade tool / select tool'], ['Backspace / Delete', 'Ripple delete: the marked range, or what’s selected'], ['⇧[ / ⇧]', 'Trim the start / end to the playhead (ripple)'], ['⌘⇧[ / ⌘⇧]', 'Same (Resolve’s ripple trim)'], [', / .', 'Nudge the selected element a frame (⇧: 5)']]],
+  ['Captions', [['C', 'Edit the caption at the playhead, or add one'], ['Return', 'Edit the selected one (Tab: the next)'], ['⇧C', 'Split at the playhead'], ['⌥C', 'Merge with the next']]],
   ['Timeline', [['N', 'Snapping on / off'], ['⌘= / ⌘−', 'Zoom in / out'], ['⇧Z', 'Fit the whole video'], ['⌘Z / ⇧⌘Z', 'Undo / redo'], ['Esc', 'Deselect, then clear marks'], ['?', 'This list']]],
 ];
 function toggleKeys(on) {
@@ -4131,6 +4404,8 @@ function trimToPlayhead(side) {
     change((d) => { if (side === 'start') { if (T >= it.end - 0.3) return false; setStart(d, it, T); } else { if (T <= it.start + 0.3) return false; TL.setDuration(d, it.id, T - it.start, { maxDur: mediaDuration(it) }); } });
     return;
   }
+  if (it && sel.type === 'caption') { caps.setTime(it, { [side]: T }); return; }
+  if (it && sel.type === 'sound') { SU.trimTo(it, side, T); return; }
   const t = toFrame(T);
   if (change((d) => (TL.trimToPlayhead(d, t, side) ? undefined : false)) && side === 'start') {
     // The kept part now starts where the cut part started.
@@ -4180,6 +4455,7 @@ document.addEventListener('keydown', (e) => {
     if (next != null) seek(next);
     return;
   }
+  if (key === 'Enter' && sel?.type === 'caption') { done(); caps.edit(findSel()); return; }
   if (key === 'Home') { done(); pause(); seek(0); return; }
   if (key === 'End') { done(); pause(); seek(lay.duration); return; }
   if (key === 'Backspace' || key === 'Delete') {
@@ -4205,6 +4481,7 @@ document.addEventListener('keydown', (e) => {
   if (key === 'b') { done(); setMode('blade'); return; }
   if (key === 'a') { done(); setMode('select'); return; }
   if (key === 'n') { done(); setSnapping(!snapping); return; }
+  if (caps.shortcut(e)) { done(); return; }
   if (key === 'z' && e.shiftKey) { done(); pps = null; renderTimeline(); return; }
   if (key === ',' || key === '.' || key === '<' || key === '>') { done(); const dir = key === ',' || key === '<' ? -1 : 1; nudge(dir * (e.shiftKey ? 5 : 1) * f); return; }
 });
@@ -4245,18 +4522,22 @@ desk.edit.onLog((ev) => {
   }
 });
 desk.edit.onRun((ev) => {
-  if (!isMatchingEventSource(ev)) return;
-  const { folder, tag, line } = ev;
-  if (!S || folder !== S.folder || tag !== 'export' || !exportState) return;
-  try {
-    const p = JSON.parse(line);
-    if (p.phase === 'video' && p.total) exportState.progress = 0.08 + 0.87 * (p.done / p.total);
-    else if (p.phase === 'audio') exportState.progress = Math.max(exportState.progress || 0, 0.04);
-    else if (p.phase === 'mux') exportState.progress = 0.97;
-    if (p.phase === 'done' && p.result?.file) exportState.file = p.result.file;
-    if (p.message) exportState.message = p.message;
-    if (current === 'editor') renderExport();
-  } catch {}
+  if (ev.tag !== 'export') return;
+  // By the folder it says it's for: the video you left keeps counting.
+  const [pid, st] = [...exportsOf].find(([, x]) => !x.done && x.folder === ev.folder && Boolean(ev._remote) === !!x.remote) || [];
+  if (!st) return;
+  let p; try { p = JSON.parse(ev.line); } catch { return; }
+  st.progress = exportPart(p, st.progress || 0);
+  if (p.phase === 'done' && p.result?.file) st.file = p.result.file;
+  if (p.waiting > 0) st.message = 'Waiting for another export to finish';
+  else if (p.waiting === 0) st.message = 'Starting';
+  else if (p.message) st.message = p.message;
+  if (pid === projectId && visible && current === 'editor') renderExport();
+});
+
+desk.brand?.onChanged((ev) => {
+  brandList = null; brandLoaded = null;
+  if (visible && S && isMatchingEventSource(ev)) { exportKey = ''; syncBrand({ force: true }); }
 });
 
 desk.edit.onMotion?.(async ({id,tpl,props}) => {
@@ -4270,6 +4551,33 @@ desk.edit.onMotion?.(async ({id,tpl,props}) => {
   } catch(e) {message=String(e)}
   await desk.edit.motionResult(id,message);
 });
+// ---------- where you were in each video ----------
+// For as long as the app is open, every video keeps its undo history, playhead, zoom, selection and what you were
+// typing. Coming back is coming back to it as you left it.
+const sessions = new Map(); // project id -> what `remember` took
+let entering = 0;           // the last enter or leave, so an earlier one that was still waiting gives way
+function remember() {
+  if (!projectId || !S) return;
+  sessions.delete(projectId);
+  sessions.set(projectId, {
+    folder: S.folder, content: edit && contentOf(edit), undoStack, redoStack, T, pps, sel, marks, review, forceBrief, briefDraft, resumeDraft,
+    scroll: built && E.scroll ? E.scroll.scrollLeft : 0, note: built && E.noteIn ? E.noteIn.value : '',
+  });
+  // Undo snapshots are whole timelines. The ones you haven't been back to for longest go first.
+  while (sessions.size > 12) sessions.delete(sessions.keys().next().value);
+}
+function recall(was) {
+  ({ T, pps, sel, marks, review, forceBrief, briefDraft, resumeDraft } = was);
+  if (built) E.noteIn.value = was.note;
+}
+/** Undo only means something on the timeline it was made on: not when an agent (or you, elsewhere) changed it. */
+function recallHistory(was) {
+  if (!edit || S?.running || S?.folder !== was.folder) return;
+  if (contentOf(edit) === was.content) { undoStack = was.undoStack; redoStack = was.redoStack; }
+  if (built && !review && E.scroll) E.scroll.scrollLeft = was.scroll;
+  if (built && current === 'editor') renderTransport();
+}
+
 export const editStep = {
   async prepareUpdate() {
     if (visible) pause();
@@ -4282,38 +4590,80 @@ export const editStep = {
     pause();
     try { await desk.edit.gallery(projectId); } catch(e){toast(String(e),'error')}
   },
+  /** `h`: { toast, title(id), go(area, id) } from app.js. */
+  setup(h) { host = { ...host, ...h }; },
+  /** What you changed is on disk (or failed to get there). */
+  settled: () => saving,
+  /** Exports several videos (overview.js). Each has its own progress; the app renders two at a time. */
+  exportMany(list) {
+    for (const { id, folder, remote } of list) {
+      const st = exportsOf.get(id);
+      if (st && !st.done) continue;
+      const next = { message: 'Starting', progress: 0, folder, remote };
+      setExport(id, next);
+      saving.then(() => runExport(id, next));
+    }
+  },
+  stopExport(id) {
+    const st = exportsOf.get(id);
+    if (st) st.cancelled = true;
+    return desk.edit.cancelRun('export', id);
+  },
   async enter(id, { forceReset = false } = {}) {
+    const turn = ++entering;
     const currentRemoteKey = remoteHostKey(lastRemoteStatus);
     const hostChanged = loadedRemoteKey !== currentRemoteKey;
     const needsReset = forceReset || projectId !== id || hostChanged;
     if (needsReset && projectId) {
+      if (built && visible) caps.finish(); // a caption you're still typing belongs to the video you're leaving
+      pause();
       // Saves still queued belong to the previous project/host and build on its savedRev: drain them
       // (or abort if host changed) before resetting state.
       if (hostChanged || forceReset) conflictGeneration++;
       while (pendingSaves) await saving.catch(() => {});
+      if (turn !== entering) return { ok: false }; // you went on to another one meanwhile
+      if (hostChanged || forceReset) sessions.clear(); else remember();
       for (const t of renderTimers.values()) clearTimeout(t);
       renderTimers.clear(); failedRenders.clear(); renderQueue.length = 0;
     }
     if (needsReset) {
       if (hostChanged || forceReset) { releaseMedia(); Host.reset(); lastMediaBase = ''; }
-      flat = null; flatTried = ''; clearTimeout(flatTimer); edit = null; S = null; lastOpenError = null; lastAssetMtimes = ''; undoStack = []; redoStack = []; sel = null; T = 0; briefDraft = null; resumeDraft = ''; forceBrief = false; savedRev = 0; savedContent = null; saveError = null; wordsKey = ''; exportState = null; marks = { in: null, out: null }; library = null; if (built) E.loaded = null;
-      review = true; if (built) { panes.editor.classList.add("review"); E.loaded = null; }
+      SU.reset();
+      flat = null; flatTried = ''; clearTimeout(flatTimer); edit = null; S = null; lastOpenError = null; lastAssetMtimes = ''; undoStack = []; redoStack = []; sel = null; T = 0; briefDraft = null; resumeDraft = ''; forceBrief = false; savedRev = 0; savedContent = null; saveError = null; wordsKey = ''; brandKey = undefined; brandLoaded = null; look = null; loadWords.cache = null; words = []; marks = { in: null, out: null }; library = null;
+      Host.setBrand(null); if (built) E.pip.style.borderColor = '';
+      flatAgain = false; pps = null; if (built) E.noteIn.value = ''; notesPopKey = ''; lastMerge = { key: null, at: 0 };
+      review = true; if (built) { panes.editor.classList.add("review"); E.loaded = null; E.exportPop?.classList.remove('on'); }
+      if (hostChanged) for (const [k, st] of exportsOf) if (st.done || st.followed) exportsOf.delete(k);
+      exportState = exportsOf.get(id) || null;
+      rendering = ofProject(renderingOf, id, () => new Set());
     }
+    const was = !needsReset && edit ? contentOf(edit) : null;
     projectId = id;
+    document.body.classList.toggle('on-short', id.includes('/')); // no gallery of wide graphics there
+    // Also when you came back before the first opening was done: that one gives way to this.
+    const back = needsReset || !S ? sessions.get(id) : null;
+    if (back) recall(back);
     loadedRemoteKey = currentRemoteKey;
     loadNotes();
     visible = true;
     const r = await desk.edit.open(id);
-    if (!visible || projectId !== id) return r;
+    if (turn !== entering || !visible || projectId !== id) return r;
     if (!r.ok) { S = null; lastOpenError = r.error || 'Could not open project.'; toast(r.error, 'error'); render(); return r; }
     lastOpenError = null;
     loadedRemoteKey = r.state?.remote?.url || '';
     savedRev = r.state.edit?.rev || 0;
     await load(r.state);
+    if (turn !== entering) return r;
+    syncBrand(); // it may have been changed on the Brand page meanwhile
+    if (back) recallHistory(back);
+    // Changed by an agent while you were in another area: what you could undo was on the old timeline.
+    else if (was && edit && contentOf(edit) !== was) { undoStack = []; redoStack = []; }
     return r;
   },
   leave() {
+    entering++;
     if (!visible) return;
+    caps.finish();
     pause();
     visible = false;
     clearTimeout(hostRetryTimer);
@@ -4326,7 +4676,7 @@ export const editStep = {
   get state() {
     return {
       S, edit, review, view: current, T, sel, playing, rate, lay, ovs, zms, pps: curPps(), words: words.length, notes, marks, mode, snapping,
-      rendering: [...rendering], pending: rendersPending(), live: Host.ready(), strips: Object.keys(strips),
+      sounds: SU.list, soundState: SU.player.state, soundLibrary: SU.library, undo: undoStack.length, exporting: exportState && { ...exportState }, rendering: [...rendering], pending: rendersPending(), live: Host.ready(), strips: Object.keys(strips),
       engine: wcOn() ? 'webcodecs' : (flatOn() ? 'video-flat' : 'video-ab'),
       engineReady: wcOn(),
     };
@@ -4338,13 +4688,19 @@ export const editStep = {
   addElement: (tpl, o) => addElement(tpl, o),
   editOverlay: (id, fn) => editOverlay(id, fn),
   elemRect: (id) => { const o = ovs.find((x) => x.id === id); return o ? elemRect(o) : null; },
+  sounds: SU,
+  editSound: (id, fn) => SU.editSound(id, fn),
   toggleExport: (on) => toggleExport(on),
   exportNow: () => doExport(),
   toggleKeys: (on) => toggleKeys(on),
   key: (key, o = {}) => document.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, ...o })),
   newEdit() { pause(); forceBrief = true; briefDraft = null; render(); },
   seek: (t) => seek(t),
+  undo: () => undo(),
   select: (s) => select(s),
+  captions: caps,
+  shorts,
+  setPps: (v) => setPps(v),
   play: () => play(),
   pause: () => pause(),
 };

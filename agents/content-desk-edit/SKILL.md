@@ -139,6 +139,8 @@ A typical raw take loses 25-40%.
 
 ## 4. plan
 
+A video can have its own brand (`cdedit brief` names it and prints its folder); `cdedit` already draws every template in it. Never write a color or font name into a scene: use `api.C`, `api.font`, `var(--orange)` and the like (`orange` means the brand's accent, whatever its hue).
+
 Read the brand kit’s `README.md` and any available design guides before designing graphics. The path is in `cdedit brief`. Its rule beats everything:
 **show it, don't write it.**
 
@@ -280,19 +282,53 @@ cdedit place g1 --say "it got like 70 views"               # anchor to the words
 
 ### Captions (only when asked)
 
-Burned-in captions are off by default, as the house style wants. Turn them on only when the person asks (short-form
-cuts, a video meant to play muted):
+Burned-in captions are off by default, as the house style wants. Turn them on when the brief says `Captions: yes`
+or the person asks (short-form cuts, a video meant to play muted):
 
 ```sh
-cdedit captions on --style pop        # 2-3 words at a time, the word being said in orange (short-form)
-cdedit captions on --style karaoke    # a line on a dark pill, words light up as they're said
-cdedit captions                       # the groups, to check them; cdedit frame --t S to look at one
-cdedit captions off
+cdedit captions on --style pop    # a few words, the one being said in the accent color. Also: boxed (a box on the
+                                  # word), punch (one big word), build (words arrive as said), karaoke (a line on
+                                  # a pill), clean (a plain subtitle)
+cdedit captions on --position middle --size 1.2 --words 2 --upper    # "auto" puts an option back
+cdedit captions list                        # every caption with its id
+cdedit captions fix "open bot"="OpenBot"    # a word heard wrong: right wherever it's said, now and after a recut
+cdedit captions set 1:23.4 --text "…"       # one caption, by id or by a moment it's on screen
+cdedit captions add 2:10 --text "(laughs)" --dur 1.5
+cdedit captions split 1:23.4 | merge 1:23.4 | hide 1:23.4 | reset 1:23.4
+cdedit captions srt                         # a subtitle file in Exports/
+cdedit captions off                         # keeps the changes for when they're on again
 ```
 
 They come from the transcript through the cut, so they follow every edit; nothing to place or re-render. They
-stay off while a graphic, title or lower third is up. If a group reads wrong, the transcript word is wrong: fix
-the word in `Edit/transcripts/<src>.json`, not the captions.
+stay off while a graphic, title or lower third is up. Changed captions stay on their words when the cut changes.
+
+**Proofread them whenever they're on**: read `cdedit captions list` once, after the cut is final, for names, products,
+numbers and terms, and check the spelling against the script, the brief and the files in the project. Use `fix` for a
+misheard word (not the transcript, and not `set` on each one); `set` for a one-off. Several changes: `cdedit batch`
+takes `{"op":"captions","action":"fix","words":{"heard":"Right"}}` and the same actions as above. Leave the captions the
+person changed by hand alone. Then look at two or three with `cdedit frame --t S`.
+
+### Vertical shorts
+
+A project in a `Shorts/` folder is a **short**: a 1080x1920 cut of a wide video that uses that video's recordings.
+When you edit one, the frame is vertical and shows about a third of the recording's width:
+
+- No graphics, titles or speaker circle: they are drawn for 1920x1080 and `cdedit check` refuses them. Say so in the
+  summary if they're asked for. Captions carry the words: keep them on, and proofread them.
+- B-roll and images are cropped to their middle. Only place one whose subject is there; look with `cdedit frame --t S`.
+- `cdedit shorts frame --x 0.4` moves the frame across the recording (0 left, 1 right; `--clip ID` for one clip, `auto`
+  follows the face again). Zooms go straight in from there.
+- Cut with `cdedit clip`. Never `init` or `cut apply` here, and never write to the video two folders up.
+
+In a normal video, when asked for shorts:
+
+```sh
+cdedit shorts propose --file moments.json   # [{ "from", "to", "title", "reason" }] for the person to pick from
+cdedit shorts add --from 0:42 --to 1:18 --title "…"   # makes one; only when they ask you to make it
+cdedit shorts list
+```
+
+Times are on the finished video's clock (`cdedit script`). Asked to find moments, only propose.
 
 ## 6. broll
 
@@ -347,6 +383,45 @@ cdedit place s1 --say "here's their pricing page" --dur 5 --style pip --pip-pos 
 - **Do not change** `grade.*`, `audio.*`, or `sources.*.correct.*` on your own — even for `raw`-style briefs. `cdedit frame --t <s>` renders the real output frame so you can verify framing and graphics.
 - Only change a house-style setting when the brief **explicitly** asks for a different look, exposure/white-balance fix, or mic/loudness preset. `cdedit set` refuses style changes unless you pass `--override --reason "<why>"` (which records the deviation in `edit.json` and surfaces it in the app and `cdedit check`).
 - Check compliance at any time with `cdedit style` (or revert with `cdedit style reset`).
+
+### Music and sound effects
+
+Follow the brief's `Music:` and `Sound effects:` lines. When it doesn't have them: effects on and music off for
+standard, both on for full, both off for raw. Do this after the cut and the graphics are final. The voice carries
+the video: **if someone would notice the sound itself, it's too much.**
+
+**Effects** belong to motion the viewer sees: a card that lands, a number that stops, a full-screen change.
+```bash
+cdedit sound auto                 # every graphic, from the beats its template declares; or: sound auto g1 g4
+cdedit sound show                 # what's there
+cdedit sound list "whoosh" --kind sfx
+cdedit sound add pop-soft --on g3 --offset 0.8      # attached: moves with the graphic, and goes with it
+cdedit sound set s4 --gain -18 ; cdedit sound remove s5
+```
+Start with `auto`, then take out what isn't needed. A custom graphic has no declared beats: add one or two by hand,
+on the frame where something lands (look at its `sheet.jpg`), or declare `cues` in its meta like the templates do.
+- About one effect per graphic, two or three on a long one with steps. Never on a zoom, a plain cut, or on every
+  bullet and word. Vary them: not the same whoosh five times in a row.
+- Attach them (`--on`), so a recut can't leave a pop behind. `--gain` is dB against the voice: -12 to -20.
+
+**Music** sets a mood under talking; it isn't the show.
+```bash
+cdedit sound list --kind music               # mood, bpm, length
+cdedit sound add calm-drift --at out@0       # loops, fades, runs to the end, and dips while someone speaks
+cdedit sound preview --at 40 --dur 30        # how far under the voice it is: numbers and a picture (open it)
+```
+- One bed for a whole video, two at most, changing at a chapter. Pick it for the subject: calm or warm for a story,
+  a light pulse for a walkthrough, tense only when the story is. Leave a serious or emotional passage without any.
+- While someone speaks it sits 18-24 dB under the voice (the defaults do that). Keep ducking on. `preview` warns
+  when it's too loud.
+
+**Something the library doesn't have:** compose it. `cdedit sound new <name> [--kind music]` writes a recipe (a small
+`.mjs` over a synth: `cdedit sound api`), `cdedit sound make Edit/sounds/<name>.mjs` renders it and draws a picture
+of it to check; `--save` keeps it for other videos. Only when the brief wants a particular sound.
+**A file:** `cdedit sound import <file> --source <url> --license "<terms>"`. Never download music or use a song
+whose license you don't know; files the person put in the project are fine.
+
+Leave sounds marked `user` alone. In `batch`: `{"op":"sound","action":"add","sound":"pop-soft","on":"g1","offset":0.4}`.
 
 ## 9. review
 

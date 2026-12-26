@@ -49,7 +49,8 @@ function extractAudioPlanes(ad) {
   return planes;
 }
 
-export function createPlayer(canvas, { onFrame, onDiag } = {}) {
+/** `sounds` ({ start, stop }) plays the music and effects: on this clock and output, started and stopped with the voice. */
+export function createPlayer(canvas, { onFrame, onDiag, sounds = null } = {}) {
   const ctx2d = canvas.getContext('2d', { alpha: false });
   let canvasW = 960, canvasH = 540;
   canvas.width = canvasW;
@@ -529,6 +530,7 @@ export function createPlayer(canvas, { onFrame, onDiag } = {}) {
   function stopScheduledAudio(immediate = false) {
     audioGeneration++;
     scheduledThroughT = -1;
+    sounds?.stop(immediate ? 0 : STOP_FADE_S + 0.002);
     if (!ac || !playGain) {
       scheduled.clear();
       return;
@@ -657,6 +659,7 @@ export function createPlayer(canvas, { onFrame, onDiag } = {}) {
       playGain.gain.setValueAtTime(0, cNow);
       playGain.gain.linearRampToValueAtTime(1, cNow + PLAY_FADE_S);
       scheduleAudio();
+      sounds?.start({ ctx, out: playGain, T: anchorT, ctxT: anchorCtxT, rate });
     }
   }
 

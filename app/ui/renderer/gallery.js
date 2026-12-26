@@ -147,3 +147,11 @@ try{
   const featured=items.find(t=>t.id==='growth-curve')||items[0];
   choose(featured,false);prepare();
 }catch(e){grid.textContent=String(e)}
+// The designs are drawn in the video's brand: when that changed while this window was behind, show them again.
+let brand;
+async function sameBrand(){
+  const r=await invoke('edit_state',{id}).catch(()=>null), now=r?.state?.edit?.brand||'';
+  if(brand!==undefined&&brand!==now) location.reload();
+  brand=now;
+}
+sameBrand(); addEventListener('focus',sameBrand);

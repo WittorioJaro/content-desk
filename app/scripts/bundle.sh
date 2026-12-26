@@ -34,7 +34,7 @@ resources="$app/Contents/Resources"
 mkdir -p "$resources/editor" "$resources/app/ui" "$resources/agents" "$resources/recorder"
 rsync -a --exclude=.DS_Store --exclude=__pycache__ --exclude=.bin ../editor/{bin,kit,lib,native,scenes,node_modules,package.json} "$resources/editor/"
 rsync -a ui/shared "$resources/app/ui/"
-rsync -a ../agents/content-desk-edit "$resources/agents/"
+rsync -a ../agents/content-desk-edit ../agents/content-desk-brand "$resources/agents/"
 rsync -a --exclude=xcuserdata --exclude=.DS_Store ../recorder/{iOS,Shared,TetherCam.xcodeproj} "$resources/recorder/"
 node "$resources/editor/bin/cdedit.mjs" help >/dev/null
 (cd "$resources/editor" && node -e 'require("@napi-rs/canvas").createCanvas(2,2)')

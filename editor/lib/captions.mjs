@@ -1,5 +1,5 @@
 // The export's caption layer: the cues from app/ui/shared/captions.mjs drawn with Skia into a transparent video
-// of just the caption band (CAPTION_BAND, full width), which render.mjs overlays on every chunk. Rendered once per
+// of just the band they can draw in (captionBand, full width), which render.mjs overlays on every chunk. Rendered once per
 // export range and cached by what it shows, so re-exports and single frames are cheap.
 import fs from 'node:fs';
 import path from 'node:path';
@@ -9,7 +9,8 @@ import { createCanvas } from '@napi-rs/canvas';
 import { FFMPEG, readJSON } from './util.mjs';
 import { requireBrandKit, loadSettings } from './config.mjs';
 import { ensureFonts } from './scene/runtime.mjs';
-import { captionSettings, captionCues, captionKey, drawCaptions, CAPTION_BAND } from '../../app/ui/shared/captions.mjs';
+import { captionSettings, captionCues, captionKey, captionBand, captionFrame, drawCaptions, CAPTION_BAND } from '../../app/ui/shared/captions.mjs';
+import { DEFAULT_THEME } from '../../app/ui/shared/theme.mjs';
 
 // The cache key includes the drawing code itself, so a change to how captions look re-renders them.
 const CODE = crypto.createHash('sha1').update(fs.readFileSync(new URL('../../app/ui/shared/captions.mjs', import.meta.url))).digest('hex');
@@ -30,25 +31,25 @@ export function cuesFor(P, edit, lay) {
   return captionSettings(edit) ? captionCues(edit, loadWords(P, edit), { lay }) : [];
 }
 
-/** Where the band sits in a W x H frame (device px). */
-export function bandGeometry(W, H) {
-  const s = W / 1920;
-  return { y: even(CAPTION_BAND.y * s), h: even(CAPTION_BAND.h * s), scale: s };
+/** Where a band ({ y, h }, logical px) sits in a W x H frame (device px). */
+export function bandGeometry(W, H, band = CAPTION_BAND) {
+  const s = W / captionFrame({ width: W, height: H }).w, y = even(band.y * s);
+  return { y, h: Math.min(even(band.h * s), Math.floor((H - y) / 2) * 2), scale: s };
 }
 
 /**
  * Renders output frames [F0, F1) of the caption band to a QuickTime RLE file (alpha). Returns
  * { file, F0, y, h } (y: where it goes on the frame), or null when no cue falls in the range.
  */
-export async function captionTrack({ cues, style, W, H, fps, fpsR, F0, F1, dir, onFrame }) {
+export async function captionTrack({ cues, settings, theme = DEFAULT_THEME, kit, W, H, fps, fpsR, F0, F1, dir, onFrame }) {
   const T0 = F0 / fps, T1 = F1 / fps;
   if (!cues.some((c) => c.end > T0 && c.start < T1)) return null;
-  const g = bandGeometry(W, H);
-  const key = crypto.createHash('sha1').update(JSON.stringify([CODE, cues.filter((c) => c.end > T0 && c.start < T1), style, W, H, fpsR, F0, F1])).digest('hex').slice(0, 16);
+  const frame = captionFrame({ width: W, height: H }), band = captionBand(cues, { settings, frame }), g = bandGeometry(W, H, band);
+  const key = crypto.createHash('sha1').update(JSON.stringify([CODE, cues.filter((c) => c.end > T0 && c.start < T1), settings, theme, W, H, fpsR, F0, F1])).digest('hex').slice(0, 16);
   fs.mkdirSync(dir, { recursive: true });
   const file = path.join(dir, `captions-${key}.mov`);
   if (fs.existsSync(file)) return { file, F0, y: g.y, h: g.h };
-  ensureFonts(requireBrandKit(loadSettings())); // the brand's Rubik, registered with Skia
+  ensureFonts(kit || requireBrandKit(loadSettings())); // the faces of the video's brand, registered with Skia
   const tmp = file.replace(/\.mov$/, `.${process.pid}.tmp.mov`);
   const p = spawn(FFMPEG(), ['-hide_banner', '-v', 'error', '-y', '-f', 'rawvideo', '-pix_fmt', 'rgba', '-s', `${W}x${g.h}`, '-framerate', fpsR, '-i', '-',
     // QuickTime RLE (lossless, alpha): it stores only the lines that changed from the frame before, so held and
@@ -72,7 +73,7 @@ export async function captionTrack({ cues, style, W, H, fps, fpsR, F0, F1, dir, 
       if (k === '') { last = blank; lastKey = ''; }
       else if (k === null || k !== lastKey) {
         ctx.clearRect(0, 0, W, g.h);
-        drawCaptions(ctx, T, cues, { style, scale: g.scale, top: CAPTION_BAND.y });
+        drawCaptions(ctx, T, cues, { settings, theme, frame, scale: g.scale, top: g.y / g.scale });
         last = Buffer.from(canvas.data());
         lastKey = k;
       }

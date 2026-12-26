@@ -1,6 +1,7 @@
 // Build a system (full frame): a hub pops in, satellites pop in around it, links draw, pulses flow.
 // props: { hub: "server", satellites: ["laptop", "phone", "film", "house"], label?: "my *server*", beats?: [seconds when each satellite appears] }
 export const meta = { duration: 6, layer: 'full', label: 'system' };
+export const cues = [{ kind: 'in', at: '.1' }, { kind: 'pop', at: 'or(beats(i),.46+i*.24)+.4', each: 'satellites' }];
 
 export default function render(ctx, t, api, p) {
   api.background(ctx, t);

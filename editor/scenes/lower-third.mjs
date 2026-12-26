@@ -1,6 +1,7 @@
 // Lower third: a name, a tool or a place, 1-3 words, on a small glass pill with one orange dot.
 // props: { text: "Supabase", mono: false, icon?: "database", side: "left" | "right" }
 export const meta = { duration: 4, layer: 'over', label: 'lower third' };
+export const cues = [{ kind: 'in', at: '.12' }];
 export const fields = [
   { key: 'text', type: 'text', label: 'Text' },
   { key: 'font', type: 'select', label: 'Font', options: [['rubik', 'Rubik'], ['rubik-italic', 'Rubik Italic'], ['mono', 'Fira Mono']] },

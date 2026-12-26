@@ -16,7 +16,9 @@
 //     zooms:    [ { id: "z1", at: { src, t }, dur: 2.5, to: 1.15, focus: [0.5, 0.42], style: "push" | "punch" } ],
 //     grade:    { look: "warm-cinema", strength: 0.5 },
 //     audio:    { preset: "dji-mic-2", lufs: -14, truePeak: -1 },
-//     captions?: { style: "pop" | "karaoke" },   (burned-in captions from the transcript; absent = off)
+//     reframe?: { x }, short?: { from, to },         (a vertical short: frame.mjs, shorts.mjs; clips may have reframe too)
+//     sounds?:  [ … ],   (background music and sound effects: see sounds.mjs; absent = none)
+//     captions?: { style, on?, position?, size?, …, cues?, fix? },   (burned-in captions; absent = off: caption-rules.mjs)
 //     notes?:   "what the agent did and why"
 //   }
 //
@@ -30,9 +32,13 @@
 // { in, out, inDur, outDur } (entrance/exit picked from ANIMS), `user: true` (made in the editor: may overlap
 // other elements on the "over" layer). `renderKey` is what the preview on disk was made from (needsRender).
 // Export-size masters are made at export: `previewOnly: true` means only the preview is current, and
-// `masterRenderKey` is what the master in `file` was made from (needsMasterRender).
+// `masterRenderKey` is what the master in `file` was made from (needsMasterRender). `brandKey` / `masterBrandKey`: the
+// brand each was drawn in (absent: the house look). `edit.brand` is the video's brand, an id from the Brand page.
 
 import { defaultStyleFields, inspectHouseStyle } from './house-style.mjs';
+import { moveSound, setSoundDuration, dropSounds, checkSounds } from './sounds.mjs';
+import { captionErrors } from './caption-rules.mjs';
+import { frameErrors, windowFocus } from './frame.mjs';
 
 export const VERSION = 1;
 export const KINDS = ['graphic', 'title', 'lower-third', 'broll', 'screen', 'image'];
@@ -51,23 +57,29 @@ export function overlaySpeed(o) {
 /** Entrance/exit styles for an element (`anim.in` / `anim.out`); "default" is the scene's own. */
 export const ANIMS = ['default', 'none', 'fade', 'rise', 'pop', 'slide', 'wipe'];
 /** Burned-in caption styles (`edit.captions.style`); see captions.mjs. */
-export const CAPTION_STYLES = ['pop', 'karaoke'];
+export { CAPTION_STYLES } from './caption-rules.mjs';
 
 /** What a scene overlay's render is made from: re-render when it changes. */
 export function renderKey(o) {
   return JSON.stringify([r3(o.dur), o.props || null, o.transform || null, o.anim || null]);
 }
-/** A scene overlay whose preview on disk is missing or out of date (length, props, position or animation). */
-export function needsRender(o) {
+/**
+ * A scene overlay whose preview on disk is missing or out of date (length, props, position or animation, or drawn in
+ * another brand). `brandKey` is the key of the project's brand ('' is the house look, which old renders were made in);
+ * left out, the brand isn't looked at.
+ */
+export function needsRender(o, brandKey) {
   if (!o.scene) return false;
   if (!(o.preview || o.file) || o.rendered == null) return true;
+  if (typeof brandKey === 'string' && (o.brandKey || '') !== brandKey) return true;
   if (o.renderKey != null) return o.renderKey !== renderKey(o);
   return Math.abs(o.rendered - o.dur) > 0.02 || !!(o.props || o.transform || o.anim);
 }
 /** A scene overlay without a current export-size master. Only the final export needs one: `cdedit render` makes it. */
-export function needsMasterRender(o) {
+export function needsMasterRender(o, brandKey) {
   if (!o?.scene) return false;
   if (o.previewOnly === true || !o.file || /(?:^|\/)preview\.(?:mp4|mov)$/.test(o.file)) return true;
+  if (typeof brandKey === 'string' && (o.masterBrandKey || '') !== brandKey) return true;
   return o.masterRenderKey != null ? o.masterRenderKey !== renderKey(o) : needsRender(o);
 }
 const EPS = 0.04; // ~one frame
@@ -190,7 +202,7 @@ export function framingAt(edit, lay, zooms, T) {
   const z = zooms.find((k) => T >= k.start && T < k.end);
   const scale = (clip?.zoom || 1) * (z ? zoomAt(z, T) : 1);
   const focus = z?.focus || clip?.focus || faceFocus(edit, clip?.src);
-  return { scale, focus };
+  return { scale, focus: windowFocus(edit, focus) };
 }
 
 /** Default zoom focus for a source: its speaker's face, else a bit above the middle. */
@@ -263,7 +275,7 @@ const bump = (edit) => { edit.rev = (edit.rev || 0) + 1; return edit; };
 export function moveItem(edit, id, T) {
   const lay = layout(edit);
   const it = (edit.overlays || []).find((o) => o.id === id) || (edit.zooms || []).find((z) => z.id === id);
-  if (!it) return false;
+  if (!it) return moveSound(edit, id, T);
   const s = outToSrc(lay, Math.max(0, T));
   if (!s) return false;
   it.at = { src: s.src, t: s.t };
@@ -274,7 +286,7 @@ export function moveItem(edit, id, T) {
 /** Sets an overlay's (or zoom's) length in output seconds, within what its file allows (accounting for speed). */
 export function setDuration(edit, id, dur, { maxDur } = {}) {
   const it = (edit.overlays || []).find((o) => o.id === id) || (edit.zooms || []).find((z) => z.id === id);
-  if (!it) return false;
+  if (!it) return setSoundDuration(edit, id, dur);
   let d = Math.max(0.3, it.minDur || 0, dur);
   const sp = overlaySpeed(it);
   if (maxDur != null) d = Math.min(d, Math.max(0.3, (maxDur - (it.trim || 0)) / sp));
@@ -283,11 +295,13 @@ export function setDuration(edit, id, dur, { maxDur } = {}) {
   return true;
 }
 
+/** Removes an overlay, zoom or sound. The effects attached to a graphic go with it. */
 export function removeItem(edit, id) {
   const n = (edit.overlays || []).length + (edit.zooms || []).length;
   edit.overlays = (edit.overlays || []).filter((o) => o.id !== id);
   edit.zooms = (edit.zooms || []).filter((z) => z.id !== id);
-  if ((edit.overlays.length + edit.zooms.length) === n) return false;
+  const sounds = dropSounds(edit, id);
+  if ((edit.overlays.length + edit.zooms.length) === n && !sounds) return false;
   bump(edit);
   return true;
 }
@@ -306,7 +320,7 @@ export function trimClip(edit, id, { in: a, out: b } = {}) {
 
 /** A new clip id not used by anything else. */
 function freshClipId(edit) {
-  const used = new Set([...(edit.clips || []), ...(edit.overlays || []), ...(edit.zooms || [])].map((x) => x.id));
+  const used = new Set([...(edit.clips || []), ...(edit.overlays || []), ...(edit.zooms || []), ...(edit.sounds || [])].map((x) => x.id));
   let n = (edit.clips || []).length + 1;
   while (used.has(`c${n}`)) n++;
   return `c${n}`;
@@ -715,7 +729,7 @@ export function check(edit, { files } = {}) {
   const ids = new Set();
   const uniq = (id, what) => {
     if (typeof id !== 'string' || !id) E(`every ${what} needs a string id`);
-    else if (ids.has(id)) E(`duplicate id "${id}": ids must be unique across clips, overlays and zooms`);
+    else if (ids.has(id)) E(`duplicate id "${id}": ids must be unique across clips, overlays, zooms and sounds`);
     ids.add(id);
   };
   const sources = edit.sources || {};
@@ -725,7 +739,9 @@ export function check(edit, { files } = {}) {
     if (!(s.duration > 0)) E(`source ${k} has no duration`);
   }
   if (!(edit.clips || []).length) E('no clips: the A-roll is empty (run `cdedit cut apply`)');
-  if (edit.captions != null && !CAPTION_STYLES.includes(edit.captions?.style)) E(`captions.style must be one of ${CAPTION_STYLES.join(', ')} (cdedit captions on --style …)`);
+  if (edit.brand != null && !(typeof edit.brand === 'string' && /^[a-z0-9][a-z0-9-]{0,47}$/.test(edit.brand))) E('brand must be the id of a brand (cdedit brand list)');
+  for (const m of captionErrors(edit)) E(m);
+  for (const m of frameErrors(edit)) E(m);
   for (const c of edit.clips || []) {
     uniq(c.id, 'clip');
     const s = sources[c.src];
@@ -847,6 +863,7 @@ export function check(edit, { files } = {}) {
       }
     }
   }
+  checkSounds(edit, { E, W, uniq, atOk, files, lay, ovs });
   const style = inspectHouseStyle(edit);
   for (const err of style.invalid) E(`style: ${err}`);
   for (const d of style.unrecorded) {

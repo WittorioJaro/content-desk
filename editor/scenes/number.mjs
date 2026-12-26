@@ -2,6 +2,7 @@
 // next to a short orange one (this), landing when the number lands.
 // props: { value: 9, prefix?: "", unit?: "€/mo", decimals?: 0, from?: 0, compare?: 0.18 (this / alternative, 0..1), invert?: false }
 export const meta = { duration: 5, layer: 'full', label: 'number' };
+export const cues = [{ kind: 'count', at: '.2', len: '1.35' }, { kind: 'land', at: '1.6' }];
 export const fields = [
   { key: 'value', type: 'number', label: 'Number' },
   { key: 'prefix', type: 'text', label: 'Before' },

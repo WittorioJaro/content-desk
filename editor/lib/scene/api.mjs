@@ -15,13 +15,18 @@
 // 'select' | 'bool', label, options?, min?, max?, step? }].
 
 export const W = 1920, H = 1080;
-export const C = {
+// A scene that imports C / cream / orange from this file instead of using its `api` gets its brand's: the loader
+// (runtime.mjs) points such an import at this module with the brand's colors in the URL.
+const own = /[?&]colors=([^&#]+)/.exec(import.meta.url);
+const OWN = own ? JSON.parse(decodeURIComponent(own[1])) : null;
+const rgb = (hex) => { const n = parseInt(hex.slice(1), 16); return [n >> 16, (n >> 8) & 255, n & 255]; };
+export const C = OWN || {
   ink: '#0b0a09', ink900: '#0f0f0f', ink850: '#121110', ink800: '#171717',
   cream: '#efe9e1', orange: '#ff7a3c', orangeHi: '#ff9a5c', orangeLo: '#ea580c', ok: '#6fcf97', online: '#4ade80', err: '#ff6b5e',
 };
-export const cream = (a) => `rgba(239,233,225,${a})`;
-export const orange = (a) => `rgba(255,122,60,${a})`;
-export const ink = (a) => `rgba(11,10,9,${a})`;
+export const cream = OWN ? (a) => `rgba(${rgb(C.cream).join(',')},${a})` : (a) => `rgba(239,233,225,${a})`;
+export const orange = OWN ? (a) => `rgba(${rgb(C.orange).join(',')},${a})` : (a) => `rgba(255,122,60,${a})`;
+export const ink = OWN ? (a) => `rgba(${rgb(C.ink).join(',')},${a})` : (a) => `rgba(11,10,9,${a})`;
 
 /** Named colors a person can pick for text in the editor. */
 export const COLORS = { cream: C.cream, orange: C.orange, white: '#ffffff', ink: C.ink };
@@ -68,27 +73,101 @@ export function font(size, { weight = 700, italic = false, mono = false } = {}) 
   return italic ? `${size}px "Rubik Italic ${nearest(ITALICS, weight)}"` : `${size}px "Rubik ${nearest(WEIGHTS, weight)}"`;
 }
 
+// ---- a brand's own values ---------------------------------------------------------------------------------
+// `theme` is what app/ui/shared/theme.mjs reads from a brand's tokens, plus `faces`: [{ role, weight, italic, name }],
+// the fonts registered for it. The house look never goes through here. (No imports: the window loads this file as a blob.)
+
+const HOUSE = {
+  C, cream, orange, ink, COLORS, textStyle, font, Ease, anim,
+  look: { tile: '27,30,33', nodeTop: '32,30,28', nodeBottom: '15,15,15', hi: '255,154,92', corner: 1, surface: 'glass', glow: 1, track: (v) => v, cased: (s) => s, on: false },
+};
+
+/** How each feel moves: [arriving, travelling, popping]. "stepped" moves in a few hard cuts. */
+const FEEL = {
+  smooth: () => [Ease.settle, Ease.travel, Ease.outBack],
+  snappy: () => [bezier(0.1, 1, 0.1, 1), bezier(0.9, 0, 0.1, 1), Ease.outBack],
+  calm: () => [bezier(0.3, 0.7, 0.3, 1), bezier(0.45, 0, 0.55, 1), Ease.outCubic],
+  bouncy: () => [bezier(0.3, 1.45, 0.5, 1), Ease.travel, (t) => Ease.outBack(t, 2.6)],
+  stepped: () => { const steps = (t) => (t >= 1 ? 1 : Math.floor(t * 5) / 5); return [steps, steps, steps]; },
+};
+
+/** A scene's own tracking, moved by how the brand's face differs from Rubik: never so tight that letters touch. */
+const tracked = (v, brand) => Math.max(v + brand + 0.035, brand < 0 ? brand * 1.4 : brand);
+
+const brands = new WeakMap();
+function branded(theme, duration) {
+  if (!brands.has(theme)) brands.set(theme, brandValues(theme));
+  const v = brands.get(theme), speed = theme.style?.motion?.speed || 1;
+  // A slower brand takes longer over a move, but never past the end of the scene.
+  const anim = (t, a, b, e = v.Ease.settle) => {
+    let end = a + (b - a) / speed;
+    if (end > b) end = Math.max(b, Math.min(end, duration - 0.3));
+    return e(clamp((t - a) / Math.max(1e-6, end - a)));
+  };
+  return { ...v, anim };
+}
+function brandValues(theme) {
+  const c = theme.colors, style = theme.style || {}, faces = theme.faces || [];
+  const over = (hex) => { const v = rgb(hex).join(','); return (a) => `rgba(${v},${a})`; };
+  const blend = (a, b, k) => rgb(a).map((v, i) => Math.round(v + (rgb(b)[i] - v) * k)).join(',');
+  const colors = { cream: c.cream, orange: c.orange, white: '#ffffff', ink: c.ink };
+  const [settle, travel, outBack] = (FEEL[style.motion?.feel] || FEEL.smooth)();
+  const pick = (role, weight, italic) => {
+    const all = faces.filter((f) => f.role === role), list = all.filter((f) => !!f.italic === !!italic), from = list.length ? list : all;
+    return from.length ? from.reduce((a, b) => (Math.abs(b.weight - weight) < Math.abs(a.weight - weight) ? b : a)).name : null;
+  };
+  const cased = style.case === 'upper' ? (s) => s.toLocaleUpperCase() : style.case === 'lower' ? (s) => s.toLocaleLowerCase() : (s) => s;
+  return {
+    C: c, cream: over(c.cream), orange: over(c.orange), ink: over(c.ink), COLORS: colors,
+    textStyle: (p, d = {}) => ({ mono: (p.font ?? d.font) === 'mono', italic: (p.font ?? d.font) === 'rubik-italic', weight: Number(p.weight ?? d.weight ?? 700), color: colors[p.color ?? d.color] || p.color || c.cream }),
+    /** Big text in the display face, small text in the body face, data in the mono one. */
+    font: (size, { weight = 700, italic = false, mono = false } = {}) => {
+      const role = mono ? 'mono' : size < 34 ? 'body' : 'display';
+      const name = pick(role, role === 'display' && weight >= 600 && style.weight ? style.weight : weight, italic);
+      return name ? `${size}px "${name}"` : font(size, { weight, italic, mono });
+    },
+    Ease: { ...Ease, settle, travel, outBack },
+    look: {
+      tile: blend(c.ink, c.cream, 0.085), nodeTop: blend(c.ink, c.cream, 0.1), nodeBottom: blend(c.ink, c.cream, 0.03), hi: rgb(c.orangeHi).join(','),
+      corner: (style.corner ?? 24) / 24, surface: style.surface || 'glass', glow: style.glow ?? 1, track: (v) => tracked(v, style.tracking ?? -0.035), cased, on: true,
+    },
+  };
+}
+
 // ---- api handed to scenes ---------------------------------------------------------------------------------
 
 /**
  * The api handed to scenes. `loadImage` loads
  * an image for drawing (Skia in Node, an ImageBitmap in the app).
  */
-export function makeApiCore({ loadImage, duration, fps, scale, face = null, pipRect = null }) {
+export function makeApiCore({ loadImage, duration, fps, scale, face = null, pipRect = null, theme = null, background = null }) {
+  // In a brand, these names mean that brand's; without one, the house look above.
+  const { C, cream, orange, ink, COLORS, textStyle, font, Ease, anim, look } = theme ? branded(theme, duration) : HOUSE;
 
   const rr = (ctx, x, y, w, h, r) => { ctx.beginPath(); ctx.roundRect(x, y, w, h, r); };
   const line = (ctx, x1, y1, x2, y2) => { ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke(); };
+
+  /** A bar's ends: round, unless the brand is square. */
+  const pill = (w, h) => (Math.min(w, h) / 2) * Math.min(1, look.corner * 3);
+  /** A brand's solid tiles: flat, outlined, or with a hard offset shadow. */
+  const surface = (ctx, x, y, w, h, r, focus = 0) => {
+    const edge = focus > 0.5 ? C.orange : C.cream;
+    if (look.surface === 'hard') { rr(ctx, x + 10, y + 10, w, h, r); ctx.fillStyle = focus > 0 ? C.orange : cream(0.9); ctx.fill(); }
+    rr(ctx, x, y, w, h, r); ctx.fillStyle = look.surface === 'flat' ? `rgb(${look.tile})` : C.ink; ctx.fill();
+    if (look.surface !== 'flat') { ctx.lineWidth = 3; ctx.strokeStyle = edge; ctx.stroke(); }
+    else if (focus > 0) { ctx.lineWidth = 3; ctx.strokeStyle = orange(focus); ctx.stroke(); }
+  };
 
   const parseEm = (str) => String(str).split(/(\*[^*]+\*)/).filter(Boolean).map((p) => (p.startsWith('*') && p.endsWith('*') ? { s: p.slice(1, -1), em: true } : { s: p, em: false }));
 
   const measureAt = (ctx, str, opts = {}) => {
     const size = opts.size || 64;
     ctx.save();
-    ctx.letterSpacing = `${(opts.mono ? 0.02 : opts.tracking ?? -0.035) * size}px`;
+    ctx.letterSpacing = `${(opts.mono ? 0.02 : look.track(opts.tracking ?? -0.035)) * size}px`;
     let total = 0;
     for (const p of parseEm(str)) {
       ctx.font = p.em ? font(size, { weight: 600, italic: true }) : font(size, { weight: opts.weight || 700, mono: opts.mono, italic: opts.italic });
-      total += ctx.measureText(p.s).width;
+      total += ctx.measureText(opts.mono ? p.s : look.cased(p.s)).width;
     }
     ctx.restore();
     return total;
@@ -135,7 +214,7 @@ export function makeApiCore({ loadImage, duration, fps, scale, face = null, pipR
   };
 
   const api = {
-    W, H, C, COLORS, textStyle, cream, orange, ink, clamp, lerp, Ease, anim, font, duration, fps, scale, rr, line,
+    W, H, C, COLORS, textStyle, cream, orange, ink, clamp, lerp, Ease, anim, font, duration, fps, scale, rr, line, theme,
     face, pipRect,
     /** Speaker's face bounding box in logical 1920x1080 px (expanded slightly for head & hair), or null. */
     faceBox() {
@@ -160,13 +239,14 @@ export function makeApiCore({ loadImage, duration, fps, scale, face = null, pipR
     fitSize, wrapText,
 
     /** 1 while the scene is on, easing to 0 over the last `d` seconds (the exit). Multiply alphas by it. */
-    out: (t, d = 0.6) => 1 - anim(t, duration - d, duration, Ease.inOutCubic),
+    out: (t, d = 0.6) => 1 - Ease.inOutCubic(clamp((t - (duration - d)) / Math.max(1e-6, duration - (duration - d)))),
     /** Entrance: rise in over 1 s from `start` (returns { k, dy }) */
     rise: (t, start, { dist = 60, dur = 1 } = {}) => { const k = anim(t, start, start + dur); return { k, dy: (1 - k) * dist, alpha: clamp(k * 1.4) }; },
 
     /** The brand background: ink, warm top-right glow, vignette, the drifting node network. `full` scenes only. */
     background(ctx, t, { opacity = 1, seed = 7, glow = 0.22 } = {}) {
       ctx.setTransform(scale, 0, 0, scale, 0, 0);
+      if (background) { background(ctx, t, { opacity }); ctx.setTransform(scale, 0, 0, scale, 0, 0); return; }
       const wash = ctx.createRadialGradient(1350 + Math.sin(t*0.4+seed)*100, -190, 0, 1320, -180, 1450);
       wash.addColorStop(0, '#39332d'); wash.addColorStop(0.7, '#171a1c'); wash.addColorStop(1, '#101214');
       ctx.fillStyle = wash; ctx.fillRect(-2, -2, W + 4, H + 4);
@@ -203,13 +283,14 @@ export function makeApiCore({ loadImage, duration, fps, scale, face = null, pipR
       ctx.save();
       ctx.globalAlpha *= alpha;
       ctx.textBaseline = baseline;
-      ctx.letterSpacing = `${(mono ? 0.02 : tracking) * sz}px`;
+      ctx.letterSpacing = `${(mono ? 0.02 : look.track(tracking)) * sz}px`;
       const fontOf = (em) => (em ? font(sz, { weight: 600, italic: true }) : font(sz, { weight, mono, italic }));
       let maxDrawn = 0;
       const lh = sz * lineHeight;
       const yOffset = lines.length > 1 ? -((lines.length - 1) * lh) / 2 : 0;
       lines.forEach((ln, li) => {
         const parts = parseEm(ln);
+        if (!mono) for (const p of parts) p.s = look.cased(p.s);
         let total = 0;
         for (const p of parts) { ctx.font = fontOf(p.em); total += ctx.measureText(p.s).width; }
         maxDrawn = Math.max(maxDrawn, total);
@@ -235,10 +316,12 @@ export function makeApiCore({ loadImage, duration, fps, scale, face = null, pipR
       if (alpha <= 0) return;
       ctx.save();
       ctx.globalAlpha *= alpha;
-      if (focus > 0) { ctx.shadowColor = orange(0.28 * focus); ctx.shadowBlur = 18; rr(ctx, x, y, w, h, radius); ctx.fillStyle = `rgba(27,30,33,${fill})`; ctx.fill(); }
+      radius *= look.corner;
+      if (look.surface !== 'glass') { surface(ctx, x, y, w, h, radius, focus); ctx.restore(); return; }
+      if (focus > 0) { ctx.shadowColor = orange(0.28 * focus * look.glow); ctx.shadowBlur = 18; rr(ctx, x, y, w, h, radius); ctx.fillStyle = `rgba(${look.tile},${fill})`; ctx.fill(); }
       ctx.shadowColor = 'rgba(0,0,0,.5)'; ctx.shadowBlur = 20; ctx.shadowOffsetY = 8;
       rr(ctx, x, y, w, h, radius);
-      ctx.fillStyle = `rgba(27,30,33,${fill})`; ctx.fill();
+      ctx.fillStyle = `rgba(${look.tile},${fill})`; ctx.fill();
       ctx.shadowColor = 'transparent';
       const g = ctx.createLinearGradient(x, y, x + w, y + h);
       g.addColorStop(0, 'rgba(255,255,255,.04)'); g.addColorStop(1, 'rgba(255,255,255,.01)');
@@ -255,20 +338,24 @@ export function makeApiCore({ loadImage, duration, fps, scale, face = null, pipR
       ctx.translate(x, y); const s = lerp(0.6, 1, k); ctx.scale(s, s);
       if (focus > 0) {
         const g = ctx.createRadialGradient(0, 0, r * 0.6, 0, 0, r * 2.6);
-        g.addColorStop(0, orange(0.28 * focus)); g.addColorStop(1, orange(0));
+        g.addColorStop(0, orange(0.28 * focus * look.glow)); g.addColorStop(1, orange(0));
         ctx.fillStyle = g; ctx.beginPath(); ctx.arc(0, 0, r * 2.6, 0, Math.PI * 2); ctx.fill();
       }
       ctx.shadowColor = 'rgba(0,0,0,.5)'; ctx.shadowBlur = 40; ctx.shadowOffsetY = 14;
-      rr(ctx, -r, -r, r * 2, r * 2, r * 0.42);
+      const corner = Math.min(r, r * 0.42 * look.corner);
+      if (look.surface !== 'glass') { ctx.shadowColor = 'transparent'; surface(ctx, -r, -r, r * 2, r * 2, corner, focus); }
+      else {
+      rr(ctx, -r, -r, r * 2, r * 2, corner);
       const fill = ctx.createLinearGradient(-r, -r, r, r);
-      fill.addColorStop(0, 'rgba(32,30,28,.95)'); fill.addColorStop(1, 'rgba(15,15,15,.95)');
+      fill.addColorStop(0, `rgba(${look.nodeTop},.95)`); fill.addColorStop(1, `rgba(${look.nodeBottom},.95)`);
       ctx.fillStyle = fill; ctx.fill();
       ctx.shadowColor = 'transparent';
-      ctx.lineWidth = 1; ctx.strokeStyle = focus > 0 ? `rgba(255,154,92,${0.25 + 0.45 * focus})` : cream(0.12); ctx.stroke();
+      ctx.lineWidth = 1; ctx.strokeStyle = focus > 0 ? `rgba(${look.hi},${0.25 + 0.45 * focus})` : cream(0.12); ctx.stroke();
+      }
       if (name) api.icon(ctx, name, 0, 0, r * 0.95, 1);
       if (led) {
         const b = 0.6 + 0.4 * (0.5 + 0.5 * Math.sin(t * Math.PI));
-        ctx.fillStyle = orange(b); ctx.shadowColor = orange(0.9); ctx.shadowBlur = 10;
+        ctx.fillStyle = orange(b); ctx.shadowColor = orange(0.9 * look.glow); ctx.shadowBlur = 10;
         ctx.beginPath(); ctx.arc(r * 0.62, -r * 0.62, 4, 0, Math.PI * 2); ctx.fill();
       }
       ctx.restore();
@@ -301,12 +388,12 @@ export function makeApiCore({ loadImage, duration, fps, scale, face = null, pipR
       const g = ctx.createRadialGradient(x, y, 0, x, y, 16);
       g.addColorStop(0, orange(0.6 * f)); g.addColorStop(1, orange(0));
       ctx.fillStyle = g; ctx.beginPath(); ctx.arc(x, y, 16, 0, Math.PI * 2); ctx.fill();
-      ctx.fillStyle = `rgba(255,154,92,${f})`; ctx.beginPath(); ctx.arc(x, y, 3.5, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = `rgba(${look.hi},${f})`; ctx.beginPath(); ctx.arc(x, y, 3.5, 0, Math.PI * 2); ctx.fill();
     },
 
     /** Hero number counting up to `value` with tabular digit alignment (no horizontal drift) and crisp rise. Returns its width. */
     number(ctx, t, value, x, y, { start = 0, dur = 1.5, size = 240, from = 0, decimals = 0, prefix = '', unit = '', align = 'left', color = C.orange, alpha = 1, maxWidth } = {}) {
-      const k = anim(t, start, start + dur);
+      const k = Math.min(1, anim(t, start, start + dur)); // a bouncy brand still counts straight to its value
       if (k <= 0) return 0;
       const pk = anim(t, start, start + 0.5, Ease.outCubic);
       const v = lerp(from, value, k);
@@ -316,7 +403,7 @@ export function makeApiCore({ loadImage, duration, fps, scale, face = null, pipR
       let sz = size;
       const measureTab = (str, fsz) => {
         ctx.font = font(fsz, { weight: 800 }); ctx.letterSpacing = '0px';
-        const track = -0.055 * fsz;
+        const track = look.track(-0.055) * fsz;
         let dw = 0;
         for (const d of '0123456789') dw = Math.max(dw, ctx.measureText(d).width);
         let tot = 0;
@@ -364,12 +451,12 @@ export function makeApiCore({ loadImage, duration, fps, scale, face = null, pipR
     /** Pill bar (track + fill). value 0..1, k = grow progress. vertical by default. */
     bar(ctx, x, y, w, h, value, k, { vertical = true, color = 'orange', track = true, alpha = 1 } = {}) {
       ctx.save(); ctx.globalAlpha *= alpha;
-      if (track) { rr(ctx, x, y, w, h, Math.min(w, h) / 2); ctx.fillStyle = cream(0.09); ctx.fill(); }
+      if (track) { rr(ctx, x, y, w, h, pill(w, h)); ctx.fillStyle = cream(0.09); ctx.fill(); }
       const f = clamp(value) * k;
       if (f > 0.001) {
         const bw = vertical ? w : w * f, bh = vertical ? h * f : h, by = vertical ? y + h - bh : y;
-        rr(ctx, x, by, Math.max(bw, Math.min(w, h)), Math.max(bh, Math.min(w, h)), Math.min(w, h) / 2);
-        if (color === 'orange') { const g = ctx.createLinearGradient(0, by, 0, by + bh); g.addColorStop(0, C.orangeHi); g.addColorStop(1, C.orange); ctx.fillStyle = g; ctx.shadowColor = orange(0.5); ctx.shadowBlur = 30; }
+        rr(ctx, x, by, Math.max(bw, Math.min(w, h)), Math.max(bh, Math.min(w, h)), pill(w, h));
+        if (color === 'orange') { const g = ctx.createLinearGradient(0, by, 0, by + bh); g.addColorStop(0, C.orangeHi); g.addColorStop(1, C.orange); ctx.fillStyle = g; ctx.shadowColor = orange(0.5 * look.glow); ctx.shadowBlur = 30; }
         else ctx.fillStyle = cream(0.2);
         ctx.fill();
       }
@@ -382,7 +469,7 @@ export function makeApiCore({ loadImage, duration, fps, scale, face = null, pipR
       if (k <= 0) return;
       const flash = 1 - anim(t, start + 0.2, start + 0.9);
       ctx.save(); ctx.globalAlpha *= alpha * clamp(k * 1.5); ctx.translate(x, y); ctx.scale(lerp(0.6, 1, k), lerp(0.6, 1, k));
-      ctx.beginPath(); ctx.arc(0, 0, r, 0, Math.PI * 2); ctx.fillStyle = 'rgba(15,15,15,.9)'; ctx.fill();
+      ctx.beginPath(); ctx.arc(0, 0, r, 0, Math.PI * 2); ctx.fillStyle = `rgba(${look.nodeBottom},.9)`; ctx.fill();
       ctx.lineWidth = 1.5; ctx.strokeStyle = flash > 0.01 ? orange(0.4 + 0.6 * flash) : cream(0.3); ctx.stroke();
       ctx.strokeStyle = C.cream; ctx.lineWidth = 2.4; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
       ctx.beginPath(); ctx.moveTo(-r * 0.4, 0); ctx.lineTo(-r * 0.1, r * 0.32); ctx.lineTo(r * 0.45, -r * 0.3); ctx.stroke();
@@ -393,7 +480,7 @@ export function makeApiCore({ loadImage, duration, fps, scale, face = null, pipR
     statusDot(ctx, x, y, k = 1) {
       if (k <= 0) return;
       ctx.save(); ctx.globalAlpha *= k;
-      ctx.fillStyle = 'rgba(74,222,128,.14)'; ctx.beginPath(); ctx.arc(x, y, 11, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = look.on ? `rgba(${rgb(C.online).join(',')},.14)` : 'rgba(74,222,128,.14)'; ctx.beginPath(); ctx.arc(x, y, 11, 0, Math.PI * 2); ctx.fill();
       ctx.fillStyle = C.online; ctx.beginPath(); ctx.arc(x, y, 5, 0, Math.PI * 2); ctx.fill();
       ctx.restore();
     },
@@ -404,17 +491,17 @@ export function makeApiCore({ loadImage, duration, fps, scale, face = null, pipR
       ctx.save(); ctx.globalAlpha *= alpha * clamp(k * 1.4);
       ctx.translate(x + w / 2, y + h / 2 + (1 - k) * 60); ctx.rotate((tilt * Math.PI) / 180); ctx.scale(1 + 0.06 * push, 1 + 0.06 * push);
       ctx.shadowColor = 'rgba(0,0,0,.55)'; ctx.shadowBlur = 20; ctx.shadowOffsetY = 8;
-      rr(ctx, -w / 2, -h / 2, w, h, 16); ctx.fillStyle = C.ink850; ctx.fill(); ctx.shadowColor = 'transparent';
-      ctx.save(); rr(ctx, -w / 2, -h / 2, w, h, 16); ctx.clip();
+      rr(ctx, -w / 2, -h / 2, w, h, 16 * look.corner); ctx.fillStyle = C.ink850; ctx.fill(); ctx.shadowColor = 'transparent';
+      ctx.save(); rr(ctx, -w / 2, -h / 2, w, h, 16 * look.corner); ctx.clip();
       if (img) { const s = Math.max(w / img.width, h / img.height); ctx.drawImage(img, -img.width * s / 2, -img.height * s / 2, img.width * s, img.height * s); }
       ctx.restore();
-      rr(ctx, -w / 2, -h / 2, w, h, 16); ctx.lineWidth = 1; ctx.strokeStyle = cream(0.12); ctx.stroke();
+      rr(ctx, -w / 2, -h / 2, w, h, 16 * look.corner); ctx.lineWidth = 1; ctx.strokeStyle = cream(0.12); ctx.stroke();
       if (highlight) { // { x, y, w, h } in 0..1 of the image box, k: draw progress
         const hk = highlight.k ?? 1;
         if (hk > 0) {
           const hx = -w / 2 + highlight.x * w, hy = -h / 2 + highlight.y * h, hw = highlight.w * w, hh = highlight.h * h;
-          ctx.setLineDash([2 * (hw + hh) * hk, 1e5]); ctx.lineWidth = 2.5; ctx.strokeStyle = C.orange; ctx.shadowColor = orange(0.6); ctx.shadowBlur = 16;
-          rr(ctx, hx, hy, hw, hh, 10); ctx.stroke(); ctx.setLineDash([]);
+          ctx.setLineDash([2 * (hw + hh) * hk, 1e5]); ctx.lineWidth = 2.5; ctx.strokeStyle = C.orange; ctx.shadowColor = orange(0.6 * look.glow); ctx.shadowBlur = 16;
+          rr(ctx, hx, hy, hw, hh, 10 * look.corner); ctx.stroke(); ctx.setLineDash([]);
         }
       }
       ctx.restore();

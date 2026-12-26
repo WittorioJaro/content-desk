@@ -1,6 +1,7 @@
 // Real UI in a Screen block (full frame): a screenshot rises in, slow push-in, one region highlighted with an
 // orange outline that draws on. props: { image: "shot.png" (in this folder), highlight?: { x, y, w, h, at: 1.6 } (0..1 of the image), tilt?: 0 }
 export const meta = { duration: 5, layer: 'full', label: 'screen' };
+export const cues = [{ kind: 'in', at: '.12' }];
 
 let img = null;
 export async function setup(api, p, { dir }) {

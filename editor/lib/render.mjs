@@ -19,8 +19,14 @@ import { currentOverlayProxy, proxyLosslessAudio } from './proxy.mjs';
 import { createCanvas } from '@napi-rs/canvas';
 import { layout, resolveOverlays, resolveZooms, check, syncPieces, faceFocus, pipCrop, pipLayout, PIP, fullTransitionPlan, overlaySpeed } from '../../app/ui/shared/timeline.mjs';
 import { HOUSE_STYLE, resolveStyle } from '../../app/ui/shared/house-style.mjs';
+import { isVertical, cropFilter, windowFocus } from '../../app/ui/shared/frame.mjs';
 import { captionSettings } from '../../app/ui/shared/captions.mjs';
-import { cuesFor, captionTrack } from './captions.mjs';
+import { kitForEdit } from './config.mjs';
+import { ensureFonts } from './scene/runtime.mjs';
+import { footageTheme } from '../../app/ui/shared/restyle.mjs';
+import { alpha, lighter } from '../../app/ui/shared/theme.mjs';
+import { cuesFor, captionTrack, loadWords } from './captions.mjs';
+import { mixSounds, levelMix, soundsIn } from './sound/mix.mjs';
 
 export function fpsRational(fps) {
   for (const [v, r] of [[23.976, '24000/1001'], [29.97, '30000/1001'], [59.94, '60000/1001']]) if (Math.abs(fps - v) < 0.01) return r;
@@ -112,17 +118,19 @@ export async function context(P, edit, { W = edit.width, H = edit.height, from =
     overlays[o.id] = { file, probe: pr, lut };
   }
   const fpsR = fpsRational(edit.fps);
+  const kit = kitForEdit(edit), theme = kit.theme;
+  if (theme) ensureFonts(kit); // captions are drawn in the brand's faces
   const pipCache = new Map();
   for (const o of used) {
     if (o.style !== 'pip') continue;
     const g = pipGeometry(W, H, pipCrop(edit, o), o);
     const k = `${g.shape}-${g.w}x${g.h}`;
-    if (!pipCache.has(k)) pipCache.set(k, pipAssets(P.luts, W, H, o));
+    if (!pipCache.has(k)) pipCache.set(k, pipAssets(P.luts, W, H, o, theme));
   }
   const pip = pipCache.size ? pipCache.values().next().value : null;
   const cap = captionSettings(edit);
-  const captions = cap ? { style: cap.style, cues: cuesFor(P, edit, lay) } : null;
-  return { P, edit, lay, ovs, zs, sources, overlays, W, H, fpsR, fps: fpsValue(fpsR), pip, pipCache, captions, capTrack: null };
+  const captions = cap ? { settings: cap, cues: cuesFor(P, edit, lay) } : null;
+  return { P, edit, lay, ovs, zs, sources, overlays, W, H, fpsR, fps: fpsValue(fpsR), pip, pipCache, captions, theme, kit, capTrack: null };
 }
 
 // ---- picture in picture ---------------------------------------------------------------------------------
@@ -141,11 +149,11 @@ export function pipGeometry(W, H, crop = { x: 0.5, y: 0.45, q: 0.62 }, o = {}) {
 }
 
 /** The PiP mask (white shape) and ring (thin cream border with soft shadow), drawn once per shape & size. */
-export function pipAssets(dir, W, H, o = {}) {
+export function pipAssets(dir, W, H, o = {}, theme = null) {
   const g = pipGeometry(W, H, undefined, o);
   fs.mkdirSync(dir, { recursive: true });
   const tag = g.shape === 'circle' ? `${g.D}` : `${g.shape}-${g.w}x${g.h}`;
-  const mask = path.join(dir, `pip-mask-${tag}.png`), ring = path.join(dir, `pip-ring-${tag}.png`);
+  const mask = path.join(dir, `pip-mask-${tag}.png`), ring = path.join(dir, `pip-ring-${tag}${theme ? `-${theme.key}` : ''}.png`);
   if (!fs.existsSync(mask)) {
     const c = createCanvas(g.w, g.h), x = c.getContext('2d');
     x.fillStyle = '#000'; x.fillRect(0, 0, g.w, g.h);
@@ -159,7 +167,7 @@ export function pipAssets(dir, W, H, o = {}) {
   if (!fs.existsSync(ring)) {
     const c = createCanvas(g.rw, g.rh), x = c.getContext('2d'), lw = Math.max(2, H / 360);
     x.shadowColor = 'rgba(0,0,0,0.55)'; x.shadowBlur = g.pad * 1.6;
-    x.strokeStyle = 'rgba(243,239,230,0.92)'; x.lineWidth = lw;
+    x.strokeStyle = theme ? alpha(lighter(theme), 0.92) : 'rgba(243,239,230,0.92)'; x.lineWidth = lw;
     x.beginPath();
     if (g.shape === 'circle') x.arc(g.rw / 2, g.rh / 2, g.D / 2 - lw / 2, 0, Math.PI * 2);
     else x.roundRect(g.pad + lw / 2, g.pad + lw / 2, g.w - lw, g.h - lw, Math.max(2, g.radius - lw / 2));
@@ -244,18 +252,21 @@ export function chunkArgs(ctx, F0, F1, outFile, encoder) {
     const i = n++;
     const segT = (`(${(fa / fps).toFixed(5)}+n/${fps.toFixed(6)})`);
     const myZooms = zs.filter((z) => z.start < fb / fps && z.end > fa / fps && round3(z.end) - round3(z.start) >= 1e-3);
-    const focus = c.focus || faceFocus(ctx.edit, c.src);
+    const focus = windowFocus(ctx.edit, c.focus || faceFocus(ctx.edit, c.src));
     const f = [`[${i}:v]fps=${fpsR},tpad=stop_mode=clone:stop_duration=0.3,trim=end_frame=${fb - fa},setpts=PTS-STARTPTS`];
+    // A vertical video shows a window of the recording; zooms go into that.
+    const window = cropFilter(ctx.edit, c);
+    if (window) f.push(window, 'setsar=1');
     // Framing in full 10-bit 4:4:4 YUV (preserves 10-bit camera precision and avoids 4:2:0 subsampling blur),
     // then one Lanczos resize + conversion to 16-bit RGB for the grade.
     if (myZooms.length) {
       const Texpr = segT.replace('n/', 'in/');
       const Z = `(${c.zoom || 1})*(${zoomExpr(myZooms, Texpr)})`;
-      f.push('format=yuv444p10le', perspectiveZoom(Z, zoomFocusExpr(myZooms, Texpr, focus)));
+      f.push('format=yuv444p10le', perspectiveZoom(Z, zoomFocusExpr(myZooms.map((z) => (z.focus ? { ...z, focus: windowFocus(ctx.edit, z.focus) } : z)), Texpr, focus)));
     } else if (c.zoom && c.zoom > 1) {
       f.push(staticZoom(c.zoom, focus));
     }
-    f.push(`scale=${W}:${H}:flags=lanczos:${colorIn(src.probe)},format=gbrp16le`);
+    f.push(`scale=${W}:${H}:flags=lanczos:${colorIn(src.probe)}${window ? ',setsar=1' : ''},format=gbrp16le`);
     if (src.lut) f.push(`lut3d=file=${escapeFilterPath(src.lut)}:interp=tetrahedral`);
     f.push(toYuv444(false));
     graph.push(f.join(',') + `[s${segs.length}]`);
@@ -319,7 +330,7 @@ export function chunkArgs(ctx, F0, F1, outFile, encoder) {
       f.push(v?.alpha ? 'format=yuva444p10le' : 'format=yuv444p10le', perspectiveZoom(`1+0.06*${p}`, o.focus || [0.5, 0.5]));
     }
     const rgb = v?.alpha ? 'gbrap16le' : 'gbrp16le';
-    const padColor = o.layer === 'over' && v?.alpha ? '0x00000000' : '0x0b0a09';
+    const padColor = o.layer === 'over' && v?.alpha ? '0x00000000' : ctx.theme ? ctx.theme.colors.ink.replace('#', '0x') : '0x0b0a09';
     if ((o.fit || 'cover') === 'contain') f.push(`scale=${W}:${H}:force_original_aspect_ratio=decrease:flags=lanczos:${colorIn(info.probe)},format=${rgb},pad=${W}:${H}:(ow-iw)/2:(oh-ih)/2:color=${padColor}`);
     else f.push(`scale=${W}:${H}:force_original_aspect_ratio=increase:flags=lanczos:${colorIn(info.probe)},format=${rgb},crop=${W}:${H}`);
     if (info.lut) f.push(`lut3d=file=${escapeFilterPath(info.lut)}:interp=tetrahedral`);
@@ -338,7 +349,7 @@ export function chunkArgs(ctx, F0, F1, outFile, encoder) {
     if (o.style === 'pip') {
       // The speaker overlaid on top of the screen recording: circle or rounded card, any corner, cropped around the face.
       const g = pipGeometry(W, H, pipCrop(ctx.edit, o), o);
-      const pa = ctx.pipCache?.get(`${g.shape}-${g.w}x${g.h}`) || ctx.pip || pipAssets(ctx.P.luts, W, H, o);
+      const pa = ctx.pipCache?.get(`${g.shape}-${g.w}x${g.h}`) || ctx.pip || pipAssets(ctx.P.luts, W, H, o, ctx.theme);
       const k = pipN++;
       const pipFade = Math.min(0.25, ovDur / 2);
       const pipOutSt = Math.max(0, ovDur - pipFade);
@@ -512,18 +523,32 @@ export async function renderAudio(ctx, outWav, { log, from = 0, to = null, cache
       fs.rmSync(mixed, { force: true });
     }
   }
+  // Music and effects, under all of it. Part of a video is only limited: its loudness is the whole video's.
+  if (soundsIn(edit, lay, ctx.ovs, from, end).length) {
+    log?.('audio: adding music and effects');
+    const mixed = outWav.replace(/\.wav$/, '.sounds.wav'), leveled = outWav.replace(/\.wav$/, '.leveled.wav');
+    try {
+      await mixSounds(ctx.P, edit, { lay, ovs: ctx.ovs, words: loadWords(ctx.P, edit), voice: outWav, out: mixed, from, end });
+      const m = await levelMix(mixed, leveled, { lufs: audio.lufs, truePeak: audio.truePeak, level: !(from > 0 || to != null) });
+      fs.renameSync(leveled, outWav);
+      Object.assign(res, m);
+    } finally {
+      for (const f of [mixed, leveled]) fs.rmSync(f, { force: true });
+    }
+  }
   return { ...res, duration: to == null ? lay.duration : duration };
 }
 
 // ---- whole render ----------------------------------------------------------------------------------------
 
 /**
- * Renders the edit. quality: "final" (edit size, codec from settings) or "draft" (1280x720, fast).
+ * Renders the edit. quality: "final" (edit size, codec from settings) or "draft" (1280x720, or 720x1280 for a vertical video, fast).
  * onProgress({ phase, done, total, message }).
  */
 export async function render(P, edit, { quality = 'final', codec = 'hevc', out, onProgress = () => {}, chunkSeconds = 40, parallel = 2, from = 0, to = Infinity } = {}) {
   const draft = quality === 'draft';
-  const W = draft ? 1280 : edit.width, H = draft ? Math.round(1280 * edit.height / edit.width / 2) * 2 : edit.height;
+  const small = isVertical(edit) ? 720 : 1280;
+  const W = draft ? small : edit.width, H = draft ? Math.round(small * edit.height / edit.width / 2) * 2 : edit.height;
   const encoder = draft ? 'draft' : codec;
   const ctx = await context(P, edit, { W, H, from, to, draft });
   const work = renderScratch(P.work);
@@ -543,7 +568,7 @@ export async function render(P, edit, { quality = 'final', codec = 'hevc', out, 
     });
     if (ctx.captions?.cues.length) {
       onProgress({ phase: 'captions', done: 0, total: Fb - Fa, message: 'Drawing the captions' });
-      ctx.capTrack = await captionTrack({ cues: ctx.captions.cues, style: ctx.captions.style, W, H, fps: ctx.fps, fpsR: ctx.fpsR, F0: Fa, F1: Fb, dir: path.join(work, 'captions'),
+      ctx.capTrack = await captionTrack({ cues: ctx.captions.cues, settings: ctx.captions.settings, theme: ctx.theme ? footageTheme(ctx.theme) : undefined, kit: ctx.kit, W, H, fps: ctx.fps, fpsR: ctx.fpsR, F0: Fa, F1: Fb, dir: path.join(work, 'captions'),
         onFrame: (done, all) => onProgress({ phase: 'captions', done, total: all, message: `Drawing the captions ${Math.round((done / all) * 100)}%` }) });
     }
     const step = Math.max(1, Math.round(chunkSeconds * ctx.fps));
@@ -590,6 +615,7 @@ export async function render(P, edit, { quality = 'final', codec = 'hevc', out, 
 
 /** One output frame as a PNG (what the export will show at time T): for checking framing, grade and overlays. */
 export async function renderFrame(P, edit, T, outPng, { width = 1920 } = {}) {
+  if (isVertical(edit)) width = Math.min(width, edit.width);
   const H = Math.round(width * edit.height / edit.width / 2) * 2;
   const ctx = await context(P, edit, { W: width, H, from: T, to: T });
   const F = Math.min(Math.max(0, Math.round(ctx.lay.duration * ctx.fps) - 1), Math.max(0, Math.round(T * ctx.fps)));
@@ -597,7 +623,7 @@ export async function renderFrame(P, edit, T, outPng, { width = 1920 } = {}) {
   const tmp = path.join(scratch, 'frame.mov');
   const capDir = path.join(scratch, 'captions');
   try {
-    if (ctx.captions?.cues.length) ctx.capTrack = await captionTrack({ cues: ctx.captions.cues, style: ctx.captions.style, W: ctx.W, H: ctx.H, fps: ctx.fps, fpsR: ctx.fpsR, F0: F, F1: F + 1, dir: capDir });
+    if (ctx.captions?.cues.length) ctx.capTrack = await captionTrack({ cues: ctx.captions.cues, settings: ctx.captions.settings, theme: ctx.theme ? footageTheme(ctx.theme) : undefined, kit: ctx.kit, W: ctx.W, H: ctx.H, fps: ctx.fps, fpsR: ctx.fpsR, F0: F, F1: F + 1, dir: capDir });
     const args = chunkArgs(ctx, F, F + 1, tmp, 'prores');
     await runFfmpeg(args);
     fs.mkdirSync(path.dirname(outPng), { recursive: true });

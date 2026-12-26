@@ -36,7 +36,7 @@ const MAX_HOST_CONNS: usize = 64;
 const SSE_KEEPALIVE: Duration = Duration::from_secs(15);
 
 const ALLOWED_REMOTE_RUN_CMDS: &[&str] = &[
-    "flat", "strip", "graphic", "proxy", "assets", "render", "gallery", "archive", "publish",
+    "flat", "strip", "graphic", "proxy", "assets", "render", "gallery", "archive", "publish", "captions", "shorts", "sound",
 ];
 
 // ---- Config ------------------------------------------------------------------------------------------------
@@ -286,7 +286,30 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 fn allowed_remote_run(args: &[String]) -> bool {
-    args.first().map(|s| ALLOWED_REMOTE_RUN_CMDS.contains(&s.as_str())).unwrap_or(false)
+    // `sound` takes files (import, use): from another Mac only ones inside the project, not any path on this one.
+    if args.first().map(String::as_str) == Some("sound")
+        && args.iter().skip(1).any(|a| {
+            let v = a.strip_prefix("--").and_then(|f| f.split_once('=')).map_or(a.as_str(), |(_, v)| v);
+            v.starts_with('/') || v.starts_with('~') || v.split(['/', '\\']).any(|part| part == "..")
+        })
+    {
+        return false;
+    }
+    let Some(cmd) = args.first().map(String::as_str).filter(|c| ALLOWED_REMOTE_RUN_CMDS.contains(c)) else { return false };
+    // The window never says where a file goes or which one to read: those would reach outside the project.
+    let named = |a: &String| a.strip_prefix("--").is_some_and(|f| matches!(f.split('=').next().unwrap_or(f), "out" | "file" | "project"));
+    if args.iter().any(named) {
+        return false;
+    }
+    // Of the newer commands, only what the window asks for: `sound make`, for one, runs a script. The word has to come
+    // right after the command, where nothing before it can shift what the toolkit takes for it.
+    let sub = args.get(1).map(String::as_str).unwrap_or("");
+    match cmd {
+        "sound" => matches!(sub, "list" | "use" | "import" | "edit" | "delete" | "save"),
+        "captions" => matches!(sub, "fonts" | "srt"),
+        "shorts" => matches!(sub, "list" | "add" | "moments"),
+        _ => true,
+    }
 }
 
 // ---- Backend trait (implemented by Core in main.rs, and by mocks in tests) ---------------------------------
@@ -317,6 +340,18 @@ pub trait RemoteEditBackend: Send + Sync + 'static {
     fn add_file(&self, id: &str, dir: &str, name: &str, src: &mut dyn Read, len: u64) -> Value;
     fn allowed_roots(&self) -> Arc<Mutex<Vec<PathBuf>>>;
     fn subscribe(&self) -> broadcast::Receiver<(String, Value)>;
+    /// The light status of many projects (overview.rs).
+    fn overview(&self, _ids: &[String]) -> Value {
+        json!({ "ok": false, "unsupported": true })
+    }
+    /// The line of edits: its limit, and starting or forgetting one that is left waiting.
+    fn line(&self, _op: &str, _id: Option<&str>, _value: Option<usize>) -> Value {
+        json!({ "ok": false, "unsupported": true })
+    }
+    /// One request of the Brand page (`BrandJobs::call`).
+    fn brand(&self, _op: &str, _payload: &Value) -> Value {
+        json!({ "ok": false, "error": "Styles are not supported by this host." })
+    }
     fn update_check(&self) -> Value {
         json!({ "ok": false, "error": "Remote updates are not supported by this host." })
     }
@@ -652,7 +687,7 @@ fn handle_host_conn(
         }
 
         // Edit, Files, and Update RPC endpoints
-        if method == "POST" && (path_only.starts_with("/v1/edit/") || path_only == "/v1/files/list" || path_only.starts_with("/v1/update/")) {
+        if method == "POST" && (path_only.starts_with("/v1/edit/") || path_only == "/v1/files/list" || path_only.starts_with("/v1/update/") || path_only.starts_with("/v1/brand/")) {
             let payload: Value = if body.is_empty() {
                 json!({})
             } else {
@@ -695,6 +730,11 @@ fn handle_host_conn(
                     let effort = payload["effort"].as_str().map(String::from);
                     backend.resume(id, message, model, effort)
                 }
+                "/v1/edit/overview" => {
+                    let ids: Vec<String> = payload["ids"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
+                    backend.overview(&ids)
+                }
+                "/v1/edit/line" => backend.line(payload["op"].as_str().unwrap_or(""), opt_id, payload["value"].as_u64().map(|n| n as usize)),
                 "/v1/edit/cancel" => json!({ "ok": true, "cancelled": backend.cancel(opt_id) }),
                 "/v1/edit/run" => {
                     let args: Vec<String> = payload["args"]
@@ -714,6 +754,10 @@ fn handle_host_conn(
                 "/v1/edit/cancel-run" => {
                     let tag = payload["tag"].as_str().unwrap_or("");
                     json!({ "ok": true, "cancelled": backend.cancel_run(opt_id, tag) })
+                }
+                op if op.starts_with("/v1/brand/") => {
+                    let _ = writer.set_write_timeout(Some(Duration::from_secs(60)));
+                    backend.brand(&op["/v1/brand/".len()..], &payload)
                 }
                 "/v1/update/check" => {
                     let _ = writer.set_write_timeout(Some(Duration::from_secs(150)));
@@ -954,6 +998,17 @@ impl RemoteClient {
         }
     }
 
+    pub fn overview(&self, ids: &[String], local_media_base: Option<&str>) -> Value {
+        let mut v = newer_reply(self.post(&self.rpc_agent, "/v1/edit/overview", &json!({ "ids": ids })), &self.host_label());
+        v["mediaBase"] = json!(local_media_base);
+        v["host"] = json!(self.host_label());
+        v
+    }
+
+    pub fn line(&self, op: &str, id: Option<&str>, value: Option<usize>) -> Value {
+        newer_reply(self.post(&self.rpc_agent, "/v1/edit/line", &json!({ "op": op, "id": id, "value": value })), &self.host_label())
+    }
+
     pub fn cancel(&self, id: Option<&str>) -> bool {
         self.post(&self.rpc_agent, "/v1/edit/cancel", &json!({ "id": id }))
             .ok()
@@ -977,6 +1032,15 @@ impl RemoteClient {
 
     pub fn files(&self, id: &str, dir: &str) -> Value {
         files_reply(self.post(&self.rpc_agent, "/v1/files/list", &json!({ "id": id, "dir": dir })), &self.host_label())
+    }
+
+    pub fn brand(&self, op: &str, payload: &Value, local_media_base: Option<&str>) -> Value {
+        let mut r = brand_reply(self.post(&self.run_agent, &format!("/v1/brand/{op}"), payload), &self.host_label());
+        if let (Some(o), Some(base)) = (r.as_object_mut(), local_media_base) {
+            o.insert("mediaBase".into(), json!(base));
+            o.insert("host".into(), json!(self.host_label()));
+        }
+        r
     }
 
     pub fn update_check(&self) -> Value {
@@ -1076,6 +1140,28 @@ fn files_reply(r: Result<Value, String>, host: &str) -> Value {
         Ok(v) => v,
         Err(e) if matches!(e.as_str(), "Unknown endpoint" | "Not found") => {
             json!({ "ok": false, "error": format!("Update Content Desk on {host} to use its files from here.") })
+        }
+        Err(e) => json!({ "ok": false, "error": e }),
+    }
+}
+
+/// A host from before 0.5 has no brands: its videos are in the built-in look or its own kit, as before.
+fn brand_reply(r: Result<Value, String>, host: &str) -> Value {
+    match r {
+        Ok(v) => v,
+        Err(e) if matches!(e.as_str(), "Unknown endpoint" | "Not found") => {
+            json!({ "ok": false, "unsupported": true, "error": format!("Update Content Desk on {host} to use styles from here.") })
+        }
+        Err(e) => json!({ "ok": false, "error": e }),
+    }
+}
+
+/// A host from before 0.5 edits one video at a time and can't say what the others are doing.
+fn newer_reply(r: Result<Value, String>, host: &str) -> Value {
+    match r {
+        Ok(v) => v,
+        Err(e) if matches!(e.as_str(), "Unknown endpoint" | "Not found") => {
+            json!({ "ok": false, "unsupported": true, "error": format!("Update Content Desk on {host} to edit several videos at once.") })
         }
         Err(e) => json!({ "ok": false, "error": e }),
     }
@@ -1624,6 +1710,9 @@ mod tests {
         fn cancel_run(&self, _id: Option<&str>, _tag: &str) -> bool { true }
         fn allowed_roots(&self) -> Arc<Mutex<Vec<PathBuf>>> { self.allowed.clone() }
         fn subscribe(&self) -> broadcast::Receiver<(String, Value)> { self.events.subscribe() }
+        fn brand(&self, op: &str, payload: &Value) -> Value {
+            json!({ "ok": true, "op": op, "got": payload })
+        }
         fn update_check(&self) -> Value {
             json!({ "ok": true, "host": self.host_name(), "current": "0.3.0", "available": "0.4.0" })
         }
@@ -1729,6 +1818,8 @@ mod tests {
         assert_eq!(bad_run["ok"], false);
         let ok_run = client.run("proj-1", vec!["assets".into()], "t2".into());
         assert_eq!(ok_run["ok"], true);
+        let captions = client.run("proj-1", vec!["captions".into(), "srt".into()], "t3".into());
+        assert_eq!(captions["ok"], true);
 
         // Optimistic-lock save + conflict handling
         let saved = client.save("proj-1", json!({ "version": 1, "clips": [1] }), 1);
@@ -1873,6 +1964,12 @@ mod tests {
         let url = format!("http://127.0.0.1:{}", host.port());
         let client = RemoteClient::new(url.clone(), token);
 
+        let styles = client.brand("run", &json!({ "args": ["list"] }), Some("http://127.0.0.1:1/r"));
+        assert_eq!((&styles["op"], &styles["got"]["args"][0]), (&json!("run"), &json!("list")));
+        assert_eq!(styles["mediaBase"], "http://127.0.0.1:1/r");
+        let old = brand_reply(Err("Not found".into()), "studio");
+        assert!(old["unsupported"] == true && old["error"].as_str().unwrap().contains("Update Content Desk on studio"));
+
         let chk = client.update_check();
         assert_eq!(chk["ok"], true, "{chk}");
         assert_eq!(chk["host"], "test-mini");
@@ -1890,15 +1987,55 @@ mod tests {
         assert_eq!(inst["restarting"], true);
 
         let stranger = RemoteClient::new(url, "wrong".into());
+        assert_eq!(stranger.brand("run", &json!({}), None)["ok"], false);
         assert_eq!(stranger.update_check()["ok"], false);
         assert_eq!(stranger.update_install("0.4.0")["ok"], false);
 
+        // Several videos at once came with 0.5: the window hears "unsupported", and works without live status.
+        let ids = vec!["A".to_string(), "A/shorts/tip".to_string()];
+        assert_eq!(client.overview(&ids, Some("http://127.0.0.1:1/r"))["mediaBase"], "http://127.0.0.1:1/r");
+        assert_eq!(client.line("limit", None, Some(2))["unsupported"], true, "a backend without it");
+        let old = newer_reply(Err("Unknown endpoint".into()), "studio");
+        assert_eq!((old["ok"].clone(), old["unsupported"].clone()), (json!(false), json!(true)));
+        assert_eq!(newer_reply(Err("timed out".into()), "studio")["unsupported"], Value::Null, "only a missing endpoint means old");
+
         // Pre-0.4 host returns 404 / Not found -> friendly guidance.
-        let old = update_reply(Err("Not found".into()), "minimac");
+        let old = update_reply(Err("Not found".into()), "studio");
         assert_eq!(old["ok"], false);
         assert_eq!(old["unsupported"], true);
-        assert!(old["error"].as_str().unwrap().contains("minimac"));
+        assert!(old["error"].as_str().unwrap().contains("studio"));
 
         host.stop();
+    }
+
+    #[test]
+    fn shorts_can_be_made_from_another_mac() {
+        assert!(allowed_remote_run(&["shorts".into(), "add".into()]));
+        assert!(!allowed_remote_run(&["init".into()]));
+    }
+
+    #[test]
+    fn a_remote_window_cannot_run_scripts_or_name_files() {
+        let run = |a: &[&str]| allowed_remote_run(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        for ok in [&["captions", "srt", "--json", "compact"][..], &["captions", "fonts"], &["shorts", "moments"], &["render", "--progress", "json", "--codec", "hevc"], &["graphic", "render", "g1", "--preview"]] {
+            assert!(run(ok), "{ok:?}");
+        }
+        for bad in [&["sound", "make", "Media/x.mjs"][..], &["sound", "new", "x"], &["sound"], &["sound", "--x", "list", "make", "Media/x.mjs"],
+            &["captions", "srt", "--out", "/tmp/x"], &["captions", "on"], &["render", "--out=/tmp/x"], &["shorts", "propose", "--file", "/tmp/x"],
+            &["shorts", "add", "--project", "/tmp"]] {
+            assert!(!run(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn sound_runs_remotely_but_only_on_the_projects_own_files() {
+        let run = |a: &[&str]| allowed_remote_run(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert!(run(&["sound", "list", "--json", "compact"]));
+        assert!(run(&["sound", "import", "Media/My ding.wav"]));
+        assert!(run(&["sound", "edit", "a", "--name=Rain, take 2..."]));
+        for bad in ["/etc/passwd", "~/x.wav", "../other/x.wav", "Media/../../x.wav", "--file=/etc/passwd", "--file=../x"] {
+            assert!(!run(&["sound", "import", bad]), "{bad}");
+        }
+        assert!(!run(&["finish"]));
     }
 }

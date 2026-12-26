@@ -8,7 +8,11 @@
   <link rel="stylesheet" href="styles.css">
   <link rel="stylesheet" href="record.css">
   <link rel="stylesheet" href="edit.css">
+  <link rel="stylesheet" href="captions.css">
+  <link rel="stylesheet" href="shorts.css">
   <link rel="stylesheet" href="publish.css">
+  <link rel="stylesheet" href="brand.css">
+  <link rel="stylesheet" href="areas.css">
 </head>
 <body class="booting">
   <svg width="0" height="0" style="position:absolute" aria-hidden="true">
@@ -30,23 +34,19 @@
 
   <header class="chrome top">
     <div class="cluster left">
-      <button class="icon" id="btn-articles" title="Projects (⌘O)" aria-label="Projects">
-        <svg viewBox="0 0 24 24"><path d="M4 10.5L12 4l8 6.5"/><path d="M6 9v10.5h4.5V14h3v5.5H18V9"/></svg>
-      </button>
-      <button class="icon" id="btn-new" title="New project (⌘N)" aria-label="New project">
-        <svg viewBox="0 0 24 24"><path d="M12 6v12M6 12h12"/></svg>
-      </button>
       <button class="icon" id="project-folder" title="Open project folder for B-roll and recordings (⇧⌘F)" aria-label="Open project folder">
         <svg viewBox="0 0 24 24"><path d="M3 7V5a1 1 0 0 1 1-1h5l3 3h8a1 1 0 0 1 1 1v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7zm0 3h18"/></svg>
       </button>
       <span class="project-name" id="project-name" title="Show project folder (⇧⌘F)"></span>
     </div>
-    <nav class="steps" id="steps" role="tablist" aria-label="Steps">
+    <nav class="steps" id="steps" aria-label="Areas">
       <span class="step-pill" aria-hidden="true"></span>
-      <button class="step" data-step="write" role="tab" title="Write (⌘1)"><b>1</b>Write</button>
-      <button class="step" data-step="record" role="tab" title="Record (⌘2)"><b>2</b>Record<span class="rec-dot" aria-hidden="true"></span></button>
-      <button class="step" data-step="edit" role="tab" title="Edit &amp; export (⌘3)"><b>3</b>Edit</button>
-      <button class="step" data-step="publish" role="tab" title="Publish (⌘4)"><b>4</b>Publish</button>
+      <button class="step" id="btn-articles" data-step="home" title="Projects (⌘O)">Projects</button>
+      <button class="step" data-step="write" title="Write (⌘1)">Write</button>
+      <button class="step" data-step="record" title="Record (⌘2)">Record<span class="rec-dot" aria-hidden="true"></span></button>
+      <button class="step" data-step="edit" title="Edit &amp; export (⌘3)">Edit</button>
+      <button class="step" data-step="publish" title="Publish (⌘4)">Publish</button>
+      <button class="step" data-step="brand" title="Brand (⌘5)">Brand</button>
     </nav>
     <div class="mode-switch" id="mode-switch" role="tablist" aria-label="Mode">
       <span class="mode-pill" aria-hidden="true"></span>
@@ -111,6 +111,8 @@
     </article>
   </main>
 
+  <nav id="rail" aria-label="Videos"></nav>
+
   <section id="record-view" aria-label="Record">
     <div class="rv-main">
       <div class="rv-bar" id="rv-bar">
@@ -171,7 +173,9 @@
   </section>
 
   <section id="edit-view" aria-label="Edit and export"></section>
+  <section id="videos-view" aria-label="All videos"></section>
   <section id="publish-view" aria-label="Publish"></section>
+  <section id="brand-view" aria-label="Brand" hidden></section>
 
   <footer class="chrome bottom">
     <div class="meta" id="piece-meta"><span id="piece-words">0 words</span><span class="dot">·</span><span id="piece-read">under a minute</span></div>

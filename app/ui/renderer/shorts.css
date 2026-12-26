@@ -1,0 +1,30 @@
+/* Shorts: the popover on a video, and the vertical stage with its framing (shorts-panel.js). */
+.ev-pop.shorts { width: min(384px, 90vw); overflow-y: auto; }
+.ev-pop.shorts h4:not(:first-child) { margin-top: 18px; }
+.ev-pop.shorts .ev-row { flex-wrap: wrap; }
+.sh-foot { margin-top: 14px !important; padding-top: 12px; border-top: 1px solid var(--e-line); }
+.sh-made { display: flex; flex-direction: column; gap: 2px; margin: 0 -6px; }
+:where(#edit-view) button.sh-row { display: flex; align-items: center; gap: 9px; width: 100%; padding: 7px 8px; border: 0; border-radius: 8px; background: none; text-align: left; color: var(--e-t1); font-size: 13px; }
+.sh-row:hover { background: rgba(255,255,255,.06); }
+.sh-row .ic { width: 14px; height: 14px; flex: none; color: var(--e-t3); }
+.sh-row b { flex: 1; min-width: 0; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sh-row span { font: 11px var(--e-mono); color: var(--e-t3); }
+.sh-new { display: flex; gap: 8px; margin-top: 8px; align-items: center; }
+.sh-new .sh-name { flex: 1; min-width: 0; height: 32px; padding: 0 10px; }
+.sh-new .ev-btn { flex: none; }
+.sh-moments { list-style: none; margin: 0 0 12px; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.sh-moment { display: grid; grid-template-columns: 16px minmax(0, 1fr); gap: 10px; padding: 9px 10px; border-radius: 9px; background: rgba(255,255,255,.035); }
+.sh-moment:has(input:checked) { background: rgba(255,122,61,.1); }
+.sh-moment input { width: 15px; height: 15px; margin: 2px 0 0; accent-color: var(--e-ember); }
+.sh-moment label { display: block; cursor: pointer; }
+.sh-moment label b { display: block; font-size: 13px; font-weight: 550; line-height: 1.35; color: var(--e-t1); overflow-wrap: anywhere; }
+.sh-moment label span { display: block; margin-top: 2px; font-size: 12px; line-height: 1.4; color: var(--e-t2); overflow-wrap: anywhere; }
+.sh-when { display: flex; gap: 8px; align-items: baseline; margin-top: 3px; font-size: 11px; color: var(--e-t3); }
+.sh-busy { display: flex; align-items: center; gap: 10px; font-size: 12.5px; color: var(--e-t2); }
+.sh-busy span { flex: 1; }
+.sh-ask { justify-content: space-between; align-items: center; }
+
+.ev-stage.vertical { cursor: grab; }
+.ev-stage.vertical.framing { cursor: grabbing; }
+.review .ev-stage.vertical { cursor: default; }
+.ov-pic img.tall { object-fit: contain; }

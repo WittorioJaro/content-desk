@@ -11,10 +11,14 @@
 //   and smooth eased push-in or click-triggered auto-zoom.
 import fs from 'node:fs';
 import path from 'node:path';
+import { alpha } from '../../app/ui/shared/theme.mjs';
+import { cornerRatio } from '../../app/ui/shared/restyle.mjs';
+import { ensureLoop } from './brand/background.mjs';
 import { spawn } from 'node:child_process';
 import { createCanvas } from '@napi-rs/canvas';
 import { EDITOR_ROOT, dataRoot } from './config.mjs';
 import { FFMPEG, must, openWith, run, readJSON, writeJSON, hashKey, which, round3, UserError } from './util.mjs';
+import { alone, makeWhole } from './shared-state.mjs';
 import { probe } from './media.mjs';
 
 const SCREENREC_SRC = path.join(EDITOR_ROOT, 'native', 'screenrec.swift');
@@ -33,7 +37,7 @@ async function nativeRecorder() {
   const bin = path.join(dataRoot(), 'editor', 'bin', `cdscreenrec-${key}`);
   if (fs.existsSync(bin)) return bin;
   fs.mkdirSync(path.dirname(bin), { recursive: true });
-  const r = await run('swiftc', ['-O', '-parse-as-library', SCREENREC_SRC, '-o', bin]);
+  const r = await makeWhole(bin, (tmp) => run('swiftc', ['-O', '-parse-as-library', SCREENREC_SRC, '-o', tmp]));
   return r.code === 0 && fs.existsSync(bin) ? bin : null;
 }
 
@@ -387,14 +391,14 @@ export function screenZoomFilter(zooms, totalFrames, fps, { push = 0.04 } = {}) 
 }
 
 /** Draws a crisp HiDPI macOS-style vector cursor with shadow, click press bounce, and orange ripple. */
-function drawCursor(ctx, x, y, { scale = 1, pressed = false, clickAge = -1, tilt = 0 } = {}) {
+function drawCursor(ctx, x, y, { scale = 1, pressed = false, clickAge = -1, tilt = 0, accent = '#ff7a3c' } = {}) {
   ctx.save();
   if (clickAge >= 0 && clickAge < 0.45) {
     const p = clickAge / 0.45;
     const ease = 1 - Math.pow(1 - p, 3);
     ctx.beginPath();
     ctx.arc(x, y, (8 + ease * 28) * scale, 0, Math.PI * 2);
-    ctx.strokeStyle = `rgba(255,122,60,${(1 - ease) * 0.9})`;
+    ctx.strokeStyle = alpha(accent, (1 - ease) * 0.9);
     ctx.lineWidth = Math.max(1.5, 2.5 * scale * (1 - ease * 0.4));
     ctx.stroke();
   }
@@ -425,7 +429,7 @@ function drawCursor(ctx, x, y, { scale = 1, pressed = false, clickAge = -1, tilt
 }
 
 /** Renders the transparent smoothed-cursor overlay video at `bw x bh` @ `fps` into `outMov`. */
-async function renderCursorTrack(outMov, track, { bw, bh, fps }) {
+async function renderCursorTrack(outMov, track, { bw, bh, fps, accent }) {
   const cv = createCanvas(bw, bh);
   const ctx = cv.getContext('2d');
   const scale = Math.max(1, bw / 1400);
@@ -442,7 +446,7 @@ async function renderCursorTrack(outMov, track, { bw, bh, fps }) {
   for (const pt of track) {
     ctx.clearRect(0, 0, bw, bh);
     if (pt.x >= -0.05 && pt.x <= 1.05 && pt.y >= -0.05 && pt.y <= 1.05) {
-      drawCursor(ctx, pt.x * bw, pt.y * bh, { scale, pressed: pt.down, clickAge: pt.clickAge, tilt: pt.vx * 0.08 });
+      drawCursor(ctx, pt.x * bw, pt.y * bh, { scale, pressed: pt.down, clickAge: pt.clickAge, tilt: pt.vx * 0.08, accent });
     }
     const buf = Buffer.from(cv.data());
     if (!ff.stdin.write(buf)) await new Promise((r) => ff.stdin.once('drain', r));
@@ -789,7 +793,13 @@ export async function recordWeb(dir, { actions, width = 1920, height = 1080, sca
  * recording 120 Hz cursor/click telemetry to `cursor.json` for Screen-Studio-style cursor smoothing & auto-zoom.
  * Falls back to `/usr/sbin/screencapture` only if swiftc is unavailable.
  */
-export async function recordNative(dir, { app, windowId, display, seconds = 8, fps = 60, actions = null, script, showCursor = false, trimPauses = true, autoBlur = true, blurText = [], log = () => {} }) {
+export function recordNative(dir, o) {
+  // Brings an app to the front and clicks in it: two agents doing that at once would film each other's work.
+  return alone(path.join(dataRoot(), 'editor', 'screen.lock'), () => recordNativeAlone(dir, o),
+    { onWait: () => o.log?.('screen: another video is recording the screen, waiting for it') });
+}
+
+async function recordNativeAlone(dir, { app, windowId, display, seconds = 8, fps = 60, actions = null, script, showCursor = false, trimPauses = true, autoBlur = true, blurText = [], log = () => {} }) {
   fs.mkdirSync(dir, { recursive: true });
   const raw = path.join(dir, 'native.mov'), out = path.join(dir, 'recording.mp4');
   const cursorFile = path.join(dir, 'cursor.json');
@@ -905,21 +915,22 @@ export async function frameRecording(dir, kit, { W = 3840, H = 2160, push = 0.04
   let bw = Math.round(1600 * s), bh = Math.round(bw / ar);
   if (bh > 900 * s) { bh = Math.round(900 * s); bw = Math.round(bh * ar); }
   bw -= bw % 2; bh -= bh % 2;
-  const r = 16 * s, pad = Math.round(80 * s);
+  const theme = kit.theme || null;
+  const r = 16 * s * (theme ? cornerRatio(theme) : 1), pad = Math.round(80 * s);
   const mask = createCanvas(bw, bh), m = mask.getContext('2d');
   m.fillStyle = '#fff'; m.beginPath(); m.roundRect(0, 0, bw, bh, r); m.fill();
   const maskFile = path.join(dir, 'mask.png'); fs.writeFileSync(maskFile, await mask.encode('png'));
   const fr = createCanvas(bw + pad * 2, bh + pad * 2), f = fr.getContext('2d');
   f.shadowColor = 'rgba(0,0,0,.55)'; f.shadowBlur = 60 * s; f.shadowOffsetY = 20 * s;
-  f.fillStyle = '#121110'; f.beginPath(); f.roundRect(pad, pad, bw, bh, r); f.fill();
+  f.fillStyle = theme ? theme.colors.ink850 : '#121110'; f.beginPath(); f.roundRect(pad, pad, bw, bh, r); f.fill();
   const frameFile = path.join(dir, 'frame.png'); fs.writeFileSync(frameFile, await fr.encode('png'));
   const border = createCanvas(bw, bh), b = border.getContext('2d');
-  b.strokeStyle = 'rgba(239,233,225,.14)'; b.lineWidth = s; b.beginPath(); b.roundRect(s / 2, s / 2, bw - s, bh - s, r); b.stroke();
+  b.strokeStyle = theme ? alpha(theme.colors.cream, 0.14) : 'rgba(239,233,225,.14)'; b.lineWidth = s; b.beginPath(); b.roundRect(s / 2, s / 2, bw - s, bh - s, r); b.stroke();
   const borderFile = path.join(dir, 'border.png'); fs.writeFileSync(borderFile, await border.encode('png'));
 
   const out = path.join(dir, 'framed.mp4');
   const D = pr.duration;
-  const bg = kit.backgroundLoop;
+  const bg = theme ? await ensureLoop(kit, { log }) : kit.backgroundLoop;
   const totalFrames = Math.max(1, Math.round(D * outFps));
 
   // Resolve visual blur regions (explicit --blur-boxes + cached or fresh Apple Vision OCR blur.json).
@@ -949,7 +960,7 @@ export async function frameRecording(dir, kit, { W = 3840, H = 2160, push = 0.04
     const track = smoothCursorPath(cursorData.samples, cursorData.clicks || [], outFps, D);
     if (track.length) {
       cursorMov = path.join(dir, `.cursor-${process.pid}.mov`);
-      await renderCursorTrack(cursorMov, track, { bw, bh, fps: outFps });
+      await renderCursorTrack(cursorMov, track, { bw, bh, fps: outFps, accent: kit.theme?.colors.orange });
     }
     if (autoZoom && cursorData.clicks?.length) {
       // Map normalized window coordinates into framed 4K coordinates so zoom focuses accurately on the click.
@@ -977,7 +988,7 @@ export async function frameRecording(dir, kit, { W = 3840, H = 2160, push = 0.04
     ...(cursorMov ? ['-i', cursorMov] : []),
   ];
   const graph = [
-    `[0:v]fps=${outFps},scale=${W}:${H}:flags=lanczos,trim=duration=${D.toFixed(3)},setpts=PTS-STARTPTS,format=yuv444p10le,colorchannelmixer=rr=.7:gg=.7:bb=.7[bg]`,
+    `[0:v]fps=${outFps},scale=${W}:${H}:flags=lanczos,trim=duration=${D.toFixed(3)},setpts=PTS-STARTPTS,format=yuv444p10le${theme ? '' : ',colorchannelmixer=rr=.7:gg=.7:bb=.7'}[bg]`,
     `[1:v]fps=${outFps},scale=${bw}:${bh}:flags=lanczos,format=yuva444p10le[rv0]`,
     ...blurChains,
     ...(cursorMov ? [`[${recAfterBlur}][5:v]overlay=0:0:format=yuv444p10:shortest=1[rv]`] : [`[${recAfterBlur}]null[rv]`]),

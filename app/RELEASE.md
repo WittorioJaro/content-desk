@@ -1,12 +1,16 @@
-## What’s new in 0.4.0
+## What’s new in 0.5.0
 
-- **Much faster video editing & sidebar revisions.**
-  - **540p graphic previews during editing, automatic 4K masters at export:** `cdedit graphic render` renders lightweight 540p previews for fast visual review and timeline playback, then renders full 4K ProRes/H.264 masters automatically in parallel when you export.
-  - **Shared-browser batch graphics:** multi-graphic renders share a single headless Chromium instance, pipe PNG frames directly to ffmpeg, and decode only QA check frames. Cached Playwright headless shells are discovered automatically, and external brand-kit assets are cached locally to avoid macOS folder-permission stalls.
-  - **Faster drafts, proxies & batch edits:** partial draft renders slice cached voice audio and skip untouched overlays, overlay proxies encode in parallel with deduplication, web recordings default to 30 fps, and `cdedit batch` / `cdedit finish --no-changes` cut out repeated process startups.
-  - **Faster sidebar revisions:** the Edit sidebar pre-injects your pin, playhead, and timeline summary directly into the revision brief so the agent can act immediately without extra exploration turns. Your chosen model and effort level are always respected.
-- **Calibrated Standard preset & 7 new reusable HTML/GSAP motion templates.** Standard now targets a sharper, higher-cadence visual bar, backed by seven new built-in templates (`spec-card`, `chat-bubbles`, `toggle-reset`, `terminal-stack`, `packet-loss`, `coin-stack`, `disk-partition`).
-- **Update your Remote Edit host from your client Mac.** **Check for Updates…** (and the **Check host update…** button in Remote Edit) now checks your connected Remote Edit host alongside this Mac, verifies the signed release archive on the host, installs it when idle, restarts the host, and confirms when it comes back online. *(Hosts running 0.3.0 or older need one manual update to 0.4.0 to enable remote updates going forward.)*
+- **Work on several videos at once.** Write, Record, Edit, Publish and the new Brand are now areas of the whole app instead of steps of one video.
+  - **Edit** opens on all your videos, each with its picture, length and status. Select several to edit them with one brief or export them together. Three are edited at a time (you can change that) and the rest wait in line.
+  - Switch videos freely: each keeps its undo history, playhead, selection and unsent message for as long as the app is open. **⌃Tab** goes to the next one.
+  - **Record** can switch to the next video between takes, and a take can be moved to another video.
+- **Vertical shorts.** Mark a part of a finished video and press **Make short**, or let your agent **Find moments** and pick from its suggestions. Each short is its own 1080×1920 edit with captions, and the frame follows your face. Graphics, titles and B-roll stay in the wide video.
+- **Captions on the timeline.** They have their own row: double-click to edit one there or on the picture, drag to retime, split, merge or hide. A panel lists them all for proofreading, corrects a misheard word everywhere and has six styles. They follow your cuts, and export as `.srt` too.
+- **Brand page.** Describe a look and an agent designs it: colors, type, a moving background, motion graphics and captions, all shown live. Ask for changes, go back to an earlier version, or start from four ready-made styles. Pick a brand for each video or one for all new ones.
+- **Music and sound effects.** Agents can add background music and put effects on the beats of motion graphics, and you can do both by hand. The library starts with eight music beds and 34 effects; import your own or save new ones to reuse. Music gets quieter while you speak, and exports stay at -14 LUFS.
+- **Updates keep your macOS permissions.** After this update, macOS shouldn’t ask for the microphone and folders again each time.
+
+Remote Edit: update both Macs to use the new features from the other one.
 
 ## Install on an Apple silicon Mac
 

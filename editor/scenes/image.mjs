@@ -2,6 +2,7 @@
 // it in the editor; corners resize. props: { image: "/abs/path.png", width: 520 (logical px), frame: card | none,
 // radius: 18 }
 export const meta = { duration: 4, layer: 'over', label: 'image' };
+export const cues = [{ kind: 'in', at: '.12' }];
 export const fields = [
   { key: 'frame', type: 'select', label: 'Frame', options: [['card', 'Rounded, shadow'], ['none', 'As is']] },
   { key: 'radius', type: 'number', label: 'Corners', min: 0, max: 80, step: 2 },

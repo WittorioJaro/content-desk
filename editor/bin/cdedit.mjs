@@ -8,15 +8,19 @@ import path from 'node:path';
 import { loadMotionIndex, loadMotionUsage, planMotionSequence, materializeMotionGraphic, searchMotionLibrary } from '../lib/motion-library.mjs';
 import { galleryList, preview, publishDesign } from '../lib/gallery.mjs';
 import { motionIssues, motionPlacements } from '../lib/motion-edit.mjs';
-import { requireProject, loadSettings, saveSettings, requireBrandKit, brandKit, EDITOR_ROOT } from '../lib/config.mjs';
+import { requireProject, loadSettings, saveSettings, requireBrandKit, brandKit, kitForEdit, isBrandId, EDITOR_ROOT } from '../lib/config.mjs';
+import { brandCommand, BRAND_HELP } from '../lib/brand/cli.mjs';
+import { defaultBrand, describe as describeBrand } from '../lib/brand/store.mjs';
 import { trackEdit, saveEdit } from '../lib/timeline-store.mjs';
 import { UserError, readJSON, writeJSON, writeText, tc, parseTime, round3, which, FFMPEG, must } from '../lib/util.mjs';
+import { claimSourceIds } from '../lib/source-ids.mjs';
 import { probe } from '../lib/media.mjs';
 import { transcribeAll, audio16k } from '../lib/transcribe.mjs';
 import { analyzeSource, loadEnvelope } from '../lib/analyze.mjs';
 import { cutsMarkdown, planToClips, readPlan, summary as cutSummary, numbered, snapsInClips, unresolvedSnaps, auditCut, PACES } from '../lib/cut.mjs';
 import { render, renderFrame } from '../lib/render.mjs';
-import { cuesFor } from '../lib/captions.mjs';
+import { captionOp, captionFonts, describeCaptions, writeSrt, CAPTION_ACTIONS, CAPTION_LOOK_FLAGS, CAPTION_USAGE } from '../lib/caption-cli.mjs';
+import { createShort, listShorts, propose, readMoments, reframe, isShort, SHORTS_USAGE } from '../lib/shorts.mjs';
 import { makeProxies, mapLimit } from '../lib/proxy.mjs';
 import { makeFlat } from '../lib/flat.mjs';
 import * as sceneRender from '../lib/scene/render.mjs';
@@ -34,12 +38,15 @@ import { findFace } from '../lib/face.mjs';
 import { readWav16k, alignReference } from '../lib/refalign.mjs';
 import { mergeRanges, scoreCut, scoreMarkdown } from '../lib/cutscore.mjs';
 import { emptyEdit, layout, resolveOverlays, resolveZooms, outToSrc, srcToOut, check, fixSlivers, fixPushZooms, sceneContext, removeItem, syncPieces, splitClip, removeRange, removeClip, trimClip, cutsKey, needsRender, needsMasterRender, renderKey, VERSION, KINDS, OVERLAY_STYLES, PIP_POSITIONS, PIP_SHAPES, CAPTION_STYLES } from '../../app/ui/shared/timeline.mjs';
+import { resolveSounds } from '../../app/ui/shared/sounds.mjs';
+import { soundCommand, applySound, describeSound, SOUND_FLAGS } from '../lib/sound/commands.mjs';
+import { previewSounds, picture as soundPicture } from '../lib/sound/preview.mjs';
 import { HOUSE_STYLE, defaultStyleFields, isStylePath, houseValueForPath, validateStyleValue, inspectHouseStyle, recordStyleOverride, resetToHouseStyle } from '../../app/ui/shared/house-style.mjs';
 
 // ---- args -----------------------------------------------------------------------------------------------
 
 // Flags that never take a value, so `graphic render --preview g1` doesn't swallow the id.
-const SWITCHES = new Set(['all-stale', 'preview', 'quick', 'full', 'force', 'no-changes']);
+const SWITCHES = new Set(['draft', 'fresh', 'all-stale', 'preview', 'quick', 'full', 'force', 'no-changes', 'no-upper', 'no-loop', 'no-duck', 'to-end', 'favorite', 'no-favorite', 'no-link']);
 
 function parseArgs(argv) {
   const pos = [], flags = {};
@@ -65,6 +72,13 @@ function editStyle(P) {
   const brief = fs.existsSync(P.brief) ? fs.readFileSync(P.brief, 'utf8') : '';
   if (brief.startsWith('**Revision**')) return;
   return /^Style:\s*\*\*(standard|full|raw)\*\*/im.exec(brief)?.[1].toLowerCase();
+}
+
+/** The brand the brief names (`Brand: **Signal** (signal)`), when it's one that exists. */
+function briefBrand(P) {
+  const id = fs.existsSync(P.brief) ? /^Brand:\s.*\(([a-z0-9-]+)\)\s*$/im.exec(fs.readFileSync(P.brief, 'utf8'))?.[1] : null;
+  if (!id || !isBrandId(id)) return null;
+  try { return describeBrand(id).ready ? id : null; } catch { return null; }
 }
 
 function checkMotion(P, edit, report) {
@@ -98,6 +112,7 @@ async function overlayFiles(P, edit) {
     if (!fs.existsSync(f)) { if (onOfflineDrive(f)) offline.push(`${o.id} (${o.file})`); else files[o.file] = null; return; }
     try { const pr = await probe(f); files[o.file] = { duration: pr.duration, image: pr.image }; } catch { files[o.file] = null; }
   });
+  for (const s of edit.sounds || []) if (s.file && !fs.existsSync(P.abs(s.file))) files[s.file] = null;
   return { files, offline };
 }
 /** How long each overlay's file is (id -> seconds), so snapping its edges never runs past the end of it. */
@@ -109,7 +124,7 @@ function fileLengths(edit, files) {
 const offlineWarning = (offline) => (offline.length ? [`on a drive that isn't connected (fine to edit; connect it to export): ${offline.join(', ')}`] : []);
 /** An id nothing on the timeline uses yet: prefix + the lowest free number. */
 function freeId(edit, prefix) {
-  const ids = new Set([...(edit.overlays || []), ...(edit.zooms || []), ...(edit.clips || [])].map((x) => x.id));
+  const ids = new Set([...(edit.overlays || []), ...(edit.zooms || []), ...(edit.clips || []), ...(edit.sounds || [])].map((x) => x.id));
   let n = 1;
   while (ids.has(`${prefix}${n}`)) n++;
   return `${prefix}${n}`;
@@ -353,7 +368,7 @@ function applySet(edit, entries, f) {
   const reason = typeof f.reason === 'string' ? f.reason.trim() : '';
   const recorded = [];
   for (const [k, v] of entries) {
-    if (/^(clips|overlays|zooms|sources|version|rev|houseStyle|styleOverrides)$/.test(k)) {
+    if (/^(clips|overlays|zooms|sounds|sources|version|rev|houseStyle|styleOverrides)$/.test(k)) {
       throw new UserError(`set doesn't replace ${k} wholesale; use the specific commands`);
     }
     if (isStylePath(k)) {
@@ -398,6 +413,8 @@ const OP_FLAGS = {
   remove: '',
   clip: 'at from to in out',
   set: 'override reason',
+  sound: SOUND_FLAGS,
+  captions: `at text start end dur words ${CAPTION_LOOK_FLAGS}`,
 };
 /** One batch operation, checked: { op, id, f } with f shaped like the command's flags. */
 function readOp(item) {
@@ -411,8 +428,10 @@ function readOp(item) {
     const k = key.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`);
     if (!known.includes(k)) throw new UserError(`${op} doesn't take "${key}"${known[0] ? ` (it takes ${known.join(', ')})` : ''}`);
     if (v === false && k === 'sync') f.sync = 'false';
+    else if (v === false && op === 'sound' && ['loop', 'duck', 'to-end'].includes(k)) f[k] = 'false';
     else if (v != null && v !== false) f[k] = v;
   }
+  if (item.upper === false) f.upper = false;
   if (f.at && typeof f.at === 'object') f.at = `${f.at.src}@${f.at.t}`;
   return { op, id, f };
 }
@@ -456,8 +475,8 @@ async function renderScenes(jobs) {
  * `force(id)`: keep the render even if QA finds errors. `publish`: offer reusable designs to the Motion Gallery.
  */
 async function renderGraphics(P, ids, { previewOnly = false, dur, force = () => false, publish = false } = {}) {
-  const kit = requireBrandKit(loadSettings());
   const edit = fs.existsSync(P.timeline) ? readJSON(P.timeline) : null;
+  const kit = kitForEdit(edit), brandKey = kit.theme?.key || '';
   // Check every graphic before writing or rendering any of them.
   const plans = ids.map((id) => {
     const dir = path.join(P.graphics, id), on = graphicOnTimeline(P, edit, id), { placed } = on;
@@ -528,6 +547,8 @@ async function renderGraphics(P, ids, { previewOnly = false, dur, force = () => 
       o.renderKey = madeFrom;
       if (!previewOnly) o.masterRenderKey = madeFrom;
     }
+    if (brandKey) o.brandKey = brandKey; else delete o.brandKey;
+    if (!previewOnly) { if (brandKey) o.masterBrandKey = brandKey; else delete o.masterBrandKey; }
     changed = true;
   }
   if (changed) saveEdit(P, fresh);
@@ -538,15 +559,18 @@ async function renderGraphics(P, ids, { previewOnly = false, dur, force = () => 
   return infos;
 }
 
+/** What the project's brand draws like, for telling which graphics were made in another one. */
+const brandKeyOf = (edit) => kitForEdit(edit).theme?.key || '';
+
 /** Makes the export-size masters the timeline still needs. Returns the timeline to export. */
 async function renderMasters(P, edit) {
-  const due = (e) => (e.overlays || []).filter((o) => o.scene && (needsMasterRender(o) || !fs.existsSync(P.abs(o.file))));
+  const due = (e) => (e.overlays || []).filter((o) => o.scene && (needsMasterRender(o, brandKeyOf(e)) || !fs.existsSync(P.abs(o.file))));
   const todo = due(edit);
   if (!todo.length) return edit;
   const message = `Rendering ${todo.length} graphic${todo.length > 1 ? 's' : ''} at full size: ${todo.map((o) => o.id).join(', ')}`;
   if (flags.progress === 'json') console.log(JSON.stringify({ phase: 'graphics', message })); else log(message);
   // What's previewed already passed QA (or was kept on purpose): don't fail the export over it.
-  const seen = new Set(todo.filter((o) => !needsRender(o)).map((o) => o.id));
+  const seen = new Set(todo.filter((o) => !needsRender(o, brandKeyOf(edit))).map((o) => o.id));
   await renderGraphics(P, todo.map((o) => o.id), { force: (id) => seen.has(id) });
   const fresh = loadEdit(P), left = due(fresh);
   if (left.length) throw new UserError(`changed while rendering: ${left.map((o) => o.id).join(', ')}. Export again.`);
@@ -554,6 +578,28 @@ async function renderMasters(P, edit) {
 }
 
 // ---- commands -------------------------------------------------------------------------------------------
+
+/** What lib/sound/commands.mjs needs from here. */
+const soundTools = {
+  out, log, loadEdit, saveEdit,
+  project: () => requireProject(projectDir()),
+  projectOrNull: () => { try { return requireProject(projectDir()); } catch { return null; } },
+  hasEdit: (P) => fs.existsSync(P.timeline),
+  at: (P, edit) => ({ resolveAt: (f) => resolveAt(P, edit, f) }),
+  /** Saves unless the change broke something that was fine before. */
+  finish(P, edit, ids) {
+    const before = new Set(check(readJSON(P.timeline)).errors), bad = check(edit).errors.filter((e) => !before.has(e) || ids.some((id) => e.includes(`sound ${id}:`)));
+    if (bad.length) throw new UserError(`that would make edit.json invalid, so nothing was changed:\n- ${bad.join('\n- ')}`);
+    saveEdit(P, edit);
+  },
+  notes: (edit, ids) => check(edit).warnings.filter((w) => /sound|effect|music/.test(w) && (ids.some((id) => new RegExp(`(^|[^\\w-])${id}(?![\\w-])`).test(w)) || /effects in the/.test(w))).map((w) => `  ⚠ ${w}`),
+  picture: soundPicture,
+  async preview(P, edit) {
+    const T = flags.at != null || flags.say ? srcToOut(layout(edit), await resolveAt(P, edit, flags)).t : 0;
+    const r = await previewSounds(P, edit, { from: T, dur: flags.dur ? num(flags.dur, 'dur') : 12 });
+    out(r.text, r.data);
+  },
+};
 
 const commands = {
   async help() {
@@ -578,7 +624,18 @@ Project (all take --project <folder>; default: current folder)
   at OUT_TIME                                      one moment: source time, words said, what's on screen, free room
   check                                            validate edit.json (files, overlaps, house rules)
   style [show|reset]                               show house style & deviations, or reset look/sound to house style
-  captions [show|on|off] [--style pop|karaoke]     burned-in captions, word by word (off by default: only when asked)
+  captions [show|on|off] [--style ${CAPTION_STYLES.join('|')}] [--position bottom|middle|top|0.06..0.94]
+           [--size 0.5..2] [--words N] [--upper|--no-upper] [--color #…] [--accent #…]   ("auto" = the style's own)
+                                                   burned-in captions, word by word (off by default: only when asked)
+  captions list [--from T] [--to T]                every caption with its id, to proofread
+  captions set ID|TIME --text "…" [--start T] [--end T] [--style …]    change one
+  captions add TIME --text "…" [--dur S] | split ID|TIME [--at T] | merge ID|TIME (with the next)
+           | hide ID|TIME | reset ID|TIME|all      changed captions stay on their words through every recut
+  captions fix "misheard"="Right" ...              correct a word wherever it's said (empty: undo it)
+  captions srt [--out F]                           a subtitle file next to the exports
+  shorts [list] | add --from T --to T --title "…"   a vertical short from a part of the finished video (Shorts/<slug>/)
+  shorts propose --file F | moments                moments worth a short, for the person to pick from
+  shorts frame --x 0..1|auto [--clip ID]           in a short: where its frame sits across the recording
   set key=value ... [--override --reason "..."]    change settings (house-style look/sound keys require --override --reason)
   status --phase ID --message "..." [--skip a,b]   report progress to the app (phases: ${PHASES.map(([id]) => id).join(', ')})
 
@@ -596,7 +653,8 @@ Placing
   remove ID
   batch --ops JSON                                  several changes in one go (all or nothing; JSON on stdin works too):
            [{"op":"place","id":"g1","at":"A1@12"}, {"op":"zoom","at":"out@40","dur":3,"to":1.15},
-            {"op":"remove","id":"b2"}, {"op":"clip","action":"remove|split|trim",...}, {"op":"set","values":{...}}]
+            {"op":"remove","id":"b2"}, {"op":"sound","action":"add","sound":"pop-soft","on":"g1","offset":0.4}, {"op":"clip","action":"remove|split|trim",...}, {"op":"set","values":{...}},
+            {"op":"captions","action":"set","id":"k1","text":"…"}, {"op":"captions","action":"fix","words":{"misheard":"Right"}}]
            (same names as the commands' flags)
 
 Graphics (brand scenes, rendered with the motion kit)
@@ -610,6 +668,14 @@ Graphics (brand scenes, rendered with the motion kit)
                                                     preview + poster.jpg + beat-aware sheet.jpg + pixel QA, and the
                                                     full-size master (--full; agents get previews by default, and
                                                     the final export makes the masters it needs)
+
+Music and effects (cdedit sound help: all of it; gain is dB against the voice)
+  sound list ["words"] [--kind music|sfx]           the library
+  sound add ID|FILE --at T|--say "words"|--on OVERLAY [--offset S] [--gain dB]    put one on the timeline
+  sound auto [ID ...]                               fitting effects on the graphics' own beats
+  sound show | move | set | remove | attach | detach    what's there, and changing it
+  sound preview [--at T] [--dur S]                  how far under the voice it all is (numbers + picture)
+  sound new | make | import | save                  compose one, bring a file in, keep one for other videos
 
 B-roll library
   broll scan [--limit N]        index new clips (contact sheets); lists the ones still to describe
@@ -643,6 +709,7 @@ Look, check, export
   publish get | save --data JSON | draft [--agent A]  titles, thumbnails, description and timestamps (Publish/)
   finish --summary "..." [--no-changes]             check + previews + hand over to the app (--no-changes: only an
                                                    answer, the timeline wasn't touched)
+  ${BRAND_HELP.split('\n').join('\n  ')}
   settings [--brand-kit DIR] [--broll DIR]          per-Mac settings
   doctor                                            check the tools are installed`);
   },
@@ -663,6 +730,8 @@ Look, check, export
     out(rows.map(([k, v]) => `${v ? '✓' : '✗'} ${k}${v ? `: ${v}` : ''}`).join('\n'), Object.fromEntries(rows));
   },
 
+  async brand() { await brandCommand({ sub, pos, flags, out, log }); },
+
   async settings() {
     const patch = {};
     if (flags['brand-kit']) patch.brandKit = path.resolve(flags['brand-kit']);
@@ -673,6 +742,7 @@ Look, check, export
 
   async init() {
     const P = requireProject(projectDir());
+    if (isShort(P)) throw new UserError('This is a short: it is cut from its video, not from takes. Change its clips (cdedit clip), or make another with cdedit shorts add in the video.');
     let files = flags.source ? [].concat(flags.source).map((f) => path.resolve(f)) : [];
     if (!files.length && fs.existsSync(P.recordings)) {
       for (const d of fs.readdirSync(P.recordings).sort()) {
@@ -703,7 +773,12 @@ Look, check, export
     if (!existing) {
       edit.fps = first.fps; edit.width = first.width; edit.height = first.height;
       Object.assign(edit, defaultStyleFields());
+      // The brand picked for this video in the brief, else the one set for new videos. Without either (or with this
+      // Mac's own kit) nothing is written down, as before.
+      const picked = briefBrand(P) || defaultBrand();
+      if (picked !== 'kit' && (picked !== 'house' || path.resolve(loadSettings().brandKit) !== path.resolve(brandKit(loadSettings(), 'house').root))) edit.brand = picked;
     }
+    claimSourceIds(P, edit.sources);
     if (flags.title) edit.title = String(flags.title);
     if (!edit.title) {
       const vmd = path.join(P.root, 'Video.md');
@@ -731,8 +806,9 @@ Look, check, export
   async brief() {
     const P = requireProject(projectDir());
     const s = loadSettings();
+    const kit = brandKit(s, fs.existsSync(P.timeline) ? readJSON(P.timeline).brand : briefBrand(P) || defaultBrand());
     const text = fs.existsSync(P.brief) ? fs.readFileSync(P.brief, 'utf8') : '(no brief: edit with the defaults)';
-    out(`${text}\n\n---\nDefaults on this Mac: ${JSON.stringify(s.defaults)}\nBrand kit: ${s.brandKit}\nB-roll library: ${s.brollLibrary.join(', ')}`, { brief: text, settings: s });
+    out(`${text}\n\n---\nDefaults on this Mac: ${JSON.stringify(s.defaults)}\nBrand kit: ${kit.root}\nB-roll library: ${s.brollLibrary.join(', ')}`, { brief: text, settings: s });
   },
 
   async assets() {
@@ -882,9 +958,11 @@ Look, check, export
     for (const o of ovs) lines.push(`  ${o.id.padEnd(6)} ${o.kind.padEnd(11)} ${o.layer.padEnd(4)} ${tc(o.start)}–${tc(o.end)} (${o.dur.toFixed(1)}s${o.speed && o.speed !== 1 ? ` @${o.speed}×` : ''})  ${o.label || ''}${o.anchorCut ? '  ⚠ anchor cut' : ''}`);
     lines.push('zooms:');
     for (const z of zs) lines.push(`  ${z.id.padEnd(6)} ${(z.style || 'push').padEnd(5)} ${tc(z.start)}–${tc(z.end)} to ${z.to}`);
+    const snd = resolveSounds(edit, lay, ovs);
+    if (snd.length) lines.push('music and effects:', ...snd.map((s) => `  ${describeSound(edit, s.id)}`));
     const punch = lay.clips.filter((c) => c.zoom > 1).length;
     if (punch) lines.push(`punch-ins on ${punch} clips`);
-    out(lines.join('\n'), { duration: lay.duration, clips: lay.clips.length, overlays: ovs, zooms: zs });
+    out(lines.join('\n'), { duration: lay.duration, clips: lay.clips.length, overlays: ovs, zooms: zs, ...(snd.length ? { sounds: snd } : {}) });
   },
 
   /** Everything about one moment, for a quick change: the clip and words there, what's on screen, room around it. */
@@ -929,8 +1007,10 @@ Look, check, export
     if (cover) L.push(`the A-roll is covered here by ${cover.id} (${cover.kind}${cover.style === 'pip' ? ', you in a circle' : ', full screen'}) until ${tc(cover.end)}: a zoom on the A-roll won't show; changes to what's seen mean ${cover.id}`);
     L.push(`zooms within 6 s: ${zoomsHere.length ? zoomsHere.map((z) => `${z.id} ${z.style || 'push'} ${span(z)} to ${z.to}`).join('; ') : 'none'}`);
     L.push(`free on the full layer: ${free.full ? `${tc(free.full.from)}–${tc(free.full.to)}` : 'no (something is there)'}; over layer: ${free.over ? `${tc(free.over.from)}–${tc(free.over.to)}` : 'no'}`);
+    const heard = resolveSounds(edit, lay, ovs).filter((s) => !s.off && s.end > t - 3 && s.start < t + 3);
+    if (heard.length) L.push(`heard: ${heard.map((s) => describeSound(edit, s.id).replace(/ +/g, ' ')).join('; ')}`);
     if (cuts.length) L.push(`cuts nearby: ${cuts.map((x) => tc(x)).join(', ')}`);
-    out(L.join('\n'), { t: r2(t), source, clip: clip && { id: clip.id, start: clip.start, end: clip.end, zoom: clip.zoom || 1 }, before: before.join(' '), after: after.join(' '), onScreen, near, zooms: zoomsHere, free, cuts });
+    out(L.join('\n'), { t: r2(t), source, clip: clip && { id: clip.id, start: clip.start, end: clip.end, zoom: clip.zoom || 1 }, before: before.join(' '), after: after.join(' '), onScreen, near, zooms: zoomsHere, free, cuts, ...(heard.length ? { sounds: heard } : {}) });
   },
 
   async check() {
@@ -945,27 +1025,68 @@ Look, check, export
     if (r.errors.length) process.exitCode = 2;
   },
 
-  /** Burned-in captions (off by default): cdedit captions [show|on|off] [--style pop|karaoke]. */
+  /** Burned-in captions (off by default), and changing them: lib/caption-cli.mjs. */
   async captions() {
     const P = requireProject(projectDir()), edit = loadEdit(P);
-    if (sub === 'on') {
-      const style = flags.style || edit.captions?.style || 'pop';
-      if (!CAPTION_STYLES.includes(style)) throw new UserError(`--style is one of: ${CAPTION_STYLES.join(', ')}`);
-      edit.captions = { style };
+    const show = (o) => { const r = describeCaptions(P, edit, { ...flags, ...o }); out(r.text, r.data); };
+    if (!sub || sub === 'show') return show();
+    if (sub === 'list') return show({ full: true });
+    if (sub === 'srt') {
+      const r = await writeSrt(P, edit, flags.out);
+      return out(`${r.file} (${r.count} subtitles)`, r);
+    }
+    // The window draws captions with the same font files the export makes on its first render.
+    if (sub === 'fonts') { captionFonts(edit); return out('fonts ready', { ok: true }); }
+    if (!CAPTION_ACTIONS.includes(sub)) throw new UserError(CAPTION_USAGE);
+    const before = new Set(check(edit).errors);
+    const said = captionOp(P, edit, sub, pos[2], { ...flags, more: pos.slice(3) });
+    const bad = check(edit).errors.filter((e) => !before.has(e));
+    if (bad.length) throw new UserError(`not changed:\n- ${bad.join('\n- ')}`);
+    saveEdit(P, edit);
+    if (sub === 'on' && !JSON_OUT) { console.log(said); return show(); }
+    out(said, { captions: edit.captions || null });
+  },
+
+  /** Vertical shorts from this video: lib/shorts.mjs. */
+  async shorts() {
+    const P = requireProject(projectDir());
+    const span = (s) => `${tc(s.from, false)}–${tc(s.to, false)}`;
+    if (!sub || sub === 'list') {
+      const list = listShorts(P);
+      return out(list.length ? list.map((s) => `${s.slug.padEnd(30)} ${tc(s.duration, false)}  ${s.title}${s.from != null ? `  (from ${span(s)})` : ''}`).join('\n') : 'No shorts yet.', list);
+    }
+    const edit = loadEdit(P);
+    if (sub === 'add') {
+      let wanted;
+      if (flags.moments) {
+        const { moments } = readMoments(P, edit), ids = String(flags.moments).split(',');
+        wanted = ids.map((id) => moments.find((m) => m.id === id) || (() => { throw new UserError(`no proposal "${id}" (cdedit shorts moments)`); })());
+      } else {
+        if (flags.from == null || flags.to == null) throw new UserError(SHORTS_USAGE);
+        wanted = [{ from: parseTime(flags.from), to: parseTime(flags.to), title: typeof flags.title === 'string' ? flags.title : '' }];
+      }
+      const made = wanted.map((w) => createShort(P, edit, w));
+      return out(made.map((s) => `${s.folder}\n  "${s.title}", ${s.duration.toFixed(1)} s, 1080x1920, captions on${s.dropped.length ? `\n  left out (made for the wide frame): ${s.dropped.map((o) => o.label).join(', ')}` : ''}`).join('\n'), made);
+    }
+    if (sub === 'propose') {
+      const text = flags.file ? fs.readFileSync(path.resolve(String(flags.file)), 'utf8') : typeof flags.moments === 'string' ? flags.moments : null;
+      if (!text) throw new UserError(SHORTS_USAGE);
+      const moments = propose(P, edit, text);
+      return out(`saved ${moments.length}:\n${moments.map((m) => `  ${m.id} ${span(m)} ${m.title}`).join('\n')}`, moments);
+    }
+    if (sub === 'moments') {
+      const r = readMoments(P, edit);
+      return out(r.moments.length ? r.moments.map((m) => `${m.id} ${span(m)} ${m.title}: ${m.reason}`).join('\n') : 'No proposals.', r);
+    }
+    if (sub === 'frame') {
+      if (flags.x == null || flags.x === true) throw new UserError(SHORTS_USAGE);
+      reframe(edit, { x: flags.x === 'auto' ? null : num(flags.x, 'x'), clip: flags.clip });
+      const { errors } = check(edit);
+      if (errors.length) throw new UserError('not changed:\n- ' + errors.join('\n- '));
       saveEdit(P, edit);
-    } else if (sub === 'off') {
-      delete edit.captions;
-      saveEdit(P, edit);
-      return out('captions off', { captions: null });
-    } else if (sub && sub !== 'show') throw new UserError('usage: cdedit captions [show|on|off] [--style pop|karaoke]');
-    if (!edit.captions) return out('captions are off (turn them on with: cdedit captions on [--style pop|karaoke])', { captions: null });
-    const lay = layout(edit), cues = cuesFor(P, edit, lay);
-    if (!cues.length) throw new UserError('captions are on, but there are no words to show: run `cdedit transcribe` first');
-    const lines = [`captions on (${edit.captions.style}): ${cues.length} groups over ${tc(lay.duration)}, off while graphics, titles and lower thirds are up`];
-    for (const c of cues.slice(0, Number(flags.limit || 12))) lines.push(`  ${tc(c.start)}–${tc(c.end)}  ${c.words.map((w) => w.w).join(' ')}`);
-    if (cues.length > Number(flags.limit || 12)) lines.push(`  … (${cues.length - Number(flags.limit || 12)} more; --limit N)`);
-    lines.push('look at one with: cdedit frame --t <seconds>');
-    out(lines.join('\n'), { captions: edit.captions, cues });
+      return out(`framing ${flags.clip ? `of ${flags.clip} ` : ''}set to ${flags.x}`);
+    }
+    throw new UserError(SHORTS_USAGE);
   },
 
   async style() {
@@ -1057,6 +1178,11 @@ Look, check, export
     out(`removed ${sub}`);
   },
 
+  /** Music and sound effects: the library, the timeline and making new ones (lib/sound/commands.mjs). */
+  async sound() {
+    await soundCommand(sub, pos.slice(2), flags, soundTools);
+  },
+
   /** Several timeline changes in one go: all of them land, or none. */
   async batch() {
     const P = requireProject(projectDir()), edit = loadEdit(P);
@@ -1068,7 +1194,7 @@ Look, check, export
     const ops = jsonFlag(raw, 'ops');
     if (!Array.isArray(ops) || !ops.length) throw new UserError('--ops must be a JSON array with at least one operation');
     const before = new Set(check(edit).errors);
-    const placed = new Set(), zooms = new Set(), fixed = new Set(), used = [], lines = [];
+    const placed = new Set(), zooms = new Set(), sounds = new Set(), fixed = new Set(), used = [], lines = [];
     let cutsChanged = false;
     for (const [i, item] of ops.entries()) {
       try {
@@ -1091,6 +1217,13 @@ Look, check, export
           const msg = applyClip(edit, item.action, id, f);
           cutsChanged = true;
           lines.push(() => msg);
+        } else if (op === 'sound') {
+          for (const s of await applySound(P, edit, item.action, id, f, soundTools.at(P, edit))) { sounds.add(s); lines.push(() => describeSound(edit, s)); }
+          if (item.action === 'remove') lines.push(() => `removed ${id}`);
+        } else if (op === 'captions') {
+          if (!CAPTION_ACTIONS.includes(item.action)) throw new UserError(`captions takes "action": ${CAPTION_ACTIONS.join(', ')}`);
+          const msg = captionOp(P, edit, item.action, id ?? (item.action === 'split' ? undefined : f.at), f);
+          lines.push(() => `captions: ${msg}`);
         } else {
           const recorded = applySet(edit, Object.entries(item.values), f);
           lines.push(() => `set ${Object.entries(item.values).map(([k, v]) => `${k}=${JSON.stringify(v)}`).join(' ')}${recorded.length ? ' (house-style override recorded)' : ''}`);
@@ -1109,14 +1242,14 @@ Look, check, export
     }
     snapped.push(...fixPushZooms(edit, { only: free(cutsChanged ? (edit.zooms || []).map((z) => z.id) : [...zooms]) }));
     const { errors, warnings } = check(edit);
-    const touched = [...placed, ...zooms];
+    const touched = [...placed, ...zooms, ...sounds];
     const about = (m) => touched.some((id) => new RegExp(`(^|[^\\w-])${id.replace(/[^\w-]/g, '\\$&')}(?![\\w-])`).test(m));
     const bad = errors.filter((e) => !before.has(e) || about(e));
     if (bad.length) throw new UserError(`that would make edit.json invalid, so nothing was changed:\n- ${bad.join('\n- ')}`);
     saveEdit(P, edit);
     for (const file of used) broll.markUsed(file, P.title);
     const done = lines.map((line) => line());
-    const stale = edit.overlays.filter((o) => placed.has(o.id) && needsRender(o)).map((o) => o.id);
+    const stale = edit.overlays.filter((o) => placed.has(o.id) && needsRender(o, brandKeyOf(edit))).map((o) => o.id);
     const notes = warnings.filter(about), lay = layout(edit);
     out([
       `✓ ${ops.length} operation${ops.length > 1 ? 's' : ''} (${lay.clips.length} clips, ${tc(lay.duration)})`,
@@ -1160,7 +1293,7 @@ Look, check, export
       const previewOnly = !flags.full && !!(flags.preview || flags.quick || process.env.CDEDIT_AGENT);
       const ids = [...new Set(pos.slice(2))];
       if (flags['all-stale']) {
-        for (const o of loadEdit(P).overlays || []) if ((flags.full ? needsMasterRender : needsRender)(o) && !ids.includes(o.id)) ids.push(o.id);
+        for (const o of loadEdit(P).overlays || []) if ((flags.full ? needsMasterRender : needsRender)(o, brandKeyOf(loadEdit(P))) && !ids.includes(o.id)) ids.push(o.id);
         if (!ids.length) return out('nothing to render: every graphic is up to date', []);
       }
       if (!ids.length || ids.some((x) => !/^[A-Za-z][\w-]{0,31}$/.test(x))) throw new UserError('usage: cdedit graphic render <id> [<id> ...] [--all-stale] [--preview|--full] [--dur S] [--force]');
@@ -1172,8 +1305,8 @@ Look, check, export
     }
     if (!id || !/^[A-Za-z][\w-]{0,31}$/.test(id)) throw new UserError(`usage: cdedit graphic ${sub || 'new|render|still'} <id>`);
     const dir = path.join(P.graphics, id);
-    const kit = requireBrandKit(loadSettings());
     const edit = fs.existsSync(P.timeline) ? readJSON(P.timeline) : null;
+    const kit = kitForEdit(edit);
     if (sub === 'new') {
       const props = jsonFlag(flags.props, 'props') || {};
       let tpl = flags.template;
@@ -1350,7 +1483,7 @@ Look, check, export
       return out(`scanned ${id}: ${res.regions.length} sensitive region${res.regions.length === 1 ? '' : 's'} detected -> ${path.join(dir, 'blur.json')}`, res);
     }
     if (sub === 'frame') {
-      const kit = requireBrandKit(loadSettings());
+      const kit = kitForEdit(edit);
       const blurBoxes = flags['blur-boxes'] ? jsonFlag(flags['blur-boxes'], 'blur-boxes') : null;
       const r = await frameRecording(dir, kit, {
         W: edit?.width || 3840,
@@ -1435,7 +1568,7 @@ Look, check, export
     let edit = loadEdit(P);
     const codec = flags.codec || loadSettings().defaults.exportCodec || 'hevc';
     if (flags.draft) {
-      const stale = (edit.overlays || []).filter(needsRender).map((o) => o.id);
+      const stale = (edit.overlays || []).filter((o) => needsRender(o, brandKeyOf(edit))).map((o) => o.id);
       if (stale.length) throw new UserError(`not rendered yet, or changed since: ${stale.join(', ')}. Run: cdedit graphic render ${stale.join(' ')}`);
     } else edit = await renderMasters(P, edit);
     let last = 0;
@@ -1535,7 +1668,7 @@ Look, check, export
     r.warnings.push(...continuityChecks(edit));
     checkMotion(P, edit, r);
     r.warnings.push(...offlineWarning(offline));
-    const stale = (edit.overlays || []).filter(needsRender);
+    const stale = (edit.overlays || []).filter((o) => needsRender(o, brandKeyOf(edit)));
     if (stale.length) throw new UserError(`not finished, graphics changed since their preview: cdedit graphic render ${stale.map((o) => o.id).join(' ')}`);
     if (r.errors.length) throw new UserError(`not finished, edit.json has errors:\n- ${r.errors.join('\n- ')}`);
     jobUpdate(P.job, { phase: 'finish', message: 'Making previews' });

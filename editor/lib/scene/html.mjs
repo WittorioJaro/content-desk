@@ -22,6 +22,8 @@ import { createCanvas, loadImage } from '@napi-rs/canvas';
 import { readJSON, UserError } from '../util.mjs';
 import { ensureFonts, fontsDir, WEIGHTS, ITALICS, W, H, holdTime } from './runtime.mjs';
 import { sheetTimestamps, inspectFrame, evaluateSceneQA, frameDiff } from './qa.mjs';
+import { restyleHtml } from '../../../app/ui/shared/restyle.mjs';
+import { rgbOf } from '../../../app/ui/shared/theme.mjs';
 import { writeStills, renderSize, openEncoders, finishRender } from './render.mjs';
 
 const require = createRequire(import.meta.url);
@@ -75,7 +77,8 @@ export async function launchHtmlBrowser() {
 }
 
 /** @font-face CSS pointing to the static brand fonts prepared by ensureFonts(). */
-function brandFontCss() {
+function brandFontCss(kit) {
+  if (kit?.theme) return themeCss(kit.theme);
   const fdir = fontsDir();
   const rules = [];
   const add = (family, file, weight = 400, style = 'normal') => {
@@ -90,9 +93,64 @@ function brandFontCss() {
   add('Fira Mono 500', 'FiraMono-500.ttf', 400, 'normal');
   add('Fira Mono', 'FiraMono-400.ttf', 400, 'normal');
   add('Fira Mono', 'FiraMono-500.ttf', 500, 'normal');
-  return rules.join('\n') + `\n:root{--ink:#0b0a09;--ink-900:#0f0f0f;--ink-850:#121110;--cream:#efe9e1;--orange:#ff7a3c;--orange-hi:#ff9a5c;--ok:#6fcf97;--err:#ff6b5e;}
+  return rules.join('\n') + `\n:root{--ink:#0b0a09;--ink-900:#0f0f0f;--ink-850:#121110;--cream:#efe9e1;--orange:#ff7a3c;--orange-hi:#ff9a5c;--ok:#6fcf97;--err:#ff6b5e;--ink-rgb:11,10,9;--cream-rgb:239,233,225;--orange-rgb:255,122,60;--radius:24px;}
 *{box-sizing:border-box;transition:none !important;}
 html,body{margin:0;padding:0;width:1920px;height:1080px;overflow:hidden;font-family:"Rubik",sans-serif;color:var(--cream);-webkit-font-smoothing:antialiased;}`;
+}
+
+/**
+ * The same for a brand: its colors under the same variable names, and "Rubik" / "Fira Mono" pointing at its own
+ * fonts, so every scene written for the house look is set in the brand's type. New scenes can also say
+ * var(--font-display), var(--font-body) and var(--font-mono).
+ */
+function themeCss(theme) {
+  const C = theme.colors, st = theme.style, rules = [];
+  const face = (family, f, weight = f.weight) => rules.push(`@font-face{font-family:"${family}";src:url("${pathToFileURL(f.file).href}");font-weight:${weight};font-style:${f.italic ? 'italic' : 'normal'};font-display:block;}`);
+  for (const f of theme.faces) {
+    face(`Brand ${f.role}`, f);
+    if (f.role !== 'body') face(f.role === 'mono' ? 'Fira Mono' : 'Rubik', f);
+    if (f.role === 'body' && f.family !== theme.fonts.display) face(f.family, f);
+  }
+  return `${rules.join('\n')}
+:root{--ink:${C.ink};--ink-900:${C.ink900};--ink-850:${C.ink850};--ink-800:${C.ink800};--cream:${C.cream};--orange:${C.orange};--orange-hi:${C.orangeHi};--orange-lo:${C.orangeLo};--ok:${C.ok};--err:${C.err};--ink-rgb:${rgbOf(C.ink)};--cream-rgb:${rgbOf(C.cream)};--orange-rgb:${rgbOf(C.orange)};--radius:${st.corner}px;--font-display:"Brand display";--font-body:"Brand body";--font-mono:"Brand mono";}
+*{box-sizing:border-box;transition:none !important;font-synthesis:none;}
+html,body{margin:0;padding:0;width:1920px;height:1080px;overflow:hidden;font-family:"Rubik",sans-serif;color:var(--cream);-webkit-font-smoothing:antialiased;${st.case === 'upper' ? 'text-transform:uppercase;' : st.case === 'lower' ? 'text-transform:lowercase;' : ''}}
+#__cd-bg{position:fixed;inset:0;width:1920px;height:1080px;z-index:-1;}`;
+}
+
+/** The brand's timing for GSAP's eases, before the scene builds its timeline. Exits keep their own. */
+const FEEL_EASES = (feel) => {
+  const steps = (t) => (t >= 1 ? 1 : Math.floor(t * 5) / 5), back = window.gsap?.parseEase('back.out(1.4)');
+  const by = { snappy: (t) => 1 - Math.pow(1 - t, 6), calm: (t) => Math.sin((t * Math.PI) / 2), bouncy: back, stepped: steps }[feel];
+  if (by) for (const name of ['power2.out', 'power3.out', 'power4.out', 'expo.out', ...(feel === 'stepped' ? ['power3.inOut', 'back.out(1.5)', 'back.out(2)', 'back.out(2.4)'] : [])]) window.gsap.registerEase(name, by);
+};
+
+/** A full scene on the house background (or on plain ink) gets the brand's moving one instead. */
+const HOUSE_BACKDROP = /body\s*\{[^}]*background:[^}]*(?:#3b342e|var\(--ink\))/;
+
+/** The scene's page: the file itself, or for a brand a restyled copy beside it, gone once it's loaded. */
+function scenePage(dir, kit) {
+  const file = path.join(dir, 'scene.html');
+  if (!kit?.theme) return { file, backdrop: false, done() {} };
+  const src = fs.readFileSync(file, 'utf8'), copy = path.join(dir, `.scene-${kit.theme.key}-${process.pid}-${++copies}.html`);
+  fs.writeFileSync(copy, restyleHtml(src, kit.theme));
+  return { file: copy, backdrop: HOUSE_BACKDROP.test(src), done: () => fs.rmSync(copy, { force: true }) };
+}
+let copies = 0;
+
+async function paintBackdrop(page, theme, scale) {
+  await page.addStyleTag({ content: 'html{background:var(--ink) !important;}body{background:transparent !important;}' });
+  await page.evaluate(async ({ url, custom, theme, scale }) => {
+    const { makeBackground } = await import(url);
+    const cv = document.createElement('canvas');
+    cv.id = '__cd-bg'; cv.width = Math.round(1920 * scale); cv.height = Math.round(1080 * scale);
+    document.body.prepend(cv);
+    const ctx = cv.getContext('2d'), paint = makeBackground(theme, {
+      makeCanvas: (w, h) => Object.assign(document.createElement('canvas'), { width: w, height: h }),
+      custom: custom ? (await import(custom)).default : null,
+    });
+    window.__cdPaint = (t) => { ctx.setTransform(scale, 0, 0, scale, 0, 0); paint(ctx, t, { opacity: 0.85 }); };
+  }, { url: new URL('../../../app/ui/shared/backgrounds.mjs', import.meta.url).href, custom: theme.custom ? pathToFileURL(theme.custom).href : null, theme: { colors: theme.colors, fonts: theme.fonts, style: theme.style }, scale });
 }
 
 /**
@@ -131,9 +189,10 @@ const CLOCK_GUARD = ({ props, duration, fps, face, pipRect, layer }) => {
 };
 
 
-async function preparePage(page, dir, { props, duration, fps, face, pipRect, layer }) {
+async function preparePage(page, dir, { props, duration, fps, face, pipRect, layer, kit = null, scale = 1 }) {
   await page.addInitScript(CLOCK_GUARD, { props, duration, fps, face, pipRect, layer });
   await page.addInitScript({ path: path.join(GSAP_DIST, 'gsap.min.js') });
+  if (kit?.theme) await page.addInitScript(FEEL_EASES, kit.theme.style.motion.feel);
   const blocked = [];
   await page.route(/^https?:/, (route) => {
     const url = route.request().url();
@@ -142,10 +201,11 @@ async function preparePage(page, dir, { props, duration, fps, face, pipRect, lay
     blocked.push(url);
     return route.abort('blockedbyclient');
   });
-  const htmlFile = path.join(dir, 'scene.html');
-  await page.goto(pathToFileURL(htmlFile).href, { waitUntil: 'load', timeout: 30000 });
+  const src = scenePage(dir, kit);
+  try { await page.goto(pathToFileURL(src.file).href, { waitUntil: 'load', timeout: 30000 }); } finally { src.done(); }
   if (blocked.length) throw new UserError(`HTML scene fetched from the network, which renders can't depend on: ${[...new Set(blocked)].slice(0, 4).join(', ')}. Put fonts, images and scripts in the graphic's folder and use relative paths`);
-  await page.addStyleTag({ content: brandFontCss() });
+  await page.addStyleTag({ content: brandFontCss(kit) });
+  if (src.backdrop && layer !== 'over') await paintBackdrop(page, kit.theme, scale);
   if (layer === 'over') {
     await page.addStyleTag({ content: 'html,body{background:transparent !important;}' });
   }
@@ -179,6 +239,7 @@ async function preparePage(page, dir, { props, duration, fps, face, pipRect, lay
 async function seekPage(page, t, duration, props) {
   await page.evaluate(({ t, duration, props }) => {
     if (window.__cdSetNow) window.__cdSetNow(t * 1000);
+    if (window.__cdPaint) window.__cdPaint(t);
     for (const a of document.getAnimations({ subtree: true })) {
       try { a.pause(); a.currentTime = t * 1000; } catch {}
     }
@@ -264,7 +325,7 @@ export async function renderHtmlScene(dir, o) {
   let page = null, enc = null;
   try {
     page = await browser.newPage({ viewport: { width: W, height: H }, deviceScaleFactor: scale, colorScheme: 'dark' });
-    await preparePage(page, dir, { props, duration, fps, face: o.face || null, pipRect: o.pipRect || null, layer });
+    await preparePage(page, dir, { props, duration, fps, face: o.face || null, pipRect: o.pipRect || null, layer, kit: o.kit, scale });
     if (o.gallery && cfg.layer === 'over') await page.addStyleTag({ content:'body{background:linear-gradient(130deg,#444a52,#181720)!important}' });
     // The screenshots go to ffmpeg as they are: PNG alpha is straight, so unlike canvas pixels nothing is unpremultiplied.
     enc = openEncoders(dir, { ...size, over, fps, input: ['-f', 'image2pipe', '-c:v', 'png'], pre: PNG_FRAMES });
@@ -318,7 +379,7 @@ export async function htmlStill(dir, t, out, o) {
   const browser = await launchHtmlBrowser();
   try {
     const page = await browser.newPage({ viewport: { width: W, height: H }, deviceScaleFactor: scale, colorScheme: 'dark' });
-    await preparePage(page, dir, { props, duration, fps: o.fps || 30, face: o.face || null, pipRect: o.pipRect || null, layer });
+    await preparePage(page, dir, { props, duration, fps: o.fps || 30, face: o.face || null, pipRect: o.pipRect || null, layer, kit: o.kit, scale });
     await seekPage(page, t, duration, props);
     const png = await page.screenshot({ type: 'png', omitBackground: layer === 'over', animations: 'allow' });
     if (layer === 'over') {

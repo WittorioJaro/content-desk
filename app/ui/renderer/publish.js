@@ -23,7 +23,7 @@ let kit = null;        // publish.json, with paths and issues worked out (publis
 let titles = [], description = '', stamps = ''; // what's in the fields now
 let shown = { title: 0, thumb: 0 };
 let error = null, drafting = false, adding = null, before = null;
-let host = { posted: () => false, togglePosted() {}, toast() {}, title: () => '' };
+let host = { posted: () => false, togglePosted() {}, toast() {}, title: () => '', go() {} };
 const ui = {};
 
 const toast = (...a) => host.toast(...a);
@@ -95,6 +95,15 @@ export const publishStep = {
     }
     draw();
     if (!error) panel().load();
+  },
+  /** Nothing to publish yet: says what comes here. */
+  none() {
+    if (id) flush();
+    id = state = kit = null;
+    visible = false;
+    const card = h('div', 'pb-problem');
+    card.append(h('h2', '', 'Nothing to publish yet'), h('p', '', 'Videos show up here once they’re edited: titles and thumbnails to test, a description with timestamps, and the archive.'), button('ev-btn', 'Go to Edit', () => host.go('edit', null)));
+    root.replaceChildren(card);
   },
   leave() {
     if (!visible) return;
@@ -410,13 +419,14 @@ function handoff() {
   const file = final && (state.exports || []).find((e) => e.name === final.name);
   if (file) step(`${file.name} · ${fileSize(file.size)}`, button('ev-btn sm', state.remote ? 'Save the video to this Mac' : 'Show the video', () => take(file.path), { ic: state.remote ? 'download' : 'folder' }));
   else if (state.archived?.offloaded) step('The finished video is in the archive.');
-  else step('No finished video yet.', button('ev-btn sm', 'Export it in Edit', () => document.querySelector('#steps .step[data-step="edit"]').click()));
+  else step('No finished video yet.', button('ev-btn sm', 'Export it in Edit', () => host.go('edit', id)));
   step('Upload it in YouTube Studio, with title A, thumbnail A and the description.', button('ev-btn sm', 'Open YouTube Studio', () => desk.openLink(UPLOAD), { ic: 'link' }));
   if (titles.filter((t) => t.trim()).length > 1 || kit.thumbnails.length > 1) {
     step('In the video’s details, choose A/B Testing and add the others. YouTube keeps the one people watch longest.');
   }
+  // A piece is posted once, with its video; its shorts have no mark of their own.
   const on = host.posted(id);
-  step(on ? 'Marked as posted.' : 'When it’s live:', button(`ev-btn sm${on ? ' ghost' : ''}`, on ? 'Not posted after all' : 'Mark as posted', async () => { await host.togglePosted(id); if (visible) handoff(); }, { ic: on ? 'undo' : 'check' }));
+  if (!id.includes('/')) step(on ? 'Marked as posted.' : 'When it’s live:', button(`ev-btn sm${on ? ' ghost' : ''}`, on ? 'Not posted after all' : 'Mark as posted', async () => { await host.togglePosted(id); if (visible) handoff(); }, { ic: on ? 'undo' : 'check' }));
   s.replaceChildren(head, list);
 }
 

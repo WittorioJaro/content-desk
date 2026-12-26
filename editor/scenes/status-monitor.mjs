@@ -2,6 +2,7 @@
 // drawing closed around it, and a green online status dot popping in. For "always on", reliability or 24/7 systems.
 // props: { icon?: "server", label?: "always on", readyAt?: 1.6 }
 export const meta = { duration: 4.5, layer: 'full', label: 'status monitor' };
+export const cues = [{ kind: 'in', at: '.12' }, { kind: 'success', at: 'clamp(or(readyAt,1.6),.9,max(1.2,D-1.5))' }];
 export const catalog = {
   kind: 'graphic',
   category: 'system',
