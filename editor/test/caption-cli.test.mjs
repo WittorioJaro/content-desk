@@ -42,7 +42,7 @@ test('an agent proofreads: list, set by id and by time, fix, split, merge, hide,
   assert.match(run('captions', 'set', '1', '--text', 'x').stderr, /captions are off/);
   good('captions', 'on', '--style', 'boxed', '--position', 'top', '--size', '1.2', '--accent', '#33c9a6', '--words', '3', '--no-upper');
   assert.deepEqual(read().captions, { style: 'boxed', position: 'top', size: 1.2, accent: '#33c9a6', words: 3, upper: false });
-  assert.match(good('captions', 'fix', 'cloud=Claude'), /Claude.*1 caption/);
+  assert.match(good('captions', 'fix', 'cloud=Claude'), /Claude.*1 place\b/);
   assert.match(good('captions', 'list'), /A1@0\.5 .*We asked Claude/);
   assert.match(good('captions', 'set', '0:00.8', '--text', 'We asked Claude Code'), /k1 .*We asked Claude Code/);
   // The automatic id still finds it once it's changed.
