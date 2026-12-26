@@ -13,8 +13,10 @@ import * as TL from '../shared/timeline.mjs';
 import * as HS from '../shared/house-style.mjs';
 import * as CAP from '../shared/captions.mjs';
 import * as Host from './scenehost.js';
+import { copyAttached } from '../shared/sounds.mjs';
 import { interacting, onSettle } from './stable.js';
 import { createPlayer, webCodecsSupported } from './player.js';
+import { createSoundUI, soundLines } from './soundui.js';
 
 const desk = window.desk;
 const $ = (s, r = document) => r.querySelector(s);
@@ -34,11 +36,11 @@ function ago(iso) {
 }
 const KIND_NAME = { graphic: 'Graphic', title: 'Title', 'lower-third': 'Lower third', broll: 'B-roll', screen: 'Screen recording', image: 'Image' };
 const STYLES = {
-  raw: { name: 'Raw', blurb: 'Only clear mistakes cut, natural pauses. Little or nothing on top.', zooms: false, graphics: false, broll: false, screens: false },
-  standard: { name: 'Standard', blurb: 'Natural pauses, sparse subtle zooms and a visual beat every ~12–18 s: floating and full-frame motion graphics, B-roll, screen demos.', zooms: true, graphics: true, broll: true, screens: true },
-  full: { name: 'Full', blurb: 'Fast and visual: frequent zooms, graphics, B-roll and screen recordings.', zooms: true, graphics: true, broll: true, screens: true },
+  raw: { name: 'Raw', blurb: 'Only clear mistakes cut, natural pauses. Little or nothing on top.', zooms: false, graphics: false, broll: false, screens: false, music: false, sfx: false },
+  standard: { name: 'Standard', blurb: 'Natural pauses, sparse subtle zooms and a visual beat every ~12–18 s: floating and full-frame motion graphics, B-roll, screen demos.', zooms: true, graphics: true, broll: true, screens: true, music: false, sfx: true },
+  full: { name: 'Full', blurb: 'Fast and visual: frequent zooms, graphics, B-roll and screen recordings.', zooms: true, graphics: true, broll: true, screens: true, music: true, sfx: true },
 };
-const EXTRAS = [['zooms', 'Zooms'], ['graphics', 'Graphics & titles'], ['broll', 'B-roll'], ['screens', 'Screen recordings']];
+const EXTRAS = [['zooms', 'Zooms'], ['graphics', 'Graphics & titles'], ['broll', 'B-roll'], ['screens', 'Screen recordings'], ['music', 'Music'], ['sfx', 'Sound effects']];
 
 // ---------- state ----------
 let projectId = null;
@@ -98,9 +100,20 @@ function derive({ preview = false } = {}) {
   zms = TL.resolveZooms(edit, lay);
   fullPlan = TL.fullTransitionPlan(ovs, fps());
   T = clamp(T, 0, Math.max(0, lay.duration - 0.001));
+  SU.derive(!preview);
   if (!preview) syncEngine();
 }
 
+
+// Music and effects: the row, the inspector, the library section and what plays them (soundui.js).
+const SU = createSoundUI({
+  desk, store, media, tc, toast, change: (...a) => change(...a), select: (...a) => select(...a), field, slider, block, libPress, locked,
+  play: () => play(), pause: () => pause(), seek: (t) => seek(t), removeSel: () => removeSel(), diag: (m) => diag(m),
+  run: (args, tag) => desk.edit.run(projectId, args, tag), saved: () => saving,
+  refreshLibrary: () => { if (built && visible && !sel) renderSide(); },
+  get projectId() { return projectId; }, get edit() { return edit; }, get lay() { return lay; }, get ovs() { return ovs; }, get T() { return T; },
+  get pps() { return curPps(); }, get scroll() { return E.scroll; }, get transcripts() { return loadWords.cache || {}; }, get toolkitOk() { return !!S?.toolkit?.ok; },
+});
 const goTo = (step) => document.querySelector(`#steps .step[data-step="${step}"]`)?.click();
 
 // ---------- loading ----------
@@ -255,7 +268,8 @@ async function loadWords() {
   for (const c of lay.clips) {
     for (const w of cache[c.src] || []) if (w.s >= c.in - 0.02 && w.s < c.out) words.push({ w: w.w, t: c.start + Math.max(0, w.s - c.in), src: c.src, s: w.s });
   }
-  if (built && curPps() >= 18) renderTimeline();
+  SU.derive();
+  if (built && (curPps() >= 18 || SU.list.length)) renderTimeline();
 }
 
 // ---------- view ----------
@@ -344,7 +358,7 @@ function parseBrief(md) {
 function composeBrief(b) {
   const st = STYLES[b.style];
   const yes = (k) => (b[k] ? 'yes' : 'no');
-  return `# Edit brief\n\nStyle: **${b.style}** (${st.blurb})\n\n- Zooms: ${yes('zooms')}\n- Graphics, titles and lower thirds: ${yes('graphics')}\n- B-roll: ${yes('broll')}\n- Screen recordings: ${yes('screens')}\n\n## Instructions\n${b.text.trim() || '(none)'}\n`;
+  return `# Edit brief\n\nStyle: **${b.style}** (${st.blurb})\n\n- Zooms: ${yes('zooms')}\n- Graphics, titles and lower thirds: ${yes('graphics')}\n- B-roll: ${yes('broll')}\n- Screen recordings: ${yes('screens')}\n- Music: ${yes('music')}\n- Sound effects: ${yes('sfx')}\n\n## Instructions\n${b.text.trim() || '(none)'}\n`;
 }
 let briefDraft = null;
 let resumeDraft = '';
@@ -696,7 +710,7 @@ function renderBrief() {
   const p = panes.brief;
   if (!briefDraft) {
     const saved = store.get('editBrief', { style: 'standard', ...STYLES.standard });
-    briefDraft = { style: saved.style || 'standard', zooms: saved.zooms ?? true, graphics: saved.graphics ?? true, broll: saved.broll ?? true, screens: saved.screens ?? true, text: parseBrief(S.brief) };
+    briefDraft = { style: saved.style || 'standard', zooms: saved.zooms ?? true, graphics: saved.graphics ?? true, broll: saved.broll ?? true, screens: saved.screens ?? true, music: saved.music ?? !!STYLES[saved.style]?.music, sfx: saved.sfx ?? !!STYLES[saved.style || 'standard']?.sfx, text: parseBrief(S.brief) };
   }
   const b = briefDraft;
   if (held(p)) return;
@@ -707,7 +721,7 @@ function renderBrief() {
   for (const [k, st] of Object.entries(STYLES)) {
     const c = h('button', `ev-style${b.style === k ? ' on' : ''}`);
     c.append(h('b', '', st.name), h('span', '', st.blurb));
-    c.addEventListener('click', () => { b.style = k; Object.assign(b, { zooms: st.zooms, graphics: st.graphics, broll: st.broll, screens: st.screens }); paint(); });
+    c.addEventListener('click', () => { b.style = k; Object.assign(b, { zooms: st.zooms, graphics: st.graphics, broll: st.broll, screens: st.screens, music: st.music, sfx: st.sfx }); paint(); });
     styles.append(c);
   }
   card.append(styles);
@@ -749,7 +763,7 @@ function renderBrief() {
   card.append(h('p', 'ev-fine', hasClips() ? 'A new edit replaces the current timeline. To change a few things, use “Ask for changes” in the editor instead.' : 'Takes about 10–25 minutes for a 10-minute take. You can leave this step meanwhile.'));
   p.append(card);
   async function start() {
-    store.set('editBrief', { style: b.style, zooms: b.zooms, graphics: b.graphics, broll: b.broll, screens: b.screens });
+    store.set('editBrief', { style: b.style, zooms: b.zooms, graphics: b.graphics, broll: b.broll, screens: b.screens, music: b.music, sfx: b.sfx });
     go.disabled = true;
     const pid = projectId;
     const files = attached();
@@ -1434,9 +1448,9 @@ function buildEditor() {
   E.va = h('video', 'on'); E.vb = h('video');
   for (const v of [E.va, E.vb]) { v.playsInline = true; v.preload = 'auto'; v.disablePictureInPicture = true; }
   E.aroll.append(E.stageCanvas, E.va, E.vb);
-  wc = webCodecsSupported() ? createPlayer(E.stageCanvas, { onFrame: () => { if (!playing) drawPip(true); }, onDiag: diag }) : null;
+  wc = webCodecsSupported() ? createPlayer(E.stageCanvas, { onFrame: () => { if (!playing) drawPip(true); }, onDiag: diag, sounds: SU.player }) : null;
   // Rebind only an active player when macOS reports a change of audio route.
-  navigator.mediaDevices?.addEventListener('devicechange', () => wc?.outputChanged());
+  navigator.mediaDevices?.addEventListener('devicechange', () => { wc?.outputChanged(); SU.player.rest(true); });
   E.ovs = h('div', 'ev-ovs');
   E.gfxFull = h('canvas', 'ev-gfx full');
   E.gfxOver = h('canvas', 'ev-gfx over');
@@ -1502,6 +1516,7 @@ function buildEditor() {
 let mediaReleased = false;
 function releaseMedia() {
   if (!built) return;
+  SU.reset();
   wc?.release();
   E.stageCanvas?.classList.remove('on');
   for (const v of [E.va, E.vb]) {
@@ -1774,6 +1789,7 @@ function play(r = 1) {
   if (playing && r === rate) return;
   if (r > 0 && T >= lay.duration - 0.05) seek(0);
   setRate(r);
+  SU.hush();
   playing = true;
   clockAt = 0;
   if (wcOn()) {
@@ -1798,6 +1814,7 @@ function pause() {
     if (wcOn()) T = wc.T;
   }
   A.el?.pause(); B.el?.pause();
+  SU.player.rest();
   for (const r of ovEls.values()) if (r.el.tagName === 'VIDEO') r.el.pause();
   renderTransport();
   frame(true);
@@ -1819,11 +1836,11 @@ function glide(mediaT, dt, now, lo, hi) {
   if (T < before - 0.05 || T > before + 0.5) diag(`playhead jumped ${tc(before)} → ${tc(T)} (clip ${A.clip}, element at ${A.el.currentTime.toFixed(2)} s)`);
 }
 function tick(now) {
-  try { advanceFrame(now); }
+  try { advanceFrame(now); if (playing && !wcEnabled()) SU.player.follow(T, A.el?.paused || A.el?.seeking ? 0 : rate); }
   catch(e) {
     diag('Playback paused: '+String(e));
     playing=false;
-    wc?.pause(); A.el?.pause(); B.el?.pause();
+    wc?.pause(); A.el?.pause(); B.el?.pause(); SU.player.rest();
     for (const {el} of ovEls.values()) el.pause?.();
     renderTransport();
     toast('Playback paused. Press play to resume. '+String(e), 'error');
@@ -2500,6 +2517,7 @@ function timelineText({ edit, lay, ovs, zms }, max = CONTEXT_LINES) {
     ...ovs.slice(0, nOvs).map((o) => `  ${overlayLine(o)}`),
     ...(nZooms ? ['  zooms:', ...zms.slice(0, nZooms).map((z) => `  ${zoomLine(z)}`)] : []),
     ...(left.length ? [`  … ${left.join(' and ')} not listed: cdedit timeline`] : []),
+    ...soundLines(edit, lay, ovs, stamp),
   ].join('\n');
 }
 /**
@@ -2640,7 +2658,8 @@ const ROWS = [
   ['over', 'Titles & text', 'On top of the picture: titles, text, lower thirds, your logos', null, 0.15],
   ['full', 'B-roll & graphics', 'Full-frame: B-roll, animations, screen recordings', 34, 0.25],
   ['zoom', 'Zooms', 'Push-ins and punch-ins on the A-roll', 22, 0],
-  ['aroll', 'A-roll', 'Your takes, cut. Drag a clip’s edge to trim it; B for the blade', 64, 0.6],
+  ['aroll', 'A-roll', 'Your takes, cut. Drag a clip’s edge to trim it; B for the blade', 64, 0.55],
+  ['sound', 'Music & sound', 'Music on top, sound effects under it', () => SU.rowHeight(), 0.05],
 ];
 const LANE = 28;
 // ---------- the timeline's height: drag its top edge (double-click: default / tall) ----------
@@ -2650,7 +2669,7 @@ let tlExtra = clamp(Number(store.get(TL_KEY, 0)) || 0, 0, 2000);
 /** Row heights for `nLanes` title lanes: { rows (grid template), lane (one title lane's height) }. */
 function tlRows(nLanes) {
   const n = Math.max(1, nLanes), e = tlExtra;
-  const px = Object.fromEntries(ROWS.map(([k, , , base, share]) => [k, (base ?? n * LANE + 6) + Math.round(e * share)]));
+  const px = Object.fromEntries(ROWS.map(([k, , , base, share]) => [k, ((typeof base === 'function' ? base() : base) ?? n * LANE + 6) + Math.round(e * share)]));
   return { rows: `24px ${ROWS.map(([k]) => `${px[k]}px`).join(' ')}`, lane: (px.over - 6) / n };
 }
 /** The most the timeline can grow and still leave room for the picture. */
@@ -2684,7 +2703,7 @@ function buildTimelineShell() {
   E.tl.append(timelineGrip());
   E.heads = h('div', 'tl-heads');
   E.heads.append(h('div', 'tl-head ruler-head'));
-  for (const [k, name, tip] of ROWS) { const d = h('div', `tl-head ${k}`, name); d.title = tip; E.heads.append(d); }
+  for (const [k, name, tip] of ROWS) { const d = h('div', `tl-head ${k}`, name); d.title = tip; E.heads.append(d); if (k === 'sound') SU.buildHead(d); }
   E.scroll = h('div', 'tl-scroll');
   E.inner = h('div', 'tl-inner');
   E.ruler = h('div', 'tl-ruler');
@@ -2693,6 +2712,7 @@ function buildTimelineShell() {
   for (const [k] of ROWS) { E.rows[k] = h('div', `tl-row ${k}`); E.inner.append(E.rows[k]); }
   E.arollCv = h('canvas', 'tl-aroll-cv');
   E.rows.aroll.append(E.arollCv);
+  SU.buildRow(E.rows.sound);
   E.range = h('div', 'tl-range');
   E.playhead = h('div', 'tl-playhead');
   E.snapline = h('div', 'tl-snap');
@@ -2711,7 +2731,7 @@ function buildTimelineShell() {
   tools.append(l, rr);
   E.tl.append(E.heads, E.scroll, tools);
   E.scroll.addEventListener('pointerdown', onTimelineDown);
-  E.scroll.addEventListener('scroll', () => { cancelAnimationFrame(E.arollRaf); E.arollRaf = requestAnimationFrame(drawAroll); });
+  E.scroll.addEventListener('scroll', () => { cancelAnimationFrame(E.arollRaf); E.arollRaf = requestAnimationFrame(() => { drawAroll(); SU.drawWave(); }); });
   E.scroll.addEventListener('wheel', (e) => {
     if (!e.ctrlKey && !e.metaKey) return;
     e.preventDefault();
@@ -2741,6 +2761,7 @@ function setPps(v, { anchor, x } = {}) {
   renderTimeline();
   E.scroll.scrollLeft = a * curPps() - px;
   drawAroll();
+  SU.drawWave();
 }
 const xOf = (t) => t * curPps();
 
@@ -2822,6 +2843,7 @@ function renderTimeline() {
   tlLayoutDirty = true;
   playhead();
   drawAroll();
+  SU.renderRow();
   E.zoomFit.classList.toggle('on', pps == null);
   renderTools();
 }
@@ -2968,6 +2990,7 @@ function snapPoints(excludeId) {
     }
   }
   for (const z of zms) if (z.id !== excludeId) pts.push(z.start, z.end);
+  for (const s of SU.list) if (s.id !== excludeId && s.kind === 'music') pts.push(s.start, s.end);
   for (const w of words) pts.push(w.t);
   if (marks.in != null) pts.push(marks.in);
   if (marks.out != null) pts.push(marks.out);
@@ -3011,12 +3034,13 @@ function onTimelineDown(e) {
   const type = target.dataset.type, id = target.dataset.id;
   select({ type, id }, { reveal: false });
   if (locked()) { if (type === 'clip') seek(t0); return; }
-  const grip = e.target.classList.contains('grip') ? (e.target.classList.contains('l') ? 'start' : 'end') : 'move';
+  const fade = e.target.classList.contains('fade') && (e.target.classList.contains('in') ? 'fadeIn' : 'fadeOut');
+  const grip = fade || (e.target.classList.contains('grip') ? (e.target.classList.contains('l') ? 'start' : 'end') : 'move');
   if (type === 'clip' && grip === 'move') { seek(t0); return; }
   e.preventDefault();
   const base = JSON.stringify(edit);
   const x0 = e.clientX;
-  const item = type === 'clip' ? lay.clips.find((c) => c.id === id) : (type === 'overlay' ? ovs : zms).find((o) => o.id === id);
+  const item = type === 'clip' ? lay.clips.find((c) => c.id === id) : (type === 'overlay' ? ovs : type === 'sound' ? SU.list : zms).find((o) => o.id === id);
   const pts = type === 'clip' ? [] : snapPoints(id);
   let draft = null, moved = false;
   const maxDur = type === 'overlay' ? mediaDuration(item) : null;
@@ -3030,6 +3054,8 @@ function onTimelineDown(e) {
     if (type === 'clip') {
       if (grip === 'start') TL.trimClip(draft, id, { in: item.in + dt });
       else TL.trimClip(draft, id, { out: item.out + dt });
+    } else if (type === 'sound') {
+      hit = SU.drag(draft, item, grip, dt, (t) => snap(t, pts, useSnap));
     } else if (grip === 'move') {
       const len = item.end - item.start;
       const a = snap(item.start + dt, pts, useSnap), b = snap(item.end + dt, pts, useSnap);
@@ -3289,6 +3315,7 @@ function findSel() {
   if (!sel || !edit) return null;
   if (sel.type === 'clip') return lay.clips.find((c) => c.id === sel.id);
   if (sel.type === 'zoom') return zms.find((z) => z.id === sel.id);
+  if (sel.type === 'sound') return SU.list.find((s) => s.id === sel.id);
   return ovs.find((o) => o.id === sel.id);
 }
 /**
@@ -3331,12 +3358,13 @@ function removeSel() {
 }
 function duplicateSel() {
   const it = findSel();
+  if (it && sel.type === 'sound' && !locked()) return SU.duplicate(it.id);
   if (!it || sel.type !== 'overlay' || locked()) return;
   const o = (edit.overlays || []).find((q) => q.id === it.id);
   if (o.scene) return addElement('copy', { from: o, at: it.end });
   const id = freshId(o.kind === 'screen' ? 'r' : 'b');
   const at = TL.outToSrc(lay, Math.min(it.end, lay.duration - 0.5));
-  if (change((d) => { d.overlays.push({ ...JSON.parse(JSON.stringify(o)), id, at: { src: at.src, t: at.t }, user: true }); })) select({ type: 'overlay', id });
+  if (change((d) => { d.overlays.push({ ...JSON.parse(JSON.stringify(o)), id, at: { src: at.src, t: at.t }, user: true }); copyAttached(d, o.id, id); })) select({ type: 'overlay', id });
 }
 
 // ---------- side panel: the library, or the inspector of what's selected ----------
@@ -3482,7 +3510,7 @@ function loadLibrary() {
 }
 window.addEventListener?.('focus', () => {
   if (visible && !library?.busy && current==='editor') {
-    library=null;
+    library=null; SU.reload();
     if (current==='editor' && !sel) renderSide();
   }
 });
@@ -3502,6 +3530,7 @@ function libraryPanel() {
   }
   sec.append(grid);
   wrap.append(sec);
+  wrap.append(SU.libraryPanel());
   const files = h('section', 'ev-sec');
   files.append(h('h4', '', 'Your files'));
   loadLibrary();
@@ -3567,7 +3596,7 @@ async function addElement(tpl, { props, at = T, label, transform, from } = {}) {
   if (from) for (const k of ['props', 'transform', 'anim']) if (from[k]) o[k] = JSON.parse(JSON.stringify(from[k]));
   if (props && from) o.props = { ...(o.props || {}), ...props };
   if (transform) o.transform = transform;
-  if (change((d) => { (d.overlays ||= []).push(o); d.rev = (d.rev || 0) + 1; })) {
+  if (change((d) => { (d.overlays ||= []).push(o); if (from) copyAttached(d, from.id, id); d.rev = (d.rev || 0) + 1; })) {
     pause();
     // Into it, past its entrance, so you see what you added.
     const start = TL.srcToOut(lay, o.at).t;
@@ -3583,6 +3612,7 @@ async function addElement(tpl, { props, at = T, label, transform, from } = {}) {
 /** Adds a library item at output time `at`; resolves to the new overlay's id. */
 function libAdd(item, { at = T } = {}) {
   if (item.kind === 'tpl') return addElement(item.tpl, { at });
+  if (item.kind === 'sound') return SU.add(item.item, { at });
   if (item.kind === 'img') return addElement('image', { props: { image: item.file }, label: item.name, at });
   return addMedia(item.a, at);
 }
@@ -3592,7 +3622,7 @@ function dropTarget(x, y) {
   let r = inside(E.stage);
   if (r) { const k = 1920 / r.width; return { where: 'stage', p: { x: (x - r.left) * k, y: (y - r.top) * k } }; }
   r = inside(E.scroll);
-  if (r) return { where: 'timeline', t: clamp((x - r.left + E.scroll.scrollLeft) / curPps(), 0, Math.max(0, lay.duration - 0.5)) };
+  if (r) return { where: 'timeline', t: clamp((x - r.left + E.scroll.scrollLeft) / curPps(), 0, Math.max(0, lay.duration - 0.5)), on: document.elementFromPoint(x, y)?.closest?.('.tl-block.ovl')?.dataset.id };
   return null;
 }
 function libPress(el, item, onClick) {
@@ -3644,6 +3674,7 @@ function libPress(el, item, onClick) {
  * that moment; a recording made with you goes where it was recorded, nearest to it).
  */
 async function libDrop(item, tg) {
+  if (item.kind === 'sound') { SU.add(item.item, tg.where === 'timeline' ? { at: tg.t, on: tg.on } : {}); return; }
   if (tg.where === 'timeline') { libAdd(item, { at: tg.t }); return; }
   const id = await libAdd(item, { at: T });
   if (!id || item.kind === 'media' || item.full) return;
@@ -3743,6 +3774,7 @@ function inspector(it) {
     sec.append(h('p', 'ev-hint', 'Drag its edges on the timeline to trim it. ⌘B cuts at the playhead.'));
     return sec;
   }
+  if (sel.type === 'sound') return SU.inspector(it, sec, top);
   const isZoom = sel.type === 'zoom';
   top.append(h('span', `ev-badge k-${isZoom ? 'zoom' : it.kind}`, isZoom ? 'Zoom' : it.user && it.scene ? 'Your element' : KIND_NAME[it.kind] || it.kind));
   if (!isZoom && (rendering.has(it.id) || TL.needsRender(it))) top.append(h('span', 'ev-badge busy', rendering.has(it.id) ? 'Rendering…' : 'Changed'));
@@ -3803,8 +3835,7 @@ function inspector(it) {
   return sec;
 }
 /** A range slider with its value beside it; `onInput(value)` on every move. Returns [slider, value label]. */
-function slider(min, max, step, value, fmt, onInput) {
-  const neutral = min <= 0 && max >= 0 ? 0 : min; // double-click goes back to it
+function slider(min, max, step, value, fmt, onInput, neutral = min <= 0 && max >= 0 ? 0 : min) { // neutral: double-click goes back to it
   const sl = h('input', 'ev-range'); sl.type = 'range'; sl.min = String(min); sl.max = String(max); sl.step = String(step); sl.value = String(value);
   sl.disabled = locked();
   const val = h('b', 'ev-val', fmt(value));
@@ -4297,6 +4328,7 @@ export const editStep = {
     }
     if (needsReset) {
       if (hostChanged || forceReset) { releaseMedia(); Host.reset(); lastMediaBase = ''; }
+      SU.reset();
       flat = null; flatTried = ''; clearTimeout(flatTimer); edit = null; S = null; lastOpenError = null; lastAssetMtimes = ''; undoStack = []; redoStack = []; sel = null; T = 0; briefDraft = null; resumeDraft = ''; forceBrief = false; savedRev = 0; savedContent = null; saveError = null; wordsKey = ''; exportState = null; marks = { in: null, out: null }; library = null; if (built) E.loaded = null;
       review = true; if (built) { panes.editor.classList.add("review"); E.loaded = null; }
     }
@@ -4327,7 +4359,7 @@ export const editStep = {
   get state() {
     return {
       S, edit, review, view: current, T, sel, playing, rate, lay, ovs, zms, pps: curPps(), words: words.length, notes, marks, mode, snapping,
-      rendering: [...rendering], pending: rendersPending(), live: Host.ready(), strips: Object.keys(strips),
+      sounds: SU.list, soundState: SU.player.state, soundLibrary: SU.library, rendering: [...rendering], pending: rendersPending(), live: Host.ready(), strips: Object.keys(strips),
       engine: wcOn() ? 'webcodecs' : (flatOn() ? 'video-flat' : 'video-ab'),
       engineReady: wcOn(),
     };
@@ -4339,6 +4371,7 @@ export const editStep = {
   addElement: (tpl, o) => addElement(tpl, o),
   editOverlay: (id, fn) => editOverlay(id, fn),
   elemRect: (id) => { const o = ovs.find((x) => x.id === id); return o ? elemRect(o) : null; },
+  addSound: (id, o) => SU.add(SU.library.items.find((i) => i.id === id), o),
   toggleExport: (on) => toggleExport(on),
   exportNow: () => doExport(),
   toggleKeys: (on) => toggleKeys(on),

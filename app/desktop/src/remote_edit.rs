@@ -1911,4 +1911,16 @@ mod tests {
 
         host.stop();
     }
+
+    #[test]
+    fn sound_runs_remotely_but_only_on_the_projects_own_files() {
+        let run = |a: &[&str]| allowed_remote_run(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert!(run(&["sound", "list", "--json", "compact"]));
+        assert!(run(&["sound", "import", "Media/My ding.wav"]));
+        assert!(run(&["sound", "edit", "a", "--name=Rain, take 2..."]));
+        for bad in ["/etc/passwd", "~/x.wav", "../other/x.wav", "Media/../../x.wav", "--file=/etc/passwd", "--file=../x"] {
+            assert!(!run(&["sound", "import", bad]), "{bad}");
+        }
+        assert!(!run(&["finish"]));
+    }
 }
