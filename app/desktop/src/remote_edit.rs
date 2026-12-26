@@ -36,7 +36,7 @@ const MAX_HOST_CONNS: usize = 64;
 const SSE_KEEPALIVE: Duration = Duration::from_secs(15);
 
 const ALLOWED_REMOTE_RUN_CMDS: &[&str] = &[
-    "flat", "strip", "graphic", "proxy", "assets", "render", "gallery", "archive", "publish",
+    "flat", "strip", "graphic", "proxy", "assets", "render", "gallery", "archive", "publish", "captions",
 ];
 
 // ---- Config ------------------------------------------------------------------------------------------------

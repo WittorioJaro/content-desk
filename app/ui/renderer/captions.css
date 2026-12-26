@@ -1,0 +1,79 @@
+/* Captions: their row on the timeline, typing in place, and the side panel (captions-panel.js). */
+
+/* The row. Many blocks side by side, so they're quieter than an overlay's: a fill, no outline. */
+.tl-block.cue { --c: #8FB8D8; top: 3px; bottom: 3px; border-color: transparent; border-radius: 5px; }
+.tl-block.cue::before { opacity: .2; }
+.tl-block.cue:hover::before { opacity: .3; }
+.tl-block.cue .lbl { font-size: 11px; font-weight: 450; color: #dbe6ee; padding: 0 6px; }
+.tl-block.cue.edited { border-color: rgba(143,184,216,.55); }
+.tl-block.cue.off { background: none; border: 1px dashed var(--e-line-2); }
+.tl-block.cue.off::before { display: none; }
+.tl-block.cue.off .lbl { color: var(--e-t3); text-decoration: line-through; }
+.tl-block.cue .here { position: absolute; top: 0; bottom: 0; background: rgba(143,184,216,.4); pointer-events: none; }
+.tl-cap-off { position: sticky; left: 8px; height: 100%; width: max-content; display: flex; align-items: center; padding-left: 8px; font-size: 11.5px; color: var(--e-t3); }
+:where(#edit-view) .tl-cap-add { display: inline-flex; align-items: center; gap: 5px; height: 20px; padding: 0 9px; border-radius: 6px; border: 1px dashed var(--e-line-2); font-size: 11.5px; color: var(--e-t2); }
+.tl-cap-add:hover { color: var(--e-t1); border-color: rgba(255,255,255,.28); }
+.tl-cap-add:disabled { opacity: .45; }
+.tl-cap-type { position: absolute; top: 1px; bottom: 1px; box-sizing: border-box; z-index: 7; padding: 0 8px; border-radius: 6px; border: 1px solid var(--e-amber); outline: none; background: #1d1d21; color: var(--e-t1); font: 500 12px var(--sans); box-shadow: 0 4px 16px rgba(0,0,0,.5); }
+
+.tl-ticks { position: absolute; inset: 0; pointer-events: none; }
+
+/* Typing on the picture, where the caption is. */
+.ev-cap-type { position: absolute; left: 50%; transform: translate(-50%, -50%); z-index: 9; box-sizing: border-box; max-width: 94%; padding: .14em .4em; text-align: center; border: 1px solid var(--e-amber); border-radius: 8px; outline: none; background: rgba(11,10,9,.82); color: #efe9e1; }
+
+/* The panel. */
+.ev-side-tabs { display: flex; margin: 4px 0 6px; }
+.ev-side-tabs button, .ev-seg.wide button { flex: 1; }
+.ev-seg.wide { display: flex; margin-bottom: 10px; }
+.ev-caps { padding: 8px 0 14px; }
+.ev-caps.text { flex: 1 1 0; min-height: 300px; display: flex; flex-direction: column; padding-bottom: 0; }
+.ev-caps > .ev-btn { margin-top: 12px; }
+.ev-caps .ev-hint.tight { margin: 0 0 4px; text-align: right; }
+.ev-caps-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
+.ev-caps-head h4 { margin: 0; font-size: 13px; font-weight: 600; }
+:where(#edit-view) .ev-switch { display: inline-flex; align-items: center; gap: 7px; font-size: 12px; color: var(--e-t2); }
+.ev-switch i { width: 28px; height: 16px; border-radius: 9px; background: var(--e-4); position: relative; transition: background .15s; }
+.ev-switch i::after { content: ''; position: absolute; left: 2px; top: 2px; width: 12px; height: 12px; border-radius: 50%; background: var(--e-t1); transition: transform .15s; }
+.ev-switch.on i { background: var(--e-ember); }
+.ev-switch.on i::after { transform: translateX(12px); }
+.ev-switch:disabled { opacity: .45; }
+
+.ev-cap-fix { display: grid; grid-template-columns: 1fr auto 1fr auto; align-items: center; gap: 6px; }
+.ev-cap-fix > span { color: var(--e-t3); font-size: 12px; }
+.ev-cap-fix .ev-input { min-width: 0; height: 28px; font-size: 12.5px; }
+.ev-cap-chips { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 8px; max-height: 78px; overflow: auto; }
+.ev-cap-chip { display: inline-flex; align-items: center; gap: 5px; padding: 1px 2px 1px 8px; border-radius: 6px; background: var(--e-2); font-size: 11.5px; }
+.ev-cap-chip s { color: var(--e-t3); }
+.ev-cap-chip b { font-weight: 500; color: var(--e-t1); }
+.ev-cap-chip .ev-icon { width: 18px; height: 18px; }
+
+.ev-cap-list { flex: 1; min-height: 0; overflow: auto; margin: 10px -8px 0; padding-bottom: 40px; border-top: 1px solid var(--e-line); scrollbar-width: thin; }
+.ev-cap-line { position: relative; display: grid; grid-template-columns: 46px 1fr 22px; align-items: center; height: 30px; padding: 0 4px 0 8px; border-radius: 6px; content-visibility: auto; contain-intrinsic-height: 30px; }
+.ev-cap-line:hover { background: var(--e-1); }
+.ev-cap-line.now { background: var(--e-2); }
+:where(#edit-view) .ev-cap-t { font: 11px var(--e-mono); color: var(--e-t3); text-align: left; padding: 0; }
+.ev-cap-t:hover, .ev-cap-line.now .ev-cap-t { color: var(--e-amber); }
+.ev-cap-line input { min-width: 0; width: 100%; box-sizing: border-box; height: 24px; padding: 0 6px; border: 1px solid transparent; border-radius: 5px; background: none; outline: none; color: var(--e-t1); font: 13px var(--sans); text-overflow: ellipsis; }
+.ev-cap-line input:focus { background: var(--e-1); border-color: rgba(255,181,71,.6); }
+.ev-cap-line.edited::before { content: ''; position: absolute; left: 0; top: 13px; width: 4px; height: 4px; border-radius: 50%; background: #8FB8D8; }
+.ev-cap-line.off input { color: var(--e-t3); text-decoration: line-through; }
+.ev-cap-line .ev-icon { width: 20px; height: 20px; opacity: 0; }
+.ev-cap-line:hover .ev-icon, .ev-cap-line.off .ev-icon { opacity: 1; }
+
+.ev-cap-styles { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 8px; }
+:where(#edit-view) .ev-cap-style { display: grid; gap: 0; padding: 0 0 6px; border-radius: 9px; border: 1px solid var(--e-line-2); background: var(--e-1); overflow: hidden; text-align: center; font-size: 12px; color: var(--e-t2); }
+.ev-cap-style canvas { width: 100%; height: auto; aspect-ratio: 136 / 46; margin-bottom: 6px; background: linear-gradient(135deg, #3a383d, #242327); }
+.ev-cap-style:hover { border-color: rgba(255,255,255,.28); }
+.ev-cap-style.on { border-color: var(--e-ember); color: var(--e-t1); }
+.ev-cap-style:disabled { opacity: .5; }
+.ev-color { width: 34px; height: 24px; padding: 0; border: 1px solid var(--e-line-2); border-radius: 6px; background: none; }
+.ev-color::-webkit-color-swatch-wrapper { padding: 2px; }
+.ev-color::-webkit-color-swatch { border: 0; border-radius: 4px; }
+
+.ev-badge.k-caption { background: rgba(143,184,216,.18); color: #8FB8D8; }
+.ev-cap-words { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 8px; }
+:where(#edit-view) .ev-cap-word { padding: 3px 8px; border-radius: 6px; background: var(--e-2); font-size: 12.5px; color: var(--e-t2); }
+.ev-cap-word:hover { background: var(--e-3); color: var(--e-t1); }
+.ev-cap-word.on { background: rgba(255,181,71,.16); color: var(--e-amber); }
+:where(#edit-view) .ev-link { font-size: 12.5px; color: var(--e-t1); text-decoration: underline; text-decoration-color: var(--e-line-2); text-underline-offset: 3px; }
+.ev-link:hover { text-decoration-color: currentColor; }

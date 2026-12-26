@@ -16,7 +16,7 @@
 //     zooms:    [ { id: "z1", at: { src, t }, dur: 2.5, to: 1.15, focus: [0.5, 0.42], style: "push" | "punch" } ],
 //     grade:    { look: "warm-cinema", strength: 0.5 },
 //     audio:    { preset: "dji-mic-2", lufs: -14, truePeak: -1 },
-//     captions?: { style: "pop" | "karaoke" },   (burned-in captions from the transcript; absent = off)
+//     captions?: { style, on?, position?, size?, …, cues?, fix? },   (burned-in captions; absent = off: caption-rules.mjs)
 //     notes?:   "what the agent did and why"
 //   }
 //
@@ -33,6 +33,7 @@
 // `masterRenderKey` is what the master in `file` was made from (needsMasterRender).
 
 import { defaultStyleFields, inspectHouseStyle } from './house-style.mjs';
+import { captionErrors } from './caption-rules.mjs';
 
 export const VERSION = 1;
 export const KINDS = ['graphic', 'title', 'lower-third', 'broll', 'screen', 'image'];
@@ -51,7 +52,7 @@ export function overlaySpeed(o) {
 /** Entrance/exit styles for an element (`anim.in` / `anim.out`); "default" is the scene's own. */
 export const ANIMS = ['default', 'none', 'fade', 'rise', 'pop', 'slide', 'wipe'];
 /** Burned-in caption styles (`edit.captions.style`); see captions.mjs. */
-export const CAPTION_STYLES = ['pop', 'karaoke'];
+export { CAPTION_STYLES } from './caption-rules.mjs';
 
 /** What a scene overlay's render is made from: re-render when it changes. */
 export function renderKey(o) {
@@ -725,7 +726,7 @@ export function check(edit, { files } = {}) {
     if (!(s.duration > 0)) E(`source ${k} has no duration`);
   }
   if (!(edit.clips || []).length) E('no clips: the A-roll is empty (run `cdedit cut apply`)');
-  if (edit.captions != null && !CAPTION_STYLES.includes(edit.captions?.style)) E(`captions.style must be one of ${CAPTION_STYLES.join(', ')} (cdedit captions on --style …)`);
+  for (const m of captionErrors(edit)) E(m);
   for (const c of edit.clips || []) {
     uniq(c.id, 'clip');
     const s = sources[c.src];

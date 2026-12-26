@@ -16,7 +16,7 @@ import { transcribeAll, audio16k } from '../lib/transcribe.mjs';
 import { analyzeSource, loadEnvelope } from '../lib/analyze.mjs';
 import { cutsMarkdown, planToClips, readPlan, summary as cutSummary, numbered, snapsInClips, unresolvedSnaps, auditCut, PACES } from '../lib/cut.mjs';
 import { render, renderFrame } from '../lib/render.mjs';
-import { cuesFor } from '../lib/captions.mjs';
+import { captionOp, captionFonts, describeCaptions, writeSrt, CAPTION_ACTIONS, CAPTION_LOOK_FLAGS, CAPTION_USAGE } from '../lib/caption-cli.mjs';
 import { makeProxies, mapLimit } from '../lib/proxy.mjs';
 import { makeFlat } from '../lib/flat.mjs';
 import * as sceneRender from '../lib/scene/render.mjs';
@@ -39,7 +39,7 @@ import { HOUSE_STYLE, defaultStyleFields, isStylePath, houseValueForPath, valida
 // ---- args -----------------------------------------------------------------------------------------------
 
 // Flags that never take a value, so `graphic render --preview g1` doesn't swallow the id.
-const SWITCHES = new Set(['all-stale', 'preview', 'quick', 'full', 'force', 'no-changes']);
+const SWITCHES = new Set(['all-stale', 'preview', 'quick', 'full', 'force', 'no-changes', 'no-upper']);
 
 function parseArgs(argv) {
   const pos = [], flags = {};
@@ -398,6 +398,7 @@ const OP_FLAGS = {
   remove: '',
   clip: 'at from to in out',
   set: 'override reason',
+  captions: `at text start end dur words ${CAPTION_LOOK_FLAGS}`,
 };
 /** One batch operation, checked: { op, id, f } with f shaped like the command's flags. */
 function readOp(item) {
@@ -413,6 +414,7 @@ function readOp(item) {
     if (v === false && k === 'sync') f.sync = 'false';
     else if (v != null && v !== false) f[k] = v;
   }
+  if (item.upper === false) f.upper = false;
   if (f.at && typeof f.at === 'object') f.at = `${f.at.src}@${f.at.t}`;
   return { op, id, f };
 }
@@ -578,7 +580,15 @@ Project (all take --project <folder>; default: current folder)
   at OUT_TIME                                      one moment: source time, words said, what's on screen, free room
   check                                            validate edit.json (files, overlaps, house rules)
   style [show|reset]                               show house style & deviations, or reset look/sound to house style
-  captions [show|on|off] [--style pop|karaoke]     burned-in captions, word by word (off by default: only when asked)
+  captions [show|on|off] [--style ${CAPTION_STYLES.join('|')}] [--position bottom|middle|top|0.06..0.94]
+           [--size 0.5..2] [--words N] [--upper|--no-upper] [--color #…] [--accent #…]   ("auto" = the style's own)
+                                                   burned-in captions, word by word (off by default: only when asked)
+  captions list [--from T] [--to T]                every caption with its id, to proofread
+  captions set ID|TIME --text "…" [--start T] [--end T] [--style …]    change one
+  captions add TIME --text "…" [--dur S] | split ID|TIME [--at T] | merge ID|TIME (with the next)
+           | hide ID|TIME | reset ID|TIME|all      changed captions stay on their words through every recut
+  captions fix "misheard"="Right" ...              correct a word wherever it's said (empty: undo it)
+  captions srt [--out F]                           a subtitle file next to the exports
   set key=value ... [--override --reason "..."]    change settings (house-style look/sound keys require --override --reason)
   status --phase ID --message "..." [--skip a,b]   report progress to the app (phases: ${PHASES.map(([id]) => id).join(', ')})
 
@@ -596,7 +606,8 @@ Placing
   remove ID
   batch --ops JSON                                  several changes in one go (all or nothing; JSON on stdin works too):
            [{"op":"place","id":"g1","at":"A1@12"}, {"op":"zoom","at":"out@40","dur":3,"to":1.15},
-            {"op":"remove","id":"b2"}, {"op":"clip","action":"remove|split|trim",...}, {"op":"set","values":{...}}]
+            {"op":"remove","id":"b2"}, {"op":"clip","action":"remove|split|trim",...}, {"op":"set","values":{...}},
+            {"op":"captions","action":"set","id":"k1","text":"…"}, {"op":"captions","action":"fix","words":{"misheard":"Right"}}]
            (same names as the commands' flags)
 
 Graphics (brand scenes, rendered with the motion kit)
@@ -945,27 +956,26 @@ Look, check, export
     if (r.errors.length) process.exitCode = 2;
   },
 
-  /** Burned-in captions (off by default): cdedit captions [show|on|off] [--style pop|karaoke]. */
+  /** Burned-in captions (off by default), and changing them: lib/caption-cli.mjs. */
   async captions() {
     const P = requireProject(projectDir()), edit = loadEdit(P);
-    if (sub === 'on') {
-      const style = flags.style || edit.captions?.style || 'pop';
-      if (!CAPTION_STYLES.includes(style)) throw new UserError(`--style is one of: ${CAPTION_STYLES.join(', ')}`);
-      edit.captions = { style };
-      saveEdit(P, edit);
-    } else if (sub === 'off') {
-      delete edit.captions;
-      saveEdit(P, edit);
-      return out('captions off', { captions: null });
-    } else if (sub && sub !== 'show') throw new UserError('usage: cdedit captions [show|on|off] [--style pop|karaoke]');
-    if (!edit.captions) return out('captions are off (turn them on with: cdedit captions on [--style pop|karaoke])', { captions: null });
-    const lay = layout(edit), cues = cuesFor(P, edit, lay);
-    if (!cues.length) throw new UserError('captions are on, but there are no words to show: run `cdedit transcribe` first');
-    const lines = [`captions on (${edit.captions.style}): ${cues.length} groups over ${tc(lay.duration)}, off while graphics, titles and lower thirds are up`];
-    for (const c of cues.slice(0, Number(flags.limit || 12))) lines.push(`  ${tc(c.start)}–${tc(c.end)}  ${c.words.map((w) => w.w).join(' ')}`);
-    if (cues.length > Number(flags.limit || 12)) lines.push(`  … (${cues.length - Number(flags.limit || 12)} more; --limit N)`);
-    lines.push('look at one with: cdedit frame --t <seconds>');
-    out(lines.join('\n'), { captions: edit.captions, cues });
+    const show = (o) => { const r = describeCaptions(P, edit, { ...flags, ...o }); out(r.text, r.data); };
+    if (!sub || sub === 'show') return show();
+    if (sub === 'list') return show({ full: true });
+    if (sub === 'srt') {
+      const r = await writeSrt(P, edit, flags.out);
+      return out(`${r.file} (${r.count} subtitles)`, r);
+    }
+    // The window draws captions with the same font files the export makes on its first render.
+    if (sub === 'fonts') { captionFonts(); return out('fonts ready', { ok: true }); }
+    if (!CAPTION_ACTIONS.includes(sub)) throw new UserError(CAPTION_USAGE);
+    const before = new Set(check(edit).errors);
+    const said = captionOp(P, edit, sub, pos[2], { ...flags, more: pos.slice(3) });
+    const bad = check(edit).errors.filter((e) => !before.has(e));
+    if (bad.length) throw new UserError(`not changed:\n- ${bad.join('\n- ')}`);
+    saveEdit(P, edit);
+    if (sub === 'on' && !JSON_OUT) { console.log(said); return show(); }
+    out(said, { captions: edit.captions || null });
   },
 
   async style() {
@@ -1091,6 +1101,10 @@ Look, check, export
           const msg = applyClip(edit, item.action, id, f);
           cutsChanged = true;
           lines.push(() => msg);
+        } else if (op === 'captions') {
+          if (!CAPTION_ACTIONS.includes(item.action)) throw new UserError(`captions takes "action": ${CAPTION_ACTIONS.join(', ')}`);
+          const msg = captionOp(P, edit, item.action, id ?? (item.action === 'split' ? undefined : f.at), f);
+          lines.push(() => `captions: ${msg}`);
         } else {
           const recorded = applySet(edit, Object.entries(item.values), f);
           lines.push(() => `set ${Object.entries(item.values).map(([k, v]) => `${k}=${JSON.stringify(v)}`).join(' ')}${recorded.length ? ' (house-style override recorded)' : ''}`);
