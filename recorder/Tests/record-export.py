@@ -28,7 +28,7 @@ edit('check')
 edit('proxy')
 report = root / 'export.json'
 env = dict(os.environ, CONTENT_DESK_HOME=str(root / 'home'), WD_BENCH=str(report),
-           WD_BENCH_JS=str(pathlib.Path('app/bench/record-export.js').resolve()))
+           WD_BENCH_JS=str(pathlib.Path('app/bench/record-export.js').resolve()), WD_E2E='1')
 subprocess.run(['/usr/bin/caffeinate', '-di', '/Applications/Content Desk.app/Contents/MacOS/content-desk'],
                env=env, check=True)
 result = json.loads(report.read_text())

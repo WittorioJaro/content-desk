@@ -21,7 +21,7 @@ host=""
 clean() { [ -z "$host" ] || kill "$host" 2>/dev/null || true; rm -rf "$work"; }
 trap clean EXIT
 node app/bench/setup-workspace.mjs "$work" >/dev/null
-export WD_TEST_PASTEBOARD="desk-test-$$" WD_REMOTE_LOOPBACK=1 CONTENT_DESK_RECORDER="$work/home/editor/bin/recorder"
+export WD_E2E=1 WD_TEST_PASTEBOARD="desk-test-$$" WD_REMOTE_LOOPBACK=1 CONTENT_DESK_RECORDER="$work/home/editor/bin/recorder"
 home="$work/home"
 if [ "$mode" = remote ]; then
   port=$((20000 + $$ % 20000)); token=$(openssl rand -hex 16)

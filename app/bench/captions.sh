@@ -43,7 +43,7 @@ project="$work/fixture/projects/Test Project"
 ffmpeg -v error -y -f lavfi -i "gradients=s=640x360:r=5:d=1300:c0=#41525e:c1=#a08a70:speed=0.004" -f lavfi -i "anoisesrc=r=48000:d=1300:a=0.03" -c:v libx264 -preset ultrafast -crf 34 -g 5 -pix_fmt yuv420p -c:a aac -b:a 48k "$project/Edit/proxy.mp4"
 cp "$project/Edit/proxy.mp4" "$project/Recordings/TAKE_1/TAKE_1.mov"
 
-export WD_TEST_PASTEBOARD="desk-test-$$" WD_REMOTE_LOOPBACK=1
+export WD_E2E=1 WD_TEST_PASTEBOARD="desk-test-$$" WD_REMOTE_LOOPBACK=1
 client_home="$work/fixture/home"
 if [ "$mode" = remote ]; then
   port=$((20000 + $$ % 20000)); token=$(openssl rand -hex 16)

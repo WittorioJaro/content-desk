@@ -18,6 +18,15 @@ export function run(cmd, args, { cwd, input, onStderr, onStdout, env } = {}) {
   });
 }
 
+/**
+ * macOS `open`: an app, a folder or a server. Automated runs (WD_E2E=1, which the app hands down, see
+ * app/desktop/src/opener.rs) open nothing on the Mac they run on.
+ */
+export async function openWith(args) {
+  if (process.env.WD_E2E === '1') return { code: 0, stdout: '', stderr: '', skipped: true };
+  return run('/usr/bin/open', args);
+}
+
 /** Like run, but throws with the tail of stderr on a non-zero exit. */
 export async function must(cmd, args, opts) {
   const r = await run(cmd, args, opts);

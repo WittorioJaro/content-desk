@@ -17,7 +17,7 @@ now = time.time() - 978307200
 (home / 'projects.json').write_text(json.dumps(dict(root=str(project.parent), folders={piece:str(project)})))
 result = root / 'report.json'
 env = dict(os.environ, CONTENT_DESK_HOME=str(home), WD_BENCH=str(result), WD_T0=str(seconds) + (':speaker' if '--speaker' in sys.argv[3:] else ''),
-           WD_BENCH_JS=str(pathlib.Path('app/bench/record.js').resolve()), WD_COVER_DEBOUNCE='600000')
+           WD_BENCH_JS=str(pathlib.Path('app/bench/record.js').resolve()), WD_COVER_DEBOUNCE='600000', WD_E2E='1')
 subprocess.run(['/usr/bin/caffeinate', '-di', '/Applications/Content Desk.app/Contents/MacOS/content-desk'],
                env=env, check=True)
 report = json.loads(result.read_text())

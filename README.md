@@ -119,7 +119,7 @@ cd content-desk
 make install      # needs Rust (https://rustup.rs) and Xcode's command-line tools; builds "Content Desk.app" into /Applications
 ```
 
-The app is signed with your "Apple Development" certificate if you have one (so macOS remembers the microphone permission), ad-hoc otherwise; it isn't notarized. If macOS blocks the first launch, right-click it in Applications and choose **Open**. The build is for Apple silicon.
+macOS remembers permissions (microphone, folders) per signature. Run `app/scripts/signing-identity.sh` once before building to make a lasting certificate without personal details, and they survive every rebuild. Without it the app is signed with your "Apple Development" certificate if you have one, ad-hoc otherwise (macOS then asks again after each build). It isn't notarized. If macOS blocks the first launch, right-click it in Applications and choose **Open**. The build is for Apple silicon.
 
 Each Mac keeps its own copy in `~/Library/Application Support/ContentDesk/`. To share it between Macs, turn on [sync](#sync-between-macs-over-tailscale).
 
@@ -250,7 +250,7 @@ If `state.json` exists but can't be read (for example, it's corrupted or was edi
 
 ## GitHub builds and releases
 
-The [macOS workflow](.github/workflows/macos.yml) builds on main, pull requests and manual runs. To publish, update the version in `app/Cargo.toml` and `app/desktop/tauri.conf.json`, refresh `app/Cargo.lock` with `cargo check` in `app/`, update [release notes](app/RELEASE.md), test and push the matching stable `vX.Y.Z` tag. The release job signs the updater archive with the GitHub Actions secret `CONTENT_DESK_UPDATE_KEY`. Keep its private backup outside the repository. Changing the embedded public key breaks the update chain for older installs.
+The [macOS workflow](.github/workflows/macos.yml) builds on main, pull requests and manual runs. To publish, update the version in `app/Cargo.toml` and `app/desktop/tauri.conf.json`, refresh `app/Cargo.lock` with `cargo check` in `app/`, update [release notes](app/RELEASE.md), test and push the matching stable `vX.Y.Z` tag. The release job signs the updater archive with the GitHub Actions secret `CONTENT_DESK_UPDATE_KEY`. Keep its private backup outside the repository. Changing the embedded public key breaks the update chain for older installs. The app itself is signed with `CONTENT_DESK_SIGN_P12`, a self-signed certificate without personal details that `app/scripts/signing-identity.sh --github` makes and stores; a release without it is refused. Keep that key too: a new certificate makes macOS ask everyone for permissions once more.
 
 ## Before publishing
 

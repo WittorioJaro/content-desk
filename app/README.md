@@ -53,7 +53,8 @@ bench/run.sh /tmp/wd-bench    # benchmark on a 200-piece workspace (needs node)
 ```
 
 `WD_SHOTS=<dir>` drives the window through every view and saves a screenshot of each (`make shots` from the
-repo root seeds a workspace and does this). `WD_TIMING=1` prints launch timing. `WD_CODEX_BIN` points smart
+repo root seeds a workspace and does this). Automated runs set `WD_E2E=1` (implied by the
+harness variables): the app then opens nothing in Finder or the browser (`desktop/src/opener.rs`). `WD_TIMING=1` prints launch timing. `WD_CODEX_BIN` points smart
 covers at another Codex binary (`bench/fake-codex.js` for testing). `scripts/bundle.sh --home <dir>` bakes a
 data folder into the bundle, to try a build on a copy of your data.
 
