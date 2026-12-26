@@ -3,7 +3,7 @@ body.on-brand { background: #0B0B0C; color-scheme: dark; }
 #brand-view {
   --e-1: #111113; --e-2: #18181B; --e-3: #232327; --e-line: rgba(255,255,255,.07); --e-line-2: rgba(255,255,255,.13);
   --e-t1: #F2F1EE; --e-t2: #A3A19C; --e-t3: #7A7873; --e-ember: #FF7A3D; --e-amber: #FFB547;
-  position: fixed; inset: 52px 0 0 0; z-index: 3; display: grid; grid-template: minmax(0, 1fr) auto / 212px minmax(0, 1fr);
+  position: fixed; inset: 52px 0 0 0; z-index: 41; display: grid; grid-template: minmax(0, 1fr) auto / 212px minmax(0, 1fr);
   background: #0B0B0C; color: var(--e-t1); font: 13.5px/1.45 var(--sans); color-scheme: dark;
 }
 #brand-view button { font: inherit; color: inherit; cursor: default; border: 0; background: none; padding: 0; text-align: left; }
@@ -101,8 +101,8 @@ body.on-brand { background: #0B0B0C; color-scheme: dark; }
 .br-start h2, .br-center h2 { margin: 0; font-size: 30px; font-weight: 600; letter-spacing: -.02em; }
 .br-start > p, .br-center p { margin: 10px 0 24px; color: var(--e-t2); font-size: 15px; max-width: 62ch; }
 .br-presets { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
-#brand-view .br-preset { position: relative; border-radius: 12px; }
-.br-preset canvas { display: block; width: 100%; aspect-ratio: 16 / 7; object-fit: cover; border-radius: 12px; box-shadow: 0 0 0 1px var(--e-line-2); }
+#brand-view .br-preset { position: relative; border-radius: 12px; display: flex; flex-direction: column; justify-content: flex-start; }
+.br-preset canvas { display: block; width: 100%; aspect-ratio: 16 / 7; flex: none; object-fit: cover; border-radius: 12px; box-shadow: 0 0 0 1px var(--e-line-2); }
 #brand-view .br-preset:hover canvas { box-shadow: 0 0 0 2px var(--e-t1); }
 .br-preset-t { position: absolute; left: 18px; top: 14px; display: flex; align-items: center; gap: 10px; font-size: 24px; letter-spacing: -.02em; }
 .br-preset-t b { font-weight: 700; } .br-preset-t i { width: 16px; height: 16px; }

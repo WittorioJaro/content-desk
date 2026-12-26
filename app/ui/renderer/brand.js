@@ -315,10 +315,11 @@ function renderBoard() {
   // Captions.
   const caps = section('Captions'), words = ['make', 'it', 'once,', 'then', 'let', 'it', 'run'].map((w, i) => ({ w, s: 0.2 + i * 0.36, e: 0.2 + i * 0.36 + 0.34 }));
   const capTile = h('div', 'br-cap');
-  const cues = CAP.captionCues({ fps: 30, sources: { a: { duration: 6 } }, clips: [{ id: 'a', src: 'a', in: 0, out: 6 }], captions: { style: 'pop', size: 1.6 } }, { a: words });
+  const settings = CAP.captionSettings({ captions: { style: 'pop', size: 1.5 } });
+  const cues = CAP.captionCues({ fps: 30, sources: { a: { duration: 6 } }, clips: [{ id: 'a', src: 'a', in: 0, out: 6 }], captions: { style: 'pop', size: 1.5 } }, { a: words });
   capTile.append(canvas('', (ctx, t, w, hh) => {
     room(ctx, w, hh);
-    CAP.drawCaptions(ctx, t, cues, { style: 'pop', scale: w / 1920, theme: look ? footageTheme(look.theme) : DEFAULT_THEME });
+    CAP.drawCaptions(ctx, t, cues, { settings, scale: w / 1920, theme: look ? footageTheme(look.theme) : DEFAULT_THEME });
   }, { max: 1400, length: 3.8 }));
   caps.append(capTile);
 

@@ -3,7 +3,9 @@
 import { makeBackground } from '../shared/backgrounds.mjs';
 
 /** One request to the brand engine: 'run' { args }, 'start', 'stop', 'job', 'ref', 'logo', 'toolkit'. */
-export const call = (op, payload = {}) => window.desk.brand.call(op, payload).catch((e) => ({ ok: false, error: String(e?.message || e) }));
+export const call = async (op, payload = {}) => {
+  try { return await window.desk.brand.call(op, payload); } catch (e) { return { ok: false, error: String(e?.message || e) }; }
+};
 /** `cdedit brand <args>`: { ok, data } or { ok: false, error }. */
 export const run = (...args) => call('run', { args });
 
