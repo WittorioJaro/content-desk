@@ -1036,7 +1036,7 @@ Look, check, export
       return out(`${r.file} (${r.count} subtitles)`, r);
     }
     // The window draws captions with the same font files the export makes on its first render.
-    if (sub === 'fonts') { captionFonts(); return out('fonts ready', { ok: true }); }
+    if (sub === 'fonts') { captionFonts(edit); return out('fonts ready', { ok: true }); }
     if (!CAPTION_ACTIONS.includes(sub)) throw new UserError(CAPTION_USAGE);
     const before = new Set(check(edit).errors);
     const said = captionOp(P, edit, sub, pos[2], { ...flags, more: pos.slice(3) });

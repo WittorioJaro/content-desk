@@ -164,7 +164,7 @@ function brandSelect(value, onPick) {
 const SU = createSoundUI({
   desk, store, media, tc, toast, change: (...a) => change(...a), select: (...a) => select(...a), field, slider, block, libPress, locked,
   play: () => play(), pause: () => pause(), seek: (t) => seek(t), removeSel: () => removeSel(), diag: (m) => diag(m),
-  run: (args, tag) => desk.edit.run(projectId, args, tag), saved: () => saving,
+  run: (args, tag, pid) => desk.edit.run(pid, args, tag), saved: () => saving,
   openLibrary: () => caps.openTab('library'),
   get projectId() { return projectId; }, get edit() { return edit; }, get lay() { return lay; }, get ovs() { return ovs; }, get T() { return T; },
   get pps() { return curPps(); }, get scroll() { return E.scroll; }, get transcripts() { return loadWords.cache || {}; }, get toolkitOk() { return !!S?.toolkit?.ok; },
@@ -262,7 +262,7 @@ async function load(fresh) {
     syncOverlays(true);
     frame(true);
   }
-  else if (!e) { edit = null; }
+  else if (!e) { pause(); edit = null; }
   render();
 }
 
@@ -4535,7 +4535,7 @@ desk.edit.onRun((ev) => {
 });
 
 desk.brand?.onChanged((ev) => {
-  brandList = null;
+  brandList = null; brandLoaded = null;
   if (visible && S && isMatchingEventSource(ev)) { exportKey = ''; syncBrand({ force: true }); }
 });
 
@@ -4615,6 +4615,7 @@ export const editStep = {
     const needsReset = forceReset || projectId !== id || hostChanged;
     if (needsReset && projectId) {
       if (built && visible) caps.finish(); // a caption you're still typing belongs to the video you're leaving
+      pause();
       // Saves still queued belong to the previous project/host and build on its savedRev: drain them
       // (or abort if host changed) before resetting state.
       if (hostChanged || forceReset) conflictGeneration++;
@@ -4627,7 +4628,8 @@ export const editStep = {
     if (needsReset) {
       if (hostChanged || forceReset) { releaseMedia(); Host.reset(); lastMediaBase = ''; }
       SU.reset();
-      flat = null; flatTried = ''; clearTimeout(flatTimer); edit = null; S = null; lastOpenError = null; lastAssetMtimes = ''; undoStack = []; redoStack = []; sel = null; T = 0; briefDraft = null; resumeDraft = ''; forceBrief = false; savedRev = 0; savedContent = null; saveError = null; wordsKey = ''; brandKey = undefined; brandLoaded = null; marks = { in: null, out: null }; library = null; if (built) E.loaded = null;
+      flat = null; flatTried = ''; clearTimeout(flatTimer); edit = null; S = null; lastOpenError = null; lastAssetMtimes = ''; undoStack = []; redoStack = []; sel = null; T = 0; briefDraft = null; resumeDraft = ''; forceBrief = false; savedRev = 0; savedContent = null; saveError = null; wordsKey = ''; brandKey = undefined; brandLoaded = null; look = null; loadWords.cache = null; words = []; marks = { in: null, out: null }; library = null;
+      Host.setBrand(null); if (built) E.pip.style.borderColor = '';
       flatAgain = false; pps = null; if (built) E.noteIn.value = ''; notesPopKey = ''; lastMerge = { key: null, at: 0 };
       review = true; if (built) { panes.editor.classList.add("review"); E.loaded = null; E.exportPop?.classList.remove('on'); }
       if (hostChanged) for (const [k, st] of exportsOf) if (st.done || st.followed) exportsOf.delete(k);
@@ -4636,18 +4638,22 @@ export const editStep = {
     }
     const was = !needsReset && edit ? contentOf(edit) : null;
     projectId = id;
-    const back = needsReset ? sessions.get(id) : null;
+    document.body.classList.toggle('on-short', id.includes('/')); // no gallery of wide graphics there
+    // Also when you came back before the first opening was done: that one gives way to this.
+    const back = needsReset || !S ? sessions.get(id) : null;
     if (back) recall(back);
     loadedRemoteKey = currentRemoteKey;
     loadNotes();
     visible = true;
     const r = await desk.edit.open(id);
-    if (!visible || projectId !== id) return r;
+    if (turn !== entering || !visible || projectId !== id) return r;
     if (!r.ok) { S = null; lastOpenError = r.error || 'Could not open project.'; toast(r.error, 'error'); render(); return r; }
     lastOpenError = null;
     loadedRemoteKey = r.state?.remote?.url || '';
     savedRev = r.state.edit?.rev || 0;
     await load(r.state);
+    if (turn !== entering) return r;
+    syncBrand(); // it may have been changed on the Brand page meanwhile
     if (back) recallHistory(back);
     // Changed by an agent while you were in another area: what you could undo was on the old timeline.
     else if (was && edit && contentOf(edit) !== was) { undoStack = []; redoStack = []; }
@@ -4694,7 +4700,6 @@ export const editStep = {
   captions: caps,
   shorts,
   setPps: (v) => setPps(v),
-  undo: () => undo(),
   play: () => play(),
   pause: () => pause(),
 };

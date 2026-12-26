@@ -77,7 +77,7 @@ pub struct Core {
     edit: Arc<EditJobs>,
     brands: Arc<BrandJobs>,
     remote_edit: Mutex<Option<Arc<remote_edit::RemoteEditManager>>>,
-    quit_warned: AtomicBool,
+    quit_warned: Mutex<Option<std::time::Instant>>, // when; a second quit soon after means it
     touched: Mutex<HashMap<String, u64>>,
 }
 
@@ -984,6 +984,9 @@ impl Core {
     }
 
     fn move_take(&self, from: &str, to: &str, take: &str) -> Result<PathBuf, String> {
+        if matches!(projects::split_id(to), Some((_, Some(_)))) {
+            return Err("A short uses its video’s takes. Move it to the video instead.".into());
+        }
         let from = mlock(&self.projects).folder(from).ok_or("That video has no takes.")?;
         if self.recorder.take_busy(take) {
             return Err("That take is still being copied or synced. Move it when it’s done.".into());
@@ -992,6 +995,9 @@ impl Core {
             return Err("That video is being edited right now. Move the take when the edit is done.".into());
         }
         let to = self.project_folder(to)?;
+        if self.edit.in_use(&to) {
+            return Err("The other video is being edited right now. Move the take when that’s done.".into());
+        }
         let moved = takemove::move_take(&from, &to, take)?;
         self.recorder.reload_takes();
         for f in [&from, &to] {
@@ -1998,7 +2004,7 @@ fn main() {
                 edit: edit.clone(),
                 brands: BrandJobs::new(data_root.clone(), Arc::new(move |event, payload| edit.emit(event, payload))),
                 remote_edit: Mutex::new(None),
-                quit_warned: AtomicBool::new(false),
+                quit_warned: Mutex::new(None),
                 touched: Mutex::new(HashMap::new()),
             });
             {
@@ -2092,7 +2098,9 @@ fn main() {
                 api.prevent_exit();
                 core.focus_window();
                 core.toast("error", "A take is still recording, copying or syncing. Quit again once it’s done.");
-            } else if (core.edit.busy() || core.brands.busy()) && !core.quit_warned.swap(true, Ordering::SeqCst) {
+            } else if (core.edit.busy() || core.brands.busy())
+                && !mlock(&core.quit_warned).replace(std::time::Instant::now()).is_some_and(|at| at.elapsed().as_secs() < 30)
+            {
                 api.prevent_exit();
                 core.focus_window();
                 core.toast("error", "An edit, export or style is still running and will stop if you quit. Quit again to stop it.");

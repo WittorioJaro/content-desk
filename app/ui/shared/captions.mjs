@@ -400,13 +400,16 @@ function resolveLook(set, own, frame) {
 const settingsOf = ({ settings, style = 'pop' }) => settings || { style };
 const LINE = 1.24; // line height, in sizes
 
+/** Where the top position is, as a share of the frame: lower on a phone, clear of its apps' buttons. */
+export const topShare = (frame) => (frame.w > frame.h ? 0.13 : 0.17);
+
 /** Baseline of the first of n lines: lines stack up from the bottom of the frame, down from its top. */
 function firstBaseline(look, size, n, frame) {
   const p = look.position;
   let y, f;
   if (p === 'bottom') { y = frame.w > frame.h ? BASELINE : frame.h * 0.74; f = 1; }
   else {
-    const share = p === 'middle' ? 0.5 : p === 'top' ? (frame.w > frame.h ? 0.13 : 0.17) : p;
+    const share = p === 'middle' ? 0.5 : p === 'top' ? topShare(frame) : p;
     y = share * frame.h + size * 0.35;
     f = p === 'top' ? 0 : clamp((share - 0.15) / 0.7);
   }

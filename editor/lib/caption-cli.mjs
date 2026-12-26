@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { UserError, parseTime, tc } from './util.mjs';
 import { loadWords } from './captions.mjs';
-import { loadSettings, requireBrandKit } from './config.mjs';
+import { kitForEdit } from './config.mjs';
 import { ensureFonts } from './scene/runtime.mjs';
 import { exportTitle, publishExport } from './export-file.mjs';
 import { layout, srcToOut } from '../../app/ui/shared/timeline.mjs';
@@ -150,7 +150,7 @@ export function describeCaptions(P, edit, { full = false, from, to, limit } = {}
 }
 
 /** Makes the font files captions are drawn with (once per brand kit). */
-export const captionFonts = () => ensureFonts(requireBrandKit(loadSettings()));
+export const captionFonts = (edit) => ensureFonts(kitForEdit(edit));
 
 /** Writes the captions as an SRT next to the exports. Returns its path. */
 export async function writeSrt(P, edit, out) {

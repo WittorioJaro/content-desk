@@ -424,8 +424,9 @@ function handoff() {
   if (titles.filter((t) => t.trim()).length > 1 || kit.thumbnails.length > 1) {
     step('In the video’s details, choose A/B Testing and add the others. YouTube keeps the one people watch longest.');
   }
+  // A piece is posted once, with its video; its shorts have no mark of their own.
   const on = host.posted(id);
-  step(on ? 'Marked as posted.' : 'When it’s live:', button(`ev-btn sm${on ? ' ghost' : ''}`, on ? 'Not posted after all' : 'Mark as posted', async () => { await host.togglePosted(id); if (visible) handoff(); }, { ic: on ? 'undo' : 'check' }));
+  if (!id.includes('/')) step(on ? 'Marked as posted.' : 'When it’s live:', button(`ev-btn sm${on ? ' ghost' : ''}`, on ? 'Not posted after all' : 'Mark as posted', async () => { await host.togglePosted(id); if (visible) handoff(); }, { ic: on ? 'undo' : 'check' }));
   s.replaceChildren(head, list);
 }
 

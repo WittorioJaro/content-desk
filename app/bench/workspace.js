@@ -100,6 +100,18 @@
     await wait(200);
     is('and still undoes', ed.state.edit.overlays.length === 0, [ed.state.edit.overlays, ed.state.undo, before]);
     await ed.settled();
+    ed.play();
+    await until('it plays', () => ed.state.playing);
+    await pick(3);
+    is('switching stops what was playing', !ed.state.playing && $$('video, audio').every((m) => m.paused), $$('video, audio').map((m) => m.paused));
+    for (const n of [2, 3, 2]) $(`#rail .rl-item[data-id="${id(n)}"]`).click();
+    await until('back and forth in one go ends on the last', () => ed.state.S?.folder.endsWith(NAMES[2]) && ed.state.view === 'editor');
+    await wait(400);
+    await ed.addElement('title', { at: 1 });
+    await ed.settled();
+    is('and it still saves there', ed.state.edit.overlays.length === 1 && $('.ev-note input').value === 'half a note' && !$('.ev-toast.error'), [ed.state.edit.overlays.length, $('.ev-note input').value]);
+    ed.undo();
+    await ed.settled();
 
     // Writing another one meanwhile.
     go('write');

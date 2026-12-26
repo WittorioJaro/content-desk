@@ -868,17 +868,14 @@ impl EditJobs {
     pub fn ensure_allowed(&self, folder: &Path) {
         // The project, plus what the editor draws graphics with: the scene templates and api, the brand kit
         // (background, images) and the brand fonts. And the sound library, to listen to it.
-        let sounds = self.data_root.join("editor/sounds");
-        let _ = std::fs::create_dir_all(&sounds); // made on first use, but a root has to exist to be resolved
-        let mut roots = vec![
-            folder.to_path_buf(),
-            self.brand_kit(),
-            self.data_root.join("editor/brands"),
-            self.data_root.join("editor/fonts"),
-            self.data_root.join("editor/motion/previews"),
-            self.data_root.join("editor/thumbs"),
-            sounds,
-        ];
+        let mut roots = vec![folder.to_path_buf(), self.brand_kit()];
+        // A short plays its video's recordings.
+        roots.extend(parent_of_short(folder).map(Path::to_path_buf));
+        for shared in ["brands", "fonts", "motion/previews", "thumbs", "sounds"] {
+            let dir = self.data_root.join("editor").join(shared);
+            let _ = std::fs::create_dir_all(&dir); // made on first use, but a root has to exist to be resolved
+            roots.push(dir);
+        }
         if let Some(ed) = editor_root() {
             roots.push(ed.join("scenes"));
             roots.push(ed.join("lib/scene"));
@@ -1235,6 +1232,10 @@ impl EditJobs {
         let settings = read_json(&self.data_root.join("editor.json"));
         let (model, effort) = provider.selection(&settings, quick, model.as_deref(), effort.as_deref());
         let cmd = self.command(provider.executable(), folder)?;
+        // Anything missing has to show before the timeline below is put away.
+        let editor = editor_root().ok_or("no toolkit")?;
+        let protocol = if quick { quick_file(&editor) } else { skill_file(&editor) };
+        std::fs::metadata(&protocol).map_err(|err| format!("{}: {err}", protocol.display()))?;
 
         let e = folder.join("Edit");
         std::fs::create_dir_all(&e).map_err(|x| x.to_string())?;
@@ -1430,7 +1431,10 @@ impl EditJobs {
                 let tail = mlock(&err_tail).clone();
                 me.finished(&folder, ticket, status.and_then(|s| s.code()), result, cancelled.load(Ordering::SeqCst), &tail);
             })
-            .map_err(|x| x.to_string())?;
+            .map_err(|x| {
+                kill_group(pid); // nobody would be listening to it
+                x.to_string()
+            })?;
         Ok(())
     }
 

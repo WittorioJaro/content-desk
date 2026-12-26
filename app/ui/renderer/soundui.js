@@ -174,9 +174,9 @@ export function createSoundUI(x) {
     return String(error || 'That didn’t work').split('\n').filter(Boolean).pop().replace(/^(error|cdedit): ?/i, '');
   }
   let calls = 0;
-  async function run(args) {
+  async function run(args, pid = x.projectId) {
     let r;
-    try { r = await x.run(['sound', ...args, '--json', 'compact'], `sound:${++calls}`); } catch (e) { r = { ok: false, error: String(e?.message || e) }; }
+    try { r = await x.run(['sound', ...args, '--json', 'compact'], `sound:${++calls}`, pid); } catch (e) { r = { ok: false, error: String(e?.message || e) }; }
     if (!r.ok) throw new Error(why(r.error));
     return JSON.parse(r.out.trim().split('\n').pop());
   }
@@ -218,11 +218,12 @@ export function createSoundUI(x) {
   async function add(item, { at = x.T, on = null } = {}) {
     if (x.locked() || busy) return null;
     hush();
-    const swap = replacing;
+    const swap = replacing, pid = x.projectId;
     busy = item.id;
     let id = null;
     try {
-      const { fields, hit } = await run(['use', item.id]);
+      const { fields, hit } = await run(['use', item.id], pid);
+      if (x.projectId !== pid) { busy = ''; return null; } // its file went to the video you left
       item.uses = (item.uses || 0) + 1;
       if (swap && x.change((d) => {
         const s = SND.findSound(d, swap);
@@ -251,14 +252,14 @@ export function createSoundUI(x) {
   }
 
   async function bringIn(from, data) {
-    const r = await addFiles(x.projectId, 'Media', from, data);
+    const pid = x.projectId, r = await addFiles(pid, 'Media', from, data);
     if (r.error) x.toast(r.error, 'error');
     const files = (r.files || []).filter((f) => isAudio(f.rel || f.name || f));
     if (r.files?.length && !files.length) x.toast('Music and effects can be mp3, wav, m4a, aiff or flac files.', 'error');
     for (const f of files) {
       const rel = f.rel || f;
       x.toast('Adding it to the library…');
-      try { const item = await run(['import', rel]); update(item); open = item.id; query = ''; kind = ''; favorites = false; x.toast(`“${item.name}” is in your library`); } catch (e) { x.toast(e.message, 'error'); }
+      try { const item = await run(['import', rel], pid); update(item); open = item.id; query = ''; kind = ''; favorites = false; x.toast(`“${item.name}” is in your library`); } catch (e) { x.toast(e.message, 'error'); }
     }
     if (files.length) refresh();
   }
@@ -413,11 +414,12 @@ export function createSoundUI(x) {
     if (!s.sound) {
       const save = button('ev-btn ghost sm', 'Save to library', async () => {
         save.disabled = true;
+        const pid = x.projectId;
         try {
           await x.saved();
-          const item = await run(['save', s.id, '--no-link']);
+          const item = await run(['save', s.id, '--no-link'], pid);
           update(item);
-          x.change((d) => { for (const q of d.sounds || []) if (q.file === s.file) q.sound = item.id; d.rev = (d.rev || 0) + 1; });
+          if (x.projectId === pid) x.change((d) => { for (const q of d.sounds || []) if (q.file === s.file) q.sound = item.id; d.rev = (d.rev || 0) + 1; });
           x.toast(`“${item.name}” is in your library`);
         } catch (e) { x.toast(e.message, 'error'); save.disabled = false; }
       }, { title: 'Keep it for your other videos', disabled: x.locked() });

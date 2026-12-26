@@ -295,7 +295,21 @@ fn allowed_remote_run(args: &[String]) -> bool {
     {
         return false;
     }
-    args.first().map(|s| ALLOWED_REMOTE_RUN_CMDS.contains(&s.as_str())).unwrap_or(false)
+    let Some(cmd) = args.first().map(String::as_str).filter(|c| ALLOWED_REMOTE_RUN_CMDS.contains(c)) else { return false };
+    // The window never says where a file goes or which one to read: those would reach outside the project.
+    let named = |a: &String| a.strip_prefix("--").is_some_and(|f| matches!(f.split('=').next().unwrap_or(f), "out" | "file" | "project"));
+    if args.iter().any(named) {
+        return false;
+    }
+    // Of the newer commands, only what the window asks for: `sound make`, for one, runs a script. The word has to come
+    // right after the command, where nothing before it can shift what the toolkit takes for it.
+    let sub = args.get(1).map(String::as_str).unwrap_or("");
+    match cmd {
+        "sound" => matches!(sub, "list" | "use" | "import" | "edit" | "delete" | "save"),
+        "captions" => matches!(sub, "fonts" | "srt"),
+        "shorts" => matches!(sub, "list" | "add" | "moments"),
+        _ => true,
+    }
 }
 
 // ---- Backend trait (implemented by Core in main.rs, and by mocks in tests) ---------------------------------
@@ -1999,6 +2013,20 @@ mod tests {
         assert!(allowed_remote_run(&["shorts".into(), "add".into()]));
         assert!(!allowed_remote_run(&["init".into()]));
     }
+
+    #[test]
+    fn a_remote_window_cannot_run_scripts_or_name_files() {
+        let run = |a: &[&str]| allowed_remote_run(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        for ok in [&["captions", "srt", "--json", "compact"][..], &["captions", "fonts"], &["shorts", "moments"], &["render", "--progress", "json", "--codec", "hevc"], &["graphic", "render", "g1", "--preview"]] {
+            assert!(run(ok), "{ok:?}");
+        }
+        for bad in [&["sound", "make", "Media/x.mjs"][..], &["sound", "new", "x"], &["sound"], &["sound", "--x", "list", "make", "Media/x.mjs"],
+            &["captions", "srt", "--out", "/tmp/x"], &["captions", "on"], &["render", "--out=/tmp/x"], &["shorts", "propose", "--file", "/tmp/x"],
+            &["shorts", "add", "--project", "/tmp"]] {
+            assert!(!run(bad), "{bad:?}");
+        }
+    }
+
     #[test]
     fn sound_runs_remotely_but_only_on_the_projects_own_files() {
         let run = |a: &[&str]| allowed_remote_run(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());

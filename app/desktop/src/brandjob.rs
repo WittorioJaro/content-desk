@@ -192,7 +192,9 @@ impl BrandJobs {
         if !COMMANDS.contains(&cmd) {
             return fail("That isn’t something the Brand page can do.");
         }
-        if CHANGES.contains(&cmd) && self.running().as_deref() == args.get(1).map(String::as_str) {
+        // Wherever the id is among the arguments.
+        let about = |id: &str| args.iter().skip(1).any(|a| a == id || a.strip_prefix("--id=") == Some(id));
+        if CHANGES.contains(&cmd) && self.running().is_some_and(|id| about(&id)) {
             return fail("The agent is working on this style. Stop it first, or wait until it’s done.");
         }
         match self.cdedit(args, &[]) {

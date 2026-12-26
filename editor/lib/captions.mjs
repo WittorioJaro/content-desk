@@ -41,7 +41,7 @@ export function bandGeometry(W, H, band = CAPTION_BAND) {
  * Renders output frames [F0, F1) of the caption band to a QuickTime RLE file (alpha). Returns
  * { file, F0, y, h } (y: where it goes on the frame), or null when no cue falls in the range.
  */
-export async function captionTrack({ cues, settings, theme = DEFAULT_THEME, W, H, fps, fpsR, F0, F1, dir, onFrame }) {
+export async function captionTrack({ cues, settings, theme = DEFAULT_THEME, kit, W, H, fps, fpsR, F0, F1, dir, onFrame }) {
   const T0 = F0 / fps, T1 = F1 / fps;
   if (!cues.some((c) => c.end > T0 && c.start < T1)) return null;
   const frame = captionFrame({ width: W, height: H }), band = captionBand(cues, { settings, frame }), g = bandGeometry(W, H, band);
@@ -49,7 +49,7 @@ export async function captionTrack({ cues, settings, theme = DEFAULT_THEME, W, H
   fs.mkdirSync(dir, { recursive: true });
   const file = path.join(dir, `captions-${key}.mov`);
   if (fs.existsSync(file)) return { file, F0, y: g.y, h: g.h };
-  ensureFonts(requireBrandKit(loadSettings())); // the brand's Rubik, registered with Skia
+  ensureFonts(kit || requireBrandKit(loadSettings())); // the faces of the video's brand, registered with Skia
   const tmp = file.replace(/\.mov$/, `.${process.pid}.tmp.mov`);
   const p = spawn(FFMPEG(), ['-hide_banner', '-v', 'error', '-y', '-f', 'rawvideo', '-pix_fmt', 'rgba', '-s', `${W}x${g.h}`, '-framerate', fpsR, '-i', '-',
     // QuickTime RLE (lossless, alpha): it stores only the lines that changed from the frame before, so held and

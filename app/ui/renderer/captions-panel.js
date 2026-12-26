@@ -21,7 +21,6 @@ const STYLES = {
 };
 export const captionStyleName = (k) => STYLES[k]?.[0] || 'Pop';
 const POSITIONS = [['bottom', 'Bottom'], ['middle', 'Middle'], ['top', 'Top']];
-const TOP_SHARE = 0.13;
 
 export function createCaptions(host) {
   const { E } = host;
@@ -45,7 +44,7 @@ export function createCaptions(host) {
   const find = (id) => { const { list } = model(), { T } = host; return list.find((c) => c.id === id && T >= c.start && T < c.end) || list.find((c) => c.id === id) || null; };
   const at = (T) => { const { cues, shown } = model(), i = CAP.cueAt(cues, T); return i < 0 ? null : shown[i]; };
   const selected = () => (host.sel?.type === 'caption' ? find(host.sel.id) : null);
-  const drawOptions = () => ({ settings: model().set, frame: CAP.captionFrame(host.edit) });
+  const drawOptions = () => ({ settings: model().set, frame: CAP.captionFrame(host.edit), theme: host.theme });
 
   /** Changes the captions; `fn(draft)` returns the caption's id (it gets one of its own the first time). */
   function change(fn, { select = true, ...opts } = {}) {
@@ -311,7 +310,7 @@ export function createCaptions(host) {
     const onMove = (ev) => {
       if (!draft && Math.abs(ev.clientY - y0) < 3) return;
       let to = clamp(from + (ev.clientY - y0) / k / frame.h, ...CAPTION_LIMITS.position), name = null;
-      if (host.snapping !== ev.altKey) for (const [n, v] of [['bottom', low], ['middle', 0.5], ['top', TOP_SHARE]]) if (Math.abs(to - v) * frame.h * k < 9) { to = v; name = n; }
+      if (host.snapping !== ev.altKey) for (const [n, v] of [['bottom', low], ['middle', 0.5], ['top', CAP.topShare(frame)]]) if (Math.abs(to - v) * frame.h * k < 9) { to = v; name = n; }
       draft = JSON.parse(base);
       const position = name ?? Math.round(to * 1000) / 1000;
       if (own) ED.setCueLook(draft, words(), c.id, { position }); else ED.setCaptions(draft, { position });
