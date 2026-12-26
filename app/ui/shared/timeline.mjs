@@ -16,6 +16,7 @@
 //     zooms:    [ { id: "z1", at: { src, t }, dur: 2.5, to: 1.15, focus: [0.5, 0.42], style: "push" | "punch" } ],
 //     grade:    { look: "warm-cinema", strength: 0.5 },
 //     audio:    { preset: "dji-mic-2", lufs: -14, truePeak: -1 },
+//     reframe?: { x }, short?: { from, to },         (a vertical short: frame.mjs, shorts.mjs; clips may have reframe too)
 //     captions?: { style, on?, position?, size?, …, cues?, fix? },   (burned-in captions; absent = off: caption-rules.mjs)
 //     notes?:   "what the agent did and why"
 //   }
@@ -35,6 +36,7 @@
 
 import { defaultStyleFields, inspectHouseStyle } from './house-style.mjs';
 import { captionErrors } from './caption-rules.mjs';
+import { frameErrors, windowFocus } from './frame.mjs';
 
 export const VERSION = 1;
 export const KINDS = ['graphic', 'title', 'lower-third', 'broll', 'screen', 'image'];
@@ -198,7 +200,7 @@ export function framingAt(edit, lay, zooms, T) {
   const z = zooms.find((k) => T >= k.start && T < k.end);
   const scale = (clip?.zoom || 1) * (z ? zoomAt(z, T) : 1);
   const focus = z?.focus || clip?.focus || faceFocus(edit, clip?.src);
-  return { scale, focus };
+  return { scale, focus: windowFocus(edit, focus) };
 }
 
 /** Default zoom focus for a source: its speaker's face, else a bit above the middle. */
@@ -735,6 +737,7 @@ export function check(edit, { files } = {}) {
   if (!(edit.clips || []).length) E('no clips: the A-roll is empty (run `cdedit cut apply`)');
   if (edit.brand != null && !(typeof edit.brand === 'string' && /^[a-z0-9][a-z0-9-]{0,47}$/.test(edit.brand))) E('brand must be the id of a brand (cdedit brand list)');
   for (const m of captionErrors(edit)) E(m);
+  for (const m of frameErrors(edit)) E(m);
   for (const c of edit.clips || []) {
     uniq(c.id, 'clip');
     const s = sources[c.src];

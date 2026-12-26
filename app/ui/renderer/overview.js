@@ -37,7 +37,7 @@ function card(it) {
   li.dataset.id = it.id;
   const pic = h('div', 'ov-pic');
   const src = videos.thumb(it.id);
-  if (src) pic.append(picture(it.id, src)); else pic.append(icon('film'));
+  if (src) { const img = picture(it.id, src); img.classList.toggle('tall', !!s?.vertical); pic.append(img); } else pic.append(icon('film'));
   const length = minutes(s?.duration);
   if (length) pic.append(h('span', 'ov-time', length));
   const st = it.status;
@@ -48,7 +48,7 @@ function card(it) {
   open.addEventListener('click', (e) => { if (e.metaKey || e.shiftKey || picked.size) pick(it.id); else host.open(it.id); });
   const line = h('div', 'ov-line');
   line.append(statusLine(st));
-  const more = st.kind === 'working' && st.tip ? st.tip : !s ? '' : st.text !== plainTakes(s.takes) ? plainTakes(s.takes) : '';
+  const more = st.kind === 'working' && st.tip ? st.tip : !s ? '' : s.vertical ? 'Short' : st.text !== plainTakes(s.takes) ? plainTakes(s.takes) : '';
   if (more) line.append(h('span', 'ov-more', more));
   const box = h('button', 'ov-check');
   box.setAttribute('role', 'checkbox');

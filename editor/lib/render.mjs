@@ -19,6 +19,7 @@ import { currentOverlayProxy, proxyLosslessAudio } from './proxy.mjs';
 import { createCanvas } from '@napi-rs/canvas';
 import { layout, resolveOverlays, resolveZooms, check, syncPieces, faceFocus, pipCrop, pipLayout, PIP, fullTransitionPlan, overlaySpeed } from '../../app/ui/shared/timeline.mjs';
 import { HOUSE_STYLE, resolveStyle } from '../../app/ui/shared/house-style.mjs';
+import { isVertical, cropFilter, windowFocus } from '../../app/ui/shared/frame.mjs';
 import { captionSettings } from '../../app/ui/shared/captions.mjs';
 import { cuesFor, captionTrack } from './captions.mjs';
 import { kitForEdit } from './config.mjs';
@@ -250,18 +251,21 @@ export function chunkArgs(ctx, F0, F1, outFile, encoder) {
     const i = n++;
     const segT = (`(${(fa / fps).toFixed(5)}+n/${fps.toFixed(6)})`);
     const myZooms = zs.filter((z) => z.start < fb / fps && z.end > fa / fps && round3(z.end) - round3(z.start) >= 1e-3);
-    const focus = c.focus || faceFocus(ctx.edit, c.src);
+    const focus = windowFocus(ctx.edit, c.focus || faceFocus(ctx.edit, c.src));
     const f = [`[${i}:v]fps=${fpsR},tpad=stop_mode=clone:stop_duration=0.3,trim=end_frame=${fb - fa},setpts=PTS-STARTPTS`];
+    // A vertical video shows a window of the recording; zooms go into that.
+    const window = cropFilter(ctx.edit, c);
+    if (window) f.push(window, 'setsar=1');
     // Framing in full 10-bit 4:4:4 YUV (preserves 10-bit camera precision and avoids 4:2:0 subsampling blur),
     // then one Lanczos resize + conversion to 16-bit RGB for the grade.
     if (myZooms.length) {
       const Texpr = segT.replace('n/', 'in/');
       const Z = `(${c.zoom || 1})*(${zoomExpr(myZooms, Texpr)})`;
-      f.push('format=yuv444p10le', perspectiveZoom(Z, zoomFocusExpr(myZooms, Texpr, focus)));
+      f.push('format=yuv444p10le', perspectiveZoom(Z, zoomFocusExpr(myZooms.map((z) => (z.focus ? { ...z, focus: windowFocus(ctx.edit, z.focus) } : z)), Texpr, focus)));
     } else if (c.zoom && c.zoom > 1) {
       f.push(staticZoom(c.zoom, focus));
     }
-    f.push(`scale=${W}:${H}:flags=lanczos:${colorIn(src.probe)},format=gbrp16le`);
+    f.push(`scale=${W}:${H}:flags=lanczos:${colorIn(src.probe)}${window ? ',setsar=1' : ''},format=gbrp16le`);
     if (src.lut) f.push(`lut3d=file=${escapeFilterPath(src.lut)}:interp=tetrahedral`);
     f.push(toYuv444(false));
     graph.push(f.join(',') + `[s${segs.length}]`);
@@ -524,12 +528,13 @@ export async function renderAudio(ctx, outWav, { log, from = 0, to = null, cache
 // ---- whole render ----------------------------------------------------------------------------------------
 
 /**
- * Renders the edit. quality: "final" (edit size, codec from settings) or "draft" (1280x720, fast).
+ * Renders the edit. quality: "final" (edit size, codec from settings) or "draft" (1280x720, or 720x1280 for a vertical video, fast).
  * onProgress({ phase, done, total, message }).
  */
 export async function render(P, edit, { quality = 'final', codec = 'hevc', out, onProgress = () => {}, chunkSeconds = 40, parallel = 2, from = 0, to = Infinity } = {}) {
   const draft = quality === 'draft';
-  const W = draft ? 1280 : edit.width, H = draft ? Math.round(1280 * edit.height / edit.width / 2) * 2 : edit.height;
+  const small = isVertical(edit) ? 720 : 1280;
+  const W = draft ? small : edit.width, H = draft ? Math.round(small * edit.height / edit.width / 2) * 2 : edit.height;
   const encoder = draft ? 'draft' : codec;
   const ctx = await context(P, edit, { W, H, from, to, draft });
   const work = renderScratch(P.work);
@@ -596,6 +601,7 @@ export async function render(P, edit, { quality = 'final', codec = 'hevc', out, 
 
 /** One output frame as a PNG (what the export will show at time T): for checking framing, grade and overlays. */
 export async function renderFrame(P, edit, T, outPng, { width = 1920 } = {}) {
+  if (isVertical(edit)) width = Math.min(width, edit.width);
   const H = Math.round(width * edit.height / edit.width / 2) * 2;
   const ctx = await context(P, edit, { W: width, H, from: T, to: T });
   const F = Math.min(Math.max(0, Math.round(ctx.lay.duration * ctx.fps) - 1), Math.max(0, Math.round(T * ctx.fps)));

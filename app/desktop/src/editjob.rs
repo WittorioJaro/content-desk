@@ -651,7 +651,22 @@ pub(crate) fn now_iso() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
+/// The project a short was made from (`<Project>/Shorts/<short>`). Its timeline plays that project's recordings.
+fn parent_of_short(folder: &Path) -> Option<&Path> {
+    let shorts = folder.parent()?;
+    (shorts.file_name()? == "Shorts").then(|| shorts.parent())?
+}
+
+/// The recorded takes. A short has none of its own: it uses its video's.
 fn takes(folder: &Path) -> Vec<String> {
+    let own = own_takes(folder);
+    match parent_of_short(folder) {
+        Some(video) if own.is_empty() => own_takes(video),
+        _ => own,
+    }
+}
+
+fn own_takes(folder: &Path) -> Vec<String> {
     let mut v: Vec<String> = std::fs::read_dir(folder.join("Recordings"))
         .map(|rd| {
             rd.filter_map(|e| e.ok())
@@ -1305,6 +1320,10 @@ impl EditJobs {
         if tk["ok"] != json!(true) {
             return Err(tk["error"].as_str().unwrap_or("The toolkit isn’t ready").to_string());
         }
+        if !ask.resume && !ask.interrupted && own_takes(folder).is_empty() && parent_of_short(folder).is_some() {
+            // Starting over would archive the short's timeline and cut the whole recording again.
+            return Err("A short starts from its video’s timeline. Open it and ask for the change you want.".into());
+        }
         if takes(folder).is_empty() {
             return Err("No takes yet: record some in the Record step first.".into());
         }
@@ -1651,7 +1670,7 @@ impl EditJobs {
 
     /// An archive command is copying or moving this project's media right now.
     pub fn archiving(&self, folder: &Path) -> bool {
-        mlock(&self.runs).keys().any(|(f, tag)| f == folder && tag == "archive")
+        mlock(&self.runs).keys().any(|(f, tag)| tag == "archive" && (f == folder || parent_of_short(folder) == Some(f.as_path())))
     }
 
     pub fn cancel_run_for(&self, folder: Option<&Path>, tag: &str) -> bool {
@@ -2172,6 +2191,21 @@ mod tests {
         assert!(first.exists());
         assert!(archive_edit(&dir.join("nowhere")).is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_short_uses_the_takes_of_its_video() {
+        let dir = tempfile::tempdir().unwrap();
+        let video = dir.path().join("Desk build");
+        let short = video.join("Shorts/one-sheet");
+        std::fs::create_dir_all(&short).unwrap();
+        assert!(takes(&short).is_empty());
+        std::fs::create_dir_all(video.join("Recordings/TAKE_1")).unwrap();
+        std::fs::write(video.join("Recordings/TAKE_1/TAKE_1.mov"), "x").unwrap();
+        assert_eq!((takes(&short), own_takes(&short).len()), (vec!["TAKE_1".to_string()], 0));
+        assert_eq!(parent_of_short(&short), Some(video.as_path()));
+        assert_eq!(parent_of_short(&video), None);
+        assert!(takes(&video.join("Notes/one-sheet")).is_empty(), "only a short borrows takes");
     }
 
     #[test]

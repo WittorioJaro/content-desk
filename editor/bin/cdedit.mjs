@@ -20,6 +20,7 @@ import { analyzeSource, loadEnvelope } from '../lib/analyze.mjs';
 import { cutsMarkdown, planToClips, readPlan, summary as cutSummary, numbered, snapsInClips, unresolvedSnaps, auditCut, PACES } from '../lib/cut.mjs';
 import { render, renderFrame } from '../lib/render.mjs';
 import { captionOp, captionFonts, describeCaptions, writeSrt, CAPTION_ACTIONS, CAPTION_LOOK_FLAGS, CAPTION_USAGE } from '../lib/caption-cli.mjs';
+import { createShort, listShorts, propose, readMoments, reframe, isShort, SHORTS_USAGE } from '../lib/shorts.mjs';
 import { makeProxies, mapLimit } from '../lib/proxy.mjs';
 import { makeFlat } from '../lib/flat.mjs';
 import * as sceneRender from '../lib/scene/render.mjs';
@@ -604,6 +605,9 @@ Project (all take --project <folder>; default: current folder)
            | hide ID|TIME | reset ID|TIME|all      changed captions stay on their words through every recut
   captions fix "misheard"="Right" ...              correct a word wherever it's said (empty: undo it)
   captions srt [--out F]                           a subtitle file next to the exports
+  shorts [list] | add --from T --to T --title "…"   a vertical short from a part of the finished video (Shorts/<slug>/)
+  shorts propose --file F | moments                moments worth a short, for the person to pick from
+  shorts frame --x 0..1|auto [--clip ID]           in a short: where its frame sits across the recording
   set key=value ... [--override --reason "..."]    change settings (house-style look/sound keys require --override --reason)
   status --phase ID --message "..." [--skip a,b]   report progress to the app (phases: ${PHASES.map(([id]) => id).join(', ')})
 
@@ -702,6 +706,7 @@ Look, check, export
 
   async init() {
     const P = requireProject(projectDir());
+    if (isShort(P)) throw new UserError('This is a short: it is cut from its video, not from takes. Change its clips (cdedit clip), or make another with cdedit shorts add in the video.');
     let files = flags.source ? [].concat(flags.source).map((f) => path.resolve(f)) : [];
     if (!files.length && fs.existsSync(P.recordings)) {
       for (const d of fs.readdirSync(P.recordings).sort()) {
@@ -1000,6 +1005,48 @@ Look, check, export
     saveEdit(P, edit);
     if (sub === 'on' && !JSON_OUT) { console.log(said); return show(); }
     out(said, { captions: edit.captions || null });
+  },
+
+  /** Vertical shorts from this video: lib/shorts.mjs. */
+  async shorts() {
+    const P = requireProject(projectDir());
+    const span = (s) => `${tc(s.from, false)}–${tc(s.to, false)}`;
+    if (!sub || sub === 'list') {
+      const list = listShorts(P);
+      return out(list.length ? list.map((s) => `${s.slug.padEnd(30)} ${tc(s.duration, false)}  ${s.title}${s.from != null ? `  (from ${span(s)})` : ''}`).join('\n') : 'No shorts yet.', list);
+    }
+    const edit = loadEdit(P);
+    if (sub === 'add') {
+      let wanted;
+      if (flags.moments) {
+        const { moments } = readMoments(P, edit), ids = String(flags.moments).split(',');
+        wanted = ids.map((id) => moments.find((m) => m.id === id) || (() => { throw new UserError(`no proposal "${id}" (cdedit shorts moments)`); })());
+      } else {
+        if (flags.from == null || flags.to == null) throw new UserError(SHORTS_USAGE);
+        wanted = [{ from: parseTime(flags.from), to: parseTime(flags.to), title: typeof flags.title === 'string' ? flags.title : '' }];
+      }
+      const made = wanted.map((w) => createShort(P, edit, w));
+      return out(made.map((s) => `${s.folder}\n  "${s.title}", ${s.duration.toFixed(1)} s, 1080x1920, captions on${s.dropped.length ? `\n  left out (made for the wide frame): ${s.dropped.map((o) => o.label).join(', ')}` : ''}`).join('\n'), made);
+    }
+    if (sub === 'propose') {
+      const text = flags.file ? fs.readFileSync(path.resolve(String(flags.file)), 'utf8') : typeof flags.moments === 'string' ? flags.moments : null;
+      if (!text) throw new UserError(SHORTS_USAGE);
+      const moments = propose(P, edit, text);
+      return out(`saved ${moments.length}:\n${moments.map((m) => `  ${m.id} ${span(m)} ${m.title}`).join('\n')}`, moments);
+    }
+    if (sub === 'moments') {
+      const r = readMoments(P, edit);
+      return out(r.moments.length ? r.moments.map((m) => `${m.id} ${span(m)} ${m.title}: ${m.reason}`).join('\n') : 'No proposals.', r);
+    }
+    if (sub === 'frame') {
+      if (flags.x == null || flags.x === true) throw new UserError(SHORTS_USAGE);
+      reframe(edit, { x: flags.x === 'auto' ? null : num(flags.x, 'x'), clip: flags.clip });
+      const { errors } = check(edit);
+      if (errors.length) throw new UserError('not changed:\n- ' + errors.join('\n- '));
+      saveEdit(P, edit);
+      return out(`framing ${flags.clip ? `of ${flags.clip} ` : ''}set to ${flags.x}`);
+    }
+    throw new UserError(SHORTS_USAGE);
   },
 
   async style() {

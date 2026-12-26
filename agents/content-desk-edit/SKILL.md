@@ -308,6 +308,28 @@ misheard word (not the transcript, and not `set` on each one); `set` for a one-o
 takes `{"op":"captions","action":"fix","words":{"heard":"Right"}}` and the same actions as above. Leave the captions the
 person changed by hand alone. Then look at two or three with `cdedit frame --t S`.
 
+### Vertical shorts
+
+A project in a `Shorts/` folder is a **short**: a 1080x1920 cut of a wide video that uses that video's recordings.
+When you edit one, the frame is vertical and shows about a third of the recording's width:
+
+- No graphics, titles or speaker circle: they are drawn for 1920x1080 and `cdedit check` refuses them. Say so in the
+  summary if they're asked for. Captions carry the words: keep them on, and proofread them.
+- B-roll and images are cropped to their middle. Only place one whose subject is there; look with `cdedit frame --t S`.
+- `cdedit shorts frame --x 0.4` moves the frame across the recording (0 left, 1 right; `--clip ID` for one clip, `auto`
+  follows the face again). Zooms go straight in from there.
+- Cut with `cdedit clip`. Never `init` or `cut apply` here, and never write to the video two folders up.
+
+In a normal video, when asked for shorts:
+
+```sh
+cdedit shorts propose --file moments.json   # [{ "from", "to", "title", "reason" }] for the person to pick from
+cdedit shorts add --from 0:42 --to 1:18 --title "…"   # makes one; only when they ask you to make it
+cdedit shorts list
+```
+
+Times are on the finished video's clock (`cdedit script`). Asked to find moments, only propose.
+
 ## 6. broll
 
 ```sh

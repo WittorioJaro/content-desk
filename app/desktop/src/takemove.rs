@@ -104,6 +104,8 @@ mod tests {
         fs::create_dir_all(a.join("Shorts/tip/Edit")).unwrap();
         fs::write(a.join("Shorts/tip/Edit/edit.json"), json!({ "sources": { "A1": { "path": a.join("Recordings/TAKE_12/TAKE_12.mov") } } }).to_string()).unwrap();
         assert!(move_take(&a, &b, "TAKE_12").is_err(), "nor one a short is cut from");
+        fs::write(a.join("Shorts/tip/Edit/edit.json"), json!({ "sources": { "A1": { "path": "../../Recordings/TAKE_12/TAKE_12.mov" } } }).to_string()).unwrap();
+        assert!(move_take(&a, &b, "TAKE_12").is_err(), "written the way `cdedit shorts` does");
     }
 
     #[test]

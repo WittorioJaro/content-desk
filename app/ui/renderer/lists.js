@@ -37,7 +37,7 @@ export function listFor(area, { articles, current, status, live, title, words, s
   for (const a of articles.filter(belongs).sort((x, y) => y.created - x.created || (x.id < y.id ? -1 : 1))) {
     out.push({ id: a.id, title: title(a), child: false, status: say(a.id, a) });
     if (area !== 'edit' && area !== 'publish') continue;
-    for (const c of status(a.id)?.shorts || []) if (area === 'edit' || cut(c) || c.id === current) out.push({ id: c.id, title: shortTitle(c.slug), child: true, status: say(c.id, null) });
+    for (const c of status(a.id)?.shorts || []) if (area === 'edit' || cut(c) || c.id === current) out.push({ id: c.id, title: c.title || shortTitle(c.slug), child: true, status: say(c.id, null) });
   }
   return out;
 }
