@@ -62,7 +62,7 @@ export function createSoundUI(x) {
     for (const n of [...row.children]) if (n !== cv) n.remove();
     row.classList.toggle('none', !list.length);
     if (!list.length) {
-      const b = button('tl-cap-add tl-snd-add', 'Add music or sound effects', () => showLibrary(), { disabled: x.locked() });
+      const b = button('tl-snd-add', 'Add music or sound effects', () => showLibrary(), { disabled: x.locked() });
       b.addEventListener('pointerdown', (e) => e.stopPropagation());
       row.append(b);
       drawWave();
