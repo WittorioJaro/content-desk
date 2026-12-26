@@ -80,7 +80,7 @@ export function captionOp(P, edit, action, at, f) {
     return pairs.map(([from, to]) => {
       const n = ED.fixWord(edit, words, from.trim(), String(to).trim());
       if (n === false) throw new UserError(`nothing says "${from.trim()}" in the captions (cdedit find "${from.trim()}")`);
-      return `${to ? `“${from.trim()}” is now “${String(to).trim()}”` : `“${from.trim()}” is no longer corrected`} (${n} caption${n === 1 ? '' : 's'})`;
+      return `${to ? `“${from.trim()}” is now “${String(to).trim()}”` : `“${from.trim()}” is no longer corrected`} (${n} place${n === 1 ? '' : 's'})`;
     }).join('\n');
   }
   if (action === 'add') {

@@ -34,7 +34,7 @@ The recording engine is a Swift helper inside the app (`recorder/Engine`, run by
 
 ## 3. Edit & export
 
-The editing is done by an agent, and the editor is small, for nudges. In the Edit step you pick a style (**Raw**, **Standard**, **Full**), switch zooms, graphics & titles, B-roll and screen recordings on or off, add any instructions ("show their pricing page when I mention it", "keep the intro long") and press **Start editing**. Content Desk runs the selected editing agent in the project folder with the [content-desk-edit](agents/content-desk-edit/SKILL.md) instructions, and you watch it work through its phases (stop it any time). It:
+The editing is done by an agent, and the editor is small, for nudges. In the Edit step you pick a style (**Raw**, **Standard**, **Full**), switch zooms, graphics & titles, B-roll, screen recordings and captions on or off, add any instructions ("show their pricing page when I mention it", "keep the intro long") and press **Start editing**. Content Desk runs the selected editing agent in the project folder with the [content-desk-edit](agents/content-desk-edit/SKILL.md) instructions, and you watch it work through its phases (stop it any time). It:
 
 - **cuts** pauses (to the style's pace, at the quietest moment) and bad takes: false starts, ↺ restarts, ✂ snaps, filler and set-up talk, keeping the last good take. Standard preserves natural speech and spaces out zooms. Snaps are found in the sound of every take (also takes recorded before the Record step), even when you talk again right away: a snap always ends a phrase, a cut never starts or ends on one, and the cut won't leave one in unless the agent says why;
 - adds **zooms** (slow pushes, quick punches) on points that deserve them;
@@ -47,7 +47,11 @@ The editing is done by an agent, and the editor is small, for nudges. In the Edi
 
 **Paste media into the chat** (or drop it, or use the paper clip): images, screenshots and videos go to the project's `Media/` folder and are attached to your message. Files copied in Finder are cloned, so a large video takes no time and no extra space. While you edit on another Mac they are sent there.
 
-Switch to **Timeline** for manual control. Drag a title, graphic or B-roll to move it (it snaps to words, cuts and other items; ⌥ turns snapping off), drag its edges to change its length, trim or drop A-roll clips, adjust zooms, ⌘Z to undo. Graphics re-render for their new length by themselves. **Send** resumes a matching agent session when available ("no B-roll in the intro"); **New edit…** starts over (the old timeline goes to `Edit/history/`). **Export video** renders the final file (HEVC 10-bit by default, H.264 or ProRes) into the project's `Exports/` folder.
+Switch to **Timeline** for manual control. Drag a title, graphic or B-roll to move it (it snaps to words, cuts and other items; ⌥ turns snapping off), drag its edges to change its length, trim or drop A-roll clips, adjust zooms, ⌘Z to undo. Graphics re-render for their new length by themselves.
+
+**Captions** have their own row on the timeline. **Add captions** makes them from what you say, word by word, and they follow every cut. Double-click one to edit it on the timeline or on the picture (or press **C** at the playhead, which also adds one where nobody speaks), drag it or its edges to retime it, and split, merge or hide it. The **Captions** panel lists them all to proofread by typing and tabbing through, corrects a misheard word everywhere at once, and sets the look: six styles, position, size, words at a time and colors. Your changes stay on their words when the cut changes. **Export** also saves them as subtitles (`.srt`).
+
+**Send** resumes a matching agent session when available ("no B-roll in the intro"); **New edit…** starts over (the old timeline goes to `Edit/history/`). **Export video** renders the final file (HEVC 10-bit by default, H.264 or ProRes) into the project's `Exports/` folder.
 
 Everything lives in the project folder's `Edit/`: `edit.json` is the timeline (sources, kept clips, overlays and zooms anchored to moments in the takes, so they stay on their words when cuts change), next to the brief, the agent's job and log, transcripts, graphics, screen recordings, proxies and LUTs.
 

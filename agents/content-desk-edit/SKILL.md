@@ -280,19 +280,31 @@ cdedit place g1 --say "it got like 70 views"               # anchor to the words
 
 ### Captions (only when asked)
 
-Burned-in captions are off by default, as the house style wants. Turn them on only when the person asks (short-form
-cuts, a video meant to play muted):
+Burned-in captions are off by default, as the house style wants. Turn them on when the brief says `Captions: yes`
+or the person asks (short-form cuts, a video meant to play muted):
 
 ```sh
-cdedit captions on --style pop        # 2-3 words at a time, the word being said in orange (short-form)
-cdedit captions on --style karaoke    # a line on a dark pill, words light up as they're said
-cdedit captions                       # the groups, to check them; cdedit frame --t S to look at one
-cdedit captions off
+cdedit captions on --style pop    # a few words, the one being said in the accent color. Also: boxed (a box on the
+                                  # word), punch (one big word), build (words arrive as said), karaoke (a line on
+                                  # a pill), clean (a plain subtitle)
+cdedit captions on --position middle --size 1.2 --words 2 --upper    # "auto" puts an option back
+cdedit captions list                        # every caption with its id
+cdedit captions fix "open bot"="OpenBot"    # a word heard wrong: right wherever it's said, now and after a recut
+cdedit captions set 1:23.4 --text "…"       # one caption, by id or by a moment it's on screen
+cdedit captions add 2:10 --text "(laughs)" --dur 1.5
+cdedit captions split 1:23.4 | merge 1:23.4 | hide 1:23.4 | reset 1:23.4
+cdedit captions srt                         # a subtitle file in Exports/
+cdedit captions off                         # keeps the changes for when they're on again
 ```
 
 They come from the transcript through the cut, so they follow every edit; nothing to place or re-render. They
-stay off while a graphic, title or lower third is up. If a group reads wrong, the transcript word is wrong: fix
-the word in `Edit/transcripts/<src>.json`, not the captions.
+stay off while a graphic, title or lower third is up. Changed captions stay on their words when the cut changes.
+
+**Proofread them whenever they're on**: read `cdedit captions list` once, after the cut is final, for names, products,
+numbers and terms, and check the spelling against the script, the brief and the files in the project. Use `fix` for a
+misheard word (not the transcript, and not `set` on each one); `set` for a one-off. Several changes: `cdedit batch`
+takes `{"op":"captions","action":"fix","words":{"heard":"Right"}}` and the same actions as above. Leave the captions the
+person changed by hand alone. Then look at two or three with `cdedit frame --t S`.
 
 ## 6. broll
 
