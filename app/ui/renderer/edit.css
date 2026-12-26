@@ -786,7 +786,7 @@ body.step-edit:not(.home):has(.ev-editor.on) .ev-modes { display: flex; }
 :where(#edit-view) .tl-mute { text-align: left; font-size: 11px; line-height: 15px; padding: 1px 6px; border-radius: 5px; color: var(--e-t3); }
 .tl-mute:hover { background: var(--e-3); color: var(--e-t1); }
 .tl-mute.off { color: var(--e-red); text-decoration: line-through; }
-.tl-heads:has(+ .tl-scroll .tl-row.sound.empty) .tl-mute.sfx { display: none; }
+.tl-heads:has(+ .tl-scroll .tl-row.sound.none) .tl-mute.sfx { display: none; }
 .tl-snd-cv { position: absolute; top: 0; left: 0; pointer-events: none; z-index: 3; }
 .tl-block.music { --c: var(--k-music); top: 3px; }
 .tl-block.music .lbl { z-index: 2; align-self: flex-start; line-height: 15px; font-size: 10.5px; text-shadow: 0 1px 2px #000, 0 0 3px #000; }

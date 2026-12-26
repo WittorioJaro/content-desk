@@ -6,7 +6,7 @@
 import fs from 'node:fs';
 import { spawn } from 'node:child_process';
 import { FFMPEG, must, UserError } from '../util.mjs';
-import { measureLoudness, truePeakLimiter } from '../audio.mjs';
+import { truePeakLimiter } from '../audio.mjs';
 import { resolveSounds, soundPieces, speechSpans, gainPoints } from '../../../app/ui/shared/sounds.mjs';
 import { readMix, interleave } from './files.mjs';
 
@@ -124,6 +124,13 @@ export async function mixSounds(P, edit, { lay, ovs, words, voice, out, from = 0
   }
 }
 
+/** Loudness, true peak and range of a file. ebur128 rather than loudnorm: the same numbers, several times faster. */
+async function loudness(file) {
+  const { stderr } = await must(FFMPEG(), ['-hide_banner', '-nostats', '-i', file, '-af', 'ebur128=peak=true:framelog=quiet', '-f', 'null', '-']);
+  const last = stderr.slice(stderr.lastIndexOf('Summary:')), get = (k) => Number(new RegExp(`${k}:\\s+(-?[\\d.]+|-?inf)`).exec(last)?.[1]);
+  return { i: get('I'), tp: get('Peak'), lra: get('LRA') };
+}
+
 /**
  * Brings a mix to the voice's loudness target and true-peak ceiling: a straight gain, then the limiter, checked and
  * corrected once more if the limiter took something away. `level` false (part of a longer video, already leveled as
@@ -132,17 +139,17 @@ export async function mixSounds(P, edit, { lay, ovs, words, voice, out, from = 0
 export async function levelMix(raw, out, { lufs, truePeak, level = true }) {
   let gain = 0, m = null;
   if (level) {
-    const i = Number((await measureLoudness(raw, { lufs, truePeak })).input_i);
+    const { i } = await loudness(raw);
     // Far off means there's hardly a voice: turning quiet music up to the level of speech isn't what anyone wants.
     if (Number.isFinite(i) && Math.abs(lufs - i) <= 6) gain = lufs - i;
   }
   for (let pass = 0; pass < 2; pass++) {
     await must(FFMPEG(), ['-v', 'error', '-y', '-i', raw, '-af', `volume=${gain.toFixed(3)}dB,${truePeakLimiter(truePeak)}`, '-c:a', 'pcm_s24le', '-rf64', 'auto', out]);
     if (!level) return null;
-    m = await measureLoudness(out, { lufs, truePeak });
-    const off = lufs - Number(m.input_i);
+    m = await loudness(out);
+    const off = lufs - m.i;
     if (!gain || !(Math.abs(off) > 0.15 && Math.abs(off) < 2)) break;
     gain += off;
   }
-  return { after: Number(m.input_i), truePeak: Number(m.input_tp), lra: Number(m.input_lra) };
+  return { after: m.i, truePeak: m.tp, lra: m.lra };
 }

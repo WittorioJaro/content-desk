@@ -86,7 +86,8 @@ test('final mix: -14 LUFS, under -1 dBTP, no longer or shorter, and the voice cl
   const m = await measureLoudness(b.f);
   assert.ok(Math.abs(Number(m.input_i) + 14) < 0.35, `${m.input_i} LUFS`);
   assert.ok(Number(m.input_tp) <= -1, `${m.input_tp} dBTP`);
-  assert.ok(Math.abs(b.r.after - Number(m.input_i)) < 0.05);
+  // Two meters: ours (ebur128) rounds to 0.1 and reads up to 0.2 from loudnorm. The target above is checked with the other one.
+  assert.ok(Math.abs(b.r.after - Number(m.input_i)) < 0.25, `${b.r.after} reported, ${m.input_i} measured`);
   const [plain, mixed] = [await readMix(a.f), await readMix(b.f)], lay = layout(e);
   assert.equal(plain.L.length, mixed.L.length);
   const f = path.join(tmp, 'only.wav');
