@@ -65,6 +65,17 @@ The toolkit is `editor/` (Node: `cdedit help`), the timeline model `app/ui/share
 
 With **Remote Edit** on, the folder button (⇧⌘F) shows the project folder of the Mac you edit on. Browse and preview files, drop or paste new ones into the open folder, and save one to this Mac's Downloads. Nothing is mirrored. The other Mac needs Content Desk 0.3 or later.
 
+## Brand
+
+The Brand page sets how your videos look: colors, type, a moving background, the shape of things and how they move. Each style is shown working: its background, the graphics, titles, captions and type are drawn live with the same code as the export.
+
+- **Start** from one of four ready styles, or describe a look ("brutalist, black and acid green, heavy grotesk, snappy cuts") and an [editing agent](app/README.md#video-editing-agents) designs it while you watch. Paste or drop reference pictures and your logo. One or two minutes for a ready style, more for a designed one.
+- **Refine** in words ("calmer", "swap the font"), or by hand: pick a color, a Google font or another background and everything follows. Every result is a version you can go back to; a stopped or failed job changes nothing.
+- **Use for new videos** sets the default. Each video keeps its own choice (in the edit brief, and in the editor under Export); older projects keep the look they had. Changing it re-renders that video's graphics.
+- An agent's style is only accepted when it passes `cdedit brand check`: text contrast of at least 7:1 on the background and 4.5:1 elsewhere, a legible accent, fonts present, openly licensed and able to write Polish, a background that loops without a jump and stays quiet behind text, and examples that render cleanly.
+
+Styles live in `~/Library/Application Support/ContentDesk/editor/brands/` on the Mac that edits; with Remote Edit on, the page shows and changes that Mac's. A kit set with `cdedit settings` appears as "My brand kit" and is never written to. Fonts are downloaded from the [Google Fonts repository](https://github.com/google/fonts) (SIL Open Font License) with their license files; without a network the bundled Rubik and Fira Mono are used. `cdedit brand` has the same tools on the command line. A screen recording that was already framed keeps its old background until it's framed again.
+
 ## 4. Publish
 
 What goes with the video, kept in the project's `Publish/` folder on the Mac that has the project (`publish.json` and the thumbnails):

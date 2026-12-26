@@ -1,5 +1,6 @@
-// Proves that theming didn't move a pixel for the looks that existed before it: draws every built-in template, the
-// speaker's circle and a framed recording with the code at a base commit and with the working copy, and compares them.
+// Proves that theming didn't move a pixel for the looks that existed before it: draws the built-in templates and
+// the speaker's circle with the code at a base commit and with the working copy, and compares them. (Not covered: framed
+// screen recordings, and the templates that need product images.)
 //
 //   node app/bench/brand-regression.mjs [--base <commit>] [--only number,title] [--keep]
 //
