@@ -21,6 +21,7 @@ export function createSoundUI(x) {
   /** The timeline changed: where every sound is now. A drag's preview (`live` false) isn't played yet. */
   function derive(live = true) {
     const { edit, lay, ovs } = x;
+    if (!edit || !lay) { list = []; spans = []; return; } // a project being switched
     list = SND.resolveSounds(edit, lay, ovs);
     spans = list.length ? SND.speechSpans(edit, x.transcripts, lay) : [];
     if (live) player.setMix(list, spans);
@@ -149,6 +150,11 @@ export function createSoundUI(x) {
     else SND.moveSound(draft, item.id, clamp(a.t, 0, Math.max(0, x.lay.duration - 0.1)));
     return a.hit;
   }
+  /** Its start or end goes to output time T. */
+  const trimTo = (s, side, T) => {
+    if (side === 'start' ? T >= s.end - 0.05 : T <= s.start + 0.05) return;
+    editSound(s.id, (_, d) => (side === 'start' ? SND.trimSoundStart(d, s.id, T) : SND.setSoundDuration(d, s.id, T - s.start)));
+  };
   function duplicate(id) {
     let made = null;
     if (editSound(id, (_, d) => { made = SND.duplicateSound(d, id); return !!made; }) && made) x.select({ type: 'sound', id: made });
@@ -420,7 +426,7 @@ export function createSoundUI(x) {
   }
 
   return {
-    player, derive, rowHeight, buildHead, buildRow, renderRow, drawWave, drag, duplicate, add, bringIn, libraryPanel, inspector, hush,
+    player, derive, rowHeight, buildHead, buildRow, renderRow, drawWave, drag, trimTo, duplicate, add, bringIn, libraryPanel, inspector, hush,
     get list() { return list; },
     get spans() { return spans; },
     get library() { return lib; },

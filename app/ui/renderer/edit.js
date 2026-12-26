@@ -12,6 +12,8 @@ import { addFiles, hasFiles, showProjectFolder, fileSize, FILE_ICON } from './fi
 import * as TL from '../shared/timeline.mjs';
 import * as HS from '../shared/house-style.mjs';
 import * as CAP from '../shared/captions.mjs';
+import { createCaptions, captionStyleName } from './captions-panel.js';
+import { DEFAULT_THEME } from '../shared/theme.mjs';
 import * as Host from './scenehost.js';
 import { copyAttached } from '../shared/sounds.mjs';
 import { interacting, onSettle } from './stable.js';
@@ -40,7 +42,7 @@ const STYLES = {
   standard: { name: 'Standard', blurb: 'Natural pauses, sparse subtle zooms and a visual beat every ~12–18 s: floating and full-frame motion graphics, B-roll, screen demos.', zooms: true, graphics: true, broll: true, screens: true, music: false, sfx: true },
   full: { name: 'Full', blurb: 'Fast and visual: frequent zooms, graphics, B-roll and screen recordings.', zooms: true, graphics: true, broll: true, screens: true, music: true, sfx: true },
 };
-const EXTRAS = [['zooms', 'Zooms'], ['graphics', 'Graphics & titles'], ['broll', 'B-roll'], ['screens', 'Screen recordings'], ['music', 'Music'], ['sfx', 'Sound effects']];
+const EXTRAS = [['zooms', 'Zooms'], ['graphics', 'Graphics & titles'], ['broll', 'B-roll'], ['screens', 'Screen recordings'], ['captions', 'Captions'], ['music', 'Music'], ['sfx', 'Sound effects']];
 
 // ---------- state ----------
 let projectId = null;
@@ -49,7 +51,7 @@ let S = null;              // state from editjob.rs
 let edit = null;           // working copy of Edit/edit.json
 let lay = null, ovs = [], zms = [], fullPlan = { order: [], rank: new Map(), suppressFadeOut: new Set() };
 let undoStack = [], redoStack = [];
-let sel = null;            // { type: 'overlay' | 'zoom' | 'clip', id }
+let sel = null;            // { type: 'overlay' | 'zoom' | 'clip' | 'caption', id }
 let T = 0;
 let playing = false;
 let raf = 0;
@@ -262,6 +264,8 @@ async function loadWords() {
     loadWords.cache = cache;
     gfxDirty = true;
     if (built && visible && !playing) frame(false);
+    caps.refresh();
+    if (sel?.type !== 'overlay' && caps.tab === 'captions' && visible) renderSide();
   }
   const cache = loadWords.cache || {};
   words = [];
@@ -358,7 +362,7 @@ function parseBrief(md) {
 function composeBrief(b) {
   const st = STYLES[b.style];
   const yes = (k) => (b[k] ? 'yes' : 'no');
-  return `# Edit brief\n\nStyle: **${b.style}** (${st.blurb})\n\n- Zooms: ${yes('zooms')}\n- Graphics, titles and lower thirds: ${yes('graphics')}\n- B-roll: ${yes('broll')}\n- Screen recordings: ${yes('screens')}\n- Music: ${yes('music')}\n- Sound effects: ${yes('sfx')}\n\n## Instructions\n${b.text.trim() || '(none)'}\n`;
+  return `# Edit brief\n\nStyle: **${b.style}** (${st.blurb})\n\n- Zooms: ${yes('zooms')}\n- Graphics, titles and lower thirds: ${yes('graphics')}\n- B-roll: ${yes('broll')}\n- Screen recordings: ${yes('screens')}\n- Captions: ${yes('captions')}\n- Music: ${yes('music')}\n- Sound effects: ${yes('sfx')}\n\n## Instructions\n${b.text.trim() || '(none)'}\n`;
 }
 let briefDraft = null;
 let resumeDraft = '';
@@ -710,7 +714,7 @@ function renderBrief() {
   const p = panes.brief;
   if (!briefDraft) {
     const saved = store.get('editBrief', { style: 'standard', ...STYLES.standard });
-    briefDraft = { style: saved.style || 'standard', zooms: saved.zooms ?? true, graphics: saved.graphics ?? true, broll: saved.broll ?? true, screens: saved.screens ?? true, music: saved.music ?? !!STYLES[saved.style]?.music, sfx: saved.sfx ?? !!STYLES[saved.style || 'standard']?.sfx, text: parseBrief(S.brief) };
+    briefDraft = { style: saved.style || 'standard', zooms: saved.zooms ?? true, graphics: saved.graphics ?? true, broll: saved.broll ?? true, screens: saved.screens ?? true, captions: saved.captions ?? false, music: saved.music ?? !!STYLES[saved.style]?.music, sfx: saved.sfx ?? !!STYLES[saved.style || 'standard']?.sfx, text: parseBrief(S.brief) };
   }
   const b = briefDraft;
   if (held(p)) return;
@@ -763,7 +767,7 @@ function renderBrief() {
   card.append(h('p', 'ev-fine', hasClips() ? 'A new edit replaces the current timeline. To change a few things, use “Ask for changes” in the editor instead.' : 'Takes about 10–25 minutes for a 10-minute take. You can leave this step meanwhile.'));
   p.append(card);
   async function start() {
-    store.set('editBrief', { style: b.style, zooms: b.zooms, graphics: b.graphics, broll: b.broll, screens: b.screens, music: b.music, sfx: b.sfx });
+    store.set('editBrief', { style: b.style, zooms: b.zooms, graphics: b.graphics, broll: b.broll, screens: b.screens, captions: b.captions, music: b.music, sfx: b.sfx });
     go.disabled = true;
     const pid = projectId;
     const files = attached();
@@ -892,6 +896,7 @@ const keysDown = new Set();
 // the filmstrips, tracks, selection handles and inspector.
 let review = true, sending = false;
 function setReview(value) {
+  if (value && built) caps.finish();
   review = value;
   panes.editor.classList.toggle('review', value);
   for (const [btn, active] of [[E.reviewBtn,value],[E.timelineBtn,!value]]) {
@@ -1462,7 +1467,7 @@ function buildEditor() {
   for (const c of ['tl', 'tr', 'bl', 'br']) { const k = h('b', `hd ${c}`); k.dataset.h = c; E.selbox.append(k); }
   E.stage.append(E.aroll, E.ovs, E.gfxFull, E.pip, E.gfxOver, E.guideX, E.guideY, E.selbox);
   E.stage.addEventListener('pointerdown', onStageDown);
-  E.stage.addEventListener('dblclick', (e) => { if (e.target.closest('.ev-selbox')) focusField('text'); });
+  E.stage.addEventListener('dblclick', (e) => { if (e.target.closest('.ev-selbox')) focusField('text'); else caps.stageDouble(e); });
   wrap.append(E.stage);
   const tr = h('div', 'ev-transport');
   E.tcNow = h('span', 'ev-tc now', '0:00.0');
@@ -1563,6 +1568,7 @@ function ensureLiveHost() {
       syncOverlays(true);
       frame(true);
       renderSide();
+      caps.refresh();
     })
     .catch((e) => {
       console.warn('live graphics unavailable', e);
@@ -2194,17 +2200,6 @@ function frame(videoChanged = true) {
   drawPip(videoChanged);
   playhead();
 }
-/** The burned-in captions (when the project has them on), from the transcripts through the cut: cached per layout. */
-let capMemo = { lay: null, words: null, set: '', cues: null };
-function captionCues() {
-  const set = edit && CAP.captionSettings(edit);
-  if (!set || !loadWords.cache) return null;
-  const k = JSON.stringify(set);
-  if (capMemo.lay !== lay || capMemo.words !== loadWords.cache || capMemo.set !== k) {
-    capMemo = { lay, words: loadWords.cache, set: k, cues: CAP.captionCues(edit, loadWords.cache, { lay }) };
-  }
-  return capMemo.cues;
-}
 /** Scene graphics drawn live: "full" ones under the speaker's circle, "over" ones on top of everything; captions last. */
 function drawGfx() {
   // Fast path: skip layout reads and clearing two full-Retina canvases when no live graphics are active.
@@ -2219,8 +2214,8 @@ function drawGfx() {
       if (sc) (active ||= []).push([o, sc, oR]);
     }
   }
-  const cues = captionCues();
-  const capOn = !!cues && CAP.cueAt(cues, T) >= 0;
+  const cues = caps.cues;
+  const capOn = CAP.cueAt(cues, T) >= 0;
   if (!active && !capOn && !gfxDirty) {
     if (liveFullOpaque) { liveFullOpaque = false; syncArollVisibility(); }
     if (!playing) placeSelBox();
@@ -2269,7 +2264,8 @@ function drawGfx() {
   liveFullOpaque = nextLiveFullOpaque;
   syncArollVisibility();
   if (capOn && w > 0) {
-    CAP.drawCaptions(ctxs.over, T, cues, { style: CAP.captionSettings(edit).style, scale: w / 1920 });
+    const o = caps.drawOptions();
+    CAP.drawCaptions(ctxs.over, T, cues, { ...o, theme: DEFAULT_THEME, scale: w / o.frame.w });
     gfxDirty = true;
   }
   placeSelBox();
@@ -2370,6 +2366,7 @@ function onStageDown(e) {
   const cur = stageElement();
   if (handle && cur) return dragElement(e, cur, handle);
   if (cur && e.target.closest('.ev-selbox')) return dragElement(e, cur, 'move');
+  if (caps.stageDown(e)) return;
   if (!playing) {
     const o = elementAt(x, y);
     if (o) { select({ type: 'overlay', id: o.id }); placeSelBox(); return dragElement(e, o, 'move'); }
@@ -2658,6 +2655,7 @@ const ROWS = [
   ['over', 'Titles & text', 'On top of the picture: titles, text, lower thirds, your logos', null, 0.15],
   ['full', 'B-roll & graphics', 'Full-frame: B-roll, animations, screen recordings', 34, 0.25],
   ['zoom', 'Zooms', 'Push-ins and punch-ins on the A-roll', 22, 0],
+  ['captions', 'Captions', 'What you say, on the picture. Double-click one to edit it; C edits or adds one at the playhead', 28, 0],
   ['aroll', 'A-roll', 'Your takes, cut. Drag a clip’s edge to trim it; B for the blade', 64, 0.55],
   ['sound', 'Music & sound', 'Music on top, sound effects under it', () => SU.rowHeight(), 0.05],
 ];
@@ -2731,7 +2729,8 @@ function buildTimelineShell() {
   tools.append(l, rr);
   E.tl.append(E.heads, E.scroll, tools);
   E.scroll.addEventListener('pointerdown', onTimelineDown);
-  E.scroll.addEventListener('scroll', () => { cancelAnimationFrame(E.arollRaf); E.arollRaf = requestAnimationFrame(() => { drawAroll(); SU.drawWave(); }); });
+  E.scroll.addEventListener('dblclick', (e) => caps.rowDouble(e));
+  E.scroll.addEventListener('scroll', () => { cancelAnimationFrame(E.arollRaf); E.arollRaf = requestAnimationFrame(() => { drawAroll(); SU.drawWave(); caps.drawRow(); }); });
   E.scroll.addEventListener('wheel', (e) => {
     if (!e.ctrlKey && !e.metaKey) return;
     e.preventDefault();
@@ -2762,6 +2761,7 @@ function setPps(v, { anchor, x } = {}) {
   E.scroll.scrollLeft = a * curPps() - px;
   drawAroll();
   SU.drawWave();
+  caps.drawRow();
 }
 const xOf = (t) => t * curPps();
 
@@ -2782,16 +2782,18 @@ function renderTimeline() {
   }
   const { rows, lane: laneH } = tlRows(lanes.length);
   E.inner.style.gridTemplateRows = rows; E.heads.style.gridTemplateRows = rows;
-  // ruler
-  E.ruler.innerHTML = '';
+  // ruler: the ticks are kept while the scale is (at high zoom a long video has thousands, too many for every drag)
+  const ticks = `${k}|${lay.duration}`, keep = E.ticks?.dataset.for === ticks;
+  for (const n of [...E.ruler.children]) if (!keep || n !== E.ticks) n.remove();
+  if (!keep) { E.ticks = h('div', 'tl-ticks'); E.ticks.dataset.for = ticks; E.ruler.append(E.ticks); }
   const steps = [0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600];
   const step = steps.find((s) => s * k >= 64) || 600;
-  for (let t = 0; t <= lay.duration + 1e-6; t += step / 2) {
+  for (let t = 0; !keep && t <= lay.duration + 1e-6; t += step / 2) {
     const major = Math.abs(t / step - Math.round(t / step)) < 1e-6;
     const m = h('i', major ? 'major' : 'minor');
     m.style.left = `${xOf(t)}px`;
     if (major) m.append(h('span', '', step < 1 ? tc(t) : tc(t, false)));
-    E.ruler.append(m);
+    E.ticks.append(m);
   }
   for (const n of notes) {
     const b = h('b', 'tl-note');
@@ -2840,6 +2842,7 @@ function renderTimeline() {
     if (k * (c.end - c.start) > 14) bl.append(h('i', 'grip l'), h('i', 'grip r'));
     E.rows.aroll.append(bl);
   });
+  caps.refresh();
   tlLayoutDirty = true;
   playhead();
   drawAroll();
@@ -2867,6 +2870,7 @@ function playhead() {
     return;
   }
   if (!E.playhead) return;
+  caps.tick();
   const x = xOf(T);
   if (Math.abs(x - lastPhX) >= 0.2 || !playing) {
     lastPhX = x;
@@ -3031,6 +3035,7 @@ function onTimelineDown(e) {
     addEventListener('pointermove', move); addEventListener('pointerup', up); addEventListener('pointercancel', up); addEventListener('blur', up);
     return;
   }
+  if (target.dataset.type === 'caption') { caps.rowDown(e, target); return; }
   const type = target.dataset.type, id = target.dataset.id;
   select({ type, id }, { reveal: false });
   if (locked()) { if (type === 'clip') seek(t0); return; }
@@ -3316,6 +3321,7 @@ function findSel() {
   if (sel.type === 'clip') return lay.clips.find((c) => c.id === sel.id);
   if (sel.type === 'zoom') return zms.find((z) => z.id === sel.id);
   if (sel.type === 'sound') return SU.list.find((s) => s.id === sel.id);
+  if (sel.type === 'caption') return caps.find(sel.id);
   return ovs.find((o) => o.id === sel.id);
 }
 /**
@@ -3325,6 +3331,7 @@ function findSel() {
 function select(s, { reveal = true } = {}) {
   sel = s;
   E.inner?.querySelectorAll('.sel').forEach((n) => n.classList.remove('sel'));
+  caps.selected(reveal);
   const n = s && E.inner?.querySelector(`[data-type="${s.type}"][data-id="${CSS.escape(s.id)}"]`);
   if (n) {
     n.classList.add('sel');
@@ -3347,11 +3354,13 @@ function editOverlay(id, fn, opts) {
 function nudge(dt) {
   const it = findSel();
   if (!it || sel.type === 'clip') return;
+  if (sel.type === 'caption') { caps.nudge(dt); return; }
   change((d) => TL.moveItem(d, it.id, clamp(it.start + dt, 0, lay.duration - 0.1)), { merge: `nudge:${it.id}` });
 }
 function removeSel() {
   const it = findSel();
   if (!it || locked()) return;
+  if (sel.type === 'caption') { caps.hide(it); return; }
   change((d) => (sel.type === 'clip' ? TL.removeClip(d, it.id) : TL.removeItem(d, it.id)));
   sel = null;
   renderSide(); placeSelBox();
@@ -3366,6 +3375,28 @@ function duplicateSel() {
   const at = TL.outToSrc(lay, Math.min(it.end, lay.duration - 0.5));
   if (change((d) => { d.overlays.push({ ...JSON.parse(JSON.stringify(o)), id, at: { src: at.src, t: at.t }, user: true }); copyAttached(d, o.id, id); })) select({ type: 'overlay', id });
 }
+
+/** The caption fonts are made with the first graphic: on a Mac that has none yet, captions ask for them. */
+async function captionFonts() {
+  if (captionFonts.asked === loadedRemoteKey || !Host.ready() || [...document.fonts].some((f) => /^"?Rubik 800/.test(f.family))) return;
+  captionFonts.asked = loadedRemoteKey;
+  const pid = projectId, r = await desk.edit.run(pid, ['captions', 'fonts'], 'fonts');
+  if (!r.ok || projectId !== pid || !visible) return;
+  Host.reset();
+  ensureLiveHost();
+}
+
+// ---------- captions: the row, typing in place, the panel (captions-panel.js) ----------
+const caps = createCaptions({
+  E, theme: DEFAULT_THEME,
+  get edit() { return edit; }, get lay() { return lay; }, get T() { return T; }, get words() { return loadWords.cache; },
+  get sel() { return sel; }, set sel(v) { sel = v; },
+  get locked() { return locked(); }, get playing() { return playing; }, get review() { return review; }, get mode() { return mode; }, get snapping() { return snapping; },
+  pps: () => curPps(), timeAt, snapPoints, snap, showSnap, select, change, commit, preview, stagePreview, seek, play: () => play(), pause, toast, renderSide,
+  slider, field, stepper, fonts: captionFonts,
+  redraw() { renderTimeline(); syncOverlays(true); gfxDirty = true; frame(); renderSide(); },
+  redrawStage() { gfxDirty = true; if (!playing) frame(false); },
+});
 
 // ---------- side panel: the library, or the inspector of what's selected ----------
 let sideDirty = false, sideHeld = false;
@@ -3480,7 +3511,8 @@ function renderSide() {
   const styleCard = edit ? styleDeviationCard(HS.inspectHouseStyle(edit), false) : null;
   if (styleCard) s.append(styleCard);
   const it = findSel();
-  s.append(it ? inspector(it) : libraryPanel());
+  if (it) s.append(sel.type === 'caption' ? caps.inspector(it) : inspector(it));
+  else s.append(caps.tabs(), caps.tab === 'captions' ? caps.panel() : libraryPanel());
   s.scrollTop = keepScroll;
 }
 
@@ -3986,16 +4018,8 @@ function renderExport() {
     seg.append(button(codec === k ? 'on' : '', name, () => { codec = k; store.set('editCodec', k); renderExport(); }, { title: tip }));
   }
   p.append(field('Format', seg));
-  // Burned-in captions: off unless asked for (the house style keeps them off; they're for short-form cuts).
-  const capSeg = h('div', 'ev-seg');
-  const capNow = edit.captions?.style || 'off';
-  for (const [k, name, tip] of [['off', 'Off', 'No captions (house style)'], ['pop', 'Pop', '2-3 words at a time, the word being said in orange'], ['karaoke', 'Karaoke', 'A line on a dark pill, words light up as they are said']]) {
-    capSeg.append(button(capNow === k ? 'on' : '', name, () => {
-      change((d) => { if (k === 'off') delete d.captions; else d.captions = { style: k }; d.rev = (d.rev || 0) + 1; });
-      gfxDirty = true; frame(true); renderExport();
-    }, { title: tip, disabled: locked() }));
-  }
-  p.append(field('Captions', capSeg));
+  // Captions are made on the timeline; here you only see whether they'll be in the video.
+  p.append(field('Captions', button('ev-link', caps.on ? `On · ${captionStyleName(edit.captions.style)}` : 'Off', () => { toggleExport(false); setReview(false); caps.openPanel(); }, { title: 'Open the Captions panel' })));
   p.append(h('p', 'ev-hint', `${edit.width}×${edit.height} · ${Math.round(fps() * 100) / 100} fps · ${tc(lay.duration, false)} · voice at ${effStyle.audio.lufs} LUFS`));
   p.append(h('p', 'ev-hint ev-style-summary', `House style v${HS.HOUSE_STYLE.version} · ${effStyle.grade.look} ${effStyle.grade.strength} · ${effStyle.audio.preset} · ${effStyle.audio.truePeak} dBTP`));
   const devBox = styleDeviationCard(styleInfo, true);
@@ -4009,6 +4033,7 @@ function renderExport() {
   } else {
     const row = h('div', 'ev-row');
     row.append(button(`ev-btn${exportState?.file ? '' : ' primary'}`, 'Export video', doExport, { ic: 'export', disabled: locked(), title: locked() ? 'The editor is working on the video' : '' }));
+    row.append(button('ev-btn ghost', 'Save subtitles (.srt)', (e) => saveSubtitles(e.currentTarget), { disabled: locked(), title: 'The captions as a file, to upload with the video. Works with captions off too' }));
     p.append(row);
     if (rendersPending()) p.append(h('p', 'ev-hint', 'Some graphics are still rendering; the export waits for them.'));
     if (exportState?.error) p.append(h('p', 'ev-warn', exportState.error));
@@ -4047,6 +4072,26 @@ function renderExport() {
   }
 }
 let exportKey = '', exportLive = null;
+/** Writes the captions as an .srt beside the exports (from another Mac: downloads it). */
+async function saveSubtitles(btn) {
+  const pid = projectId;
+  btn.disabled = true;
+  try {
+    await saving;
+    if (projectId !== pid) return;
+    if (saveError) throw Error(`Your last change isn’t saved (${saveError}).`);
+    const r = await desk.edit.run(pid, ['captions', 'srt', '--json', 'compact'], 'srt');
+    if (!r.ok) throw Error(/not permitted/i.test(r.error || '') ? `${S?.remote?.host || 'The other Mac'} has an older Content Desk that can’t save subtitles. Update it there, then try again.` : (r.error || 'Couldn’t save the subtitles').trim().split('\n').pop());
+    const { file } = JSON.parse(r.out.trim().split('\n').pop());
+    const name = file.split('/').pop();
+    if (S?.remote) {
+      const d = await desk.edit.downloadExport(file);
+      if (!d?.ok) throw Error(d?.error || 'Download failed');
+      toast(`Saved ${name} to Downloads`);
+    } else toast(`Saved ${name} in the project’s Exports folder`);
+  } catch (e) { if (projectId === pid) toast(e?.message || String(e), 'error'); }
+  finally { btn.disabled = false; }
+}
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function doExport() {
   pause();
@@ -4112,6 +4157,7 @@ const KEYS = [
   ['Playback', [['Space', 'Play / pause'], ['J  K  L', 'Shuttle back / stop / forward (press again: faster)'], ['K + J / L', 'One frame back / forward'], ['← / →', 'One frame'], ['⇧← / ⇧→', 'One second'], ['↑ / ↓', 'Previous / next edit'], ['Home / End', 'Start / end']]],
   ['Marking', [['I / O', 'Mark in / out'], ['X', 'Mark the clip under the playhead'], ['⌥I  ⌥O  ⌥X', 'Clear in / out / both']]],
   ['Cutting', [['⌘B  or  ⌘\\', 'Cut the clip at the playhead'], ['B / A', 'Blade tool / select tool'], ['Backspace / Delete', 'Ripple delete: the marked range, or what’s selected'], ['⇧[ / ⇧]', 'Trim the start / end to the playhead (ripple)'], ['⌘⇧[ / ⌘⇧]', 'Same (Resolve’s ripple trim)'], [', / .', 'Nudge the selected element a frame (⇧: 5)']]],
+  ['Captions', [['C', 'Edit the caption at the playhead, or add one'], ['Return', 'Edit the selected one (Tab: the next)'], ['⇧C', 'Split at the playhead'], ['⌥C', 'Merge with the next']]],
   ['Timeline', [['N', 'Snapping on / off'], ['⌘= / ⌘−', 'Zoom in / out'], ['⇧Z', 'Fit the whole video'], ['⌘Z / ⇧⌘Z', 'Undo / redo'], ['Esc', 'Deselect, then clear marks'], ['?', 'This list']]],
 ];
 function toggleKeys(on) {
@@ -4163,6 +4209,8 @@ function trimToPlayhead(side) {
     change((d) => { if (side === 'start') { if (T >= it.end - 0.3) return false; setStart(d, it, T); } else { if (T <= it.start + 0.3) return false; TL.setDuration(d, it.id, T - it.start, { maxDur: mediaDuration(it) }); } });
     return;
   }
+  if (it && sel.type === 'caption') { caps.setTime(it, { [side]: T }); return; }
+  if (it && sel.type === 'sound') { SU.trimTo(it, side, T); return; }
   const t = toFrame(T);
   if (change((d) => (TL.trimToPlayhead(d, t, side) ? undefined : false)) && side === 'start') {
     // The kept part now starts where the cut part started.
@@ -4212,6 +4260,7 @@ document.addEventListener('keydown', (e) => {
     if (next != null) seek(next);
     return;
   }
+  if (key === 'Enter' && sel?.type === 'caption') { done(); caps.edit(findSel()); return; }
   if (key === 'Home') { done(); pause(); seek(0); return; }
   if (key === 'End') { done(); pause(); seek(lay.duration); return; }
   if (key === 'Backspace' || key === 'Delete') {
@@ -4237,6 +4286,7 @@ document.addEventListener('keydown', (e) => {
   if (key === 'b') { done(); setMode('blade'); return; }
   if (key === 'a') { done(); setMode('select'); return; }
   if (key === 'n') { done(); setSnapping(!snapping); return; }
+  if (caps.shortcut(e)) { done(); return; }
   if (key === 'z' && e.shiftKey) { done(); pps = null; renderTimeline(); return; }
   if (key === ',' || key === '.' || key === '<' || key === '>') { done(); const dir = key === ',' || key === '<' ? -1 : 1; nudge(dir * (e.shiftKey ? 5 : 1) * f); return; }
 });
@@ -4347,6 +4397,7 @@ export const editStep = {
   },
   leave() {
     if (!visible) return;
+    caps.finish();
     pause();
     visible = false;
     clearTimeout(hostRetryTimer);
@@ -4379,6 +4430,9 @@ export const editStep = {
   newEdit() { pause(); forceBrief = true; briefDraft = null; render(); },
   seek: (t) => seek(t),
   select: (s) => select(s),
+  captions: caps,
+  setPps: (v) => setPps(v),
+  undo: () => undo(),
   play: () => play(),
   pause: () => pause(),
 };
