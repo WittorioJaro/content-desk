@@ -105,7 +105,9 @@
     await d.switchTo(id); await d.setStep('edit'); await ready(id); await wait(500);
     const w = $('.ev-stage').getBoundingClientRect();
     is('the video is still 16:9', Math.abs(w.width / w.height - 16 / 9) < 0.02 && !$('.ev-stage video').style.objectPosition, [w.width, w.height, $('.ev-stage video').style.objectPosition]);
-    await d.showHome(true); await wait(1500); await shot(11);
+    $('.rl-all').click();
+    await until('the shorts have upright pictures', () => $$('.ov-card.child img.tall').filter((i) => i.naturalHeight > i.naturalWidth).length === 3);
+    await shot(11);
     out.done = true;
   } catch (e) { out.error = `${e.message || e}`; out.stack = e.stack; await emit({ shot: 99 }, 99); await wait(800); }
   await window.__TAURI__.core.invoke('harness_report', { json: JSON.stringify(out) });

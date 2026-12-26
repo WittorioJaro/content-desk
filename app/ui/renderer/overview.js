@@ -48,7 +48,7 @@ function card(it) {
   open.addEventListener('click', (e) => { if (e.metaKey || e.shiftKey || picked.size) pick(it.id); else host.open(it.id); });
   const line = h('div', 'ov-line');
   line.append(statusLine(st));
-  const more = st.kind === 'working' && st.tip ? st.tip : !s ? '' : st.text !== plainTakes(s.takes) ? plainTakes(s.takes) : '';
+  const more = st.kind === 'working' && st.tip ? st.tip : !s ? '' : s.vertical ? 'Short' : st.text !== plainTakes(s.takes) ? plainTakes(s.takes) : '';
   if (more) line.append(h('span', 'ov-more', more));
   const box = h('button', 'ov-check');
   box.setAttribute('role', 'checkbox');
