@@ -230,6 +230,8 @@ export function createShorts(host) {
     E.shortsBtn.lastChild.textContent = short ? 'Framing' : 'Shorts';
     E.shortsBtn.title = short ? 'Which part of the recording this short shows' : 'Make vertical shorts from this video';
     if (!open()) return;
+    // It opens upward: never past the bar at the top of the window, however long the lists get.
+    E.shortsPop.style.maxHeight = `${Math.max(220, E.shortsBtn.getBoundingClientRect().top - 66)}px`;
     const me = mine();
     const key = short
       ? JSON.stringify(['short', host.projectId, host.edit.reframe, host.locked, clipAt(host.T)?.src])

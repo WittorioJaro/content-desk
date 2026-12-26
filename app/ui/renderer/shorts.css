@@ -1,5 +1,5 @@
 /* Shorts: the popover on a video, and the vertical stage with its framing (shorts-panel.js). */
-.ev-pop.shorts { width: min(384px, 90vw); max-height: 72vh; }
+.ev-pop.shorts { width: min(384px, 90vw); overflow-y: auto; }
 .ev-pop.shorts h4:not(:first-child) { margin-top: 18px; }
 .ev-pop.shorts .ev-row { flex-wrap: wrap; }
 .sh-foot { margin-top: 14px !important; padding-top: 12px; border-top: 1px solid var(--e-line); }

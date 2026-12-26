@@ -54,6 +54,8 @@ Everything goes through **`cdedit`** (on the PATH, project folder = working dire
    - **Captions:** `cdedit captions on|off [--style pop|boxed|punch|build|karaoke|clean]`; a word heard wrong:
      `cdedit captions fix "heard"="Right"` (everywhere); one caption: `cdedit captions set <time> --text "…"`, or
      `hide`, `split`, `merge <time>`. After turning them on, read `cdedit captions list` once for names and terms.
+   - **A vertical short** (the project is in a `Shorts/` folder): `cdedit shorts frame --x 0..1|auto [--clip ID]` moves
+     what the frame shows. No graphics or titles there: they are drawn for the wide frame.
    - **Cut something out:** `cdedit clip remove --from 2:10 --to 2:14` (output times) or `cdedit clip trim <id>`.
      Never `cut apply`: they cut by hand too, and their cuts stay.
    If the A-roll is covered there (a full-screen B-roll or screen recording, or them in a

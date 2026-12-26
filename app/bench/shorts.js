@@ -42,6 +42,7 @@
     press('Make 2 shorts');
     await until('both are made', () => d.videos.shorts(id).length === 2, 20);
     await until('and drawn', () => $$('.sh-row').length === 2);
+    is('the full popover stays below the top bar', pop().getBoundingClientRect().top >= 48, pop().getBoundingClientRect());
     await shot(4);
     sh.toggle(false);
 
@@ -53,7 +54,7 @@
     press('Make short');
     const short = `${id}/shorts/by-hand`;
     await ready(short);
-    is('it opens, vertical, with captions on', ed.state.edit.width === 1080 && ed.state.edit.height === 1920 && ed.state.edit.captions?.on, ed.state.edit.captions);
+    is('it opens, vertical, with captions on', ed.state.edit.width === 1080 && ed.state.edit.height === 1920 && ed.state.edit.captions?.style && ed.state.edit.captions.on !== false, ed.state.edit.captions);
     if (!$('.ev-tl')?.offsetHeight) press('Timeline');
     await wait(900);
     const st = $('.ev-stage'), r = st.getBoundingClientRect();
@@ -92,6 +93,7 @@
     ed.select(null);
 
     // Review, and the export.
+    await until('the caption font is made (once per Mac)', () => [...document.fonts].some((f) => /Rubik/.test(f.family) && f.status === 'loaded'), 30);
     press('Review'); await wait(400); ed.seek(5); await shot(9);
     ed.toggleExport(true); await wait(200); await shot(10);
     const res = await desk.edit.run(short, ['render', '--progress', 'json', '--codec', 'h264'], 'export').catch((e) => ({ ok: false, error: String(e) }));
