@@ -8,7 +8,7 @@ body.step-edit:not(.home), body.step-publish:not(.home) {
 }
 body.step-edit:not(.home) .step-pill, body.step-publish:not(.home) .step-pill { background: #232327; box-shadow: 0 2px 8px rgba(0,0,0,.5), 0 0 0 1px rgba(255,255,255,.1); }
 
-#edit-view, #publish-view {
+#edit-view, #publish-view, #videos-view {
   --e-bg: #0B0B0C; --e-1: #111113; --e-2: #18181B; --e-3: #232327; --e-4: #2E2E33;
   --e-line: rgba(255,255,255,.07); --e-line-2: rgba(255,255,255,.12);
   --e-t1: #F2F1EE; --e-t2: #A3A19C; --e-t3: #64625E;
@@ -21,11 +21,11 @@ body.step-edit:not(.home) .step-pill, body.step-publish:not(.home) .step-pill { 
 body.step-edit #edit-view { display: block; }
 body.step-publish #publish-view { display: grid; }
 body.booting #edit-view, body.booting #publish-view { opacity: 0; }
-:where(#edit-view, #publish-view) button { cursor: default; font: inherit; color: inherit; }
+:where(#edit-view, #publish-view, #videos-view) button { cursor: default; font: inherit; color: inherit; }
 #edit-view > div { display: none; }
 #edit-view > div.on { display: grid; }
-#edit-view .ic, #publish-view .ic, .files-sheet .ic { display: inline-grid; place-items: center; width: 16px; height: 16px; flex: none; }
-#edit-view .ic svg, #publish-view .ic svg, .files-sheet .ic svg { width: 100%; height: 100%; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+#edit-view .ic, #publish-view .ic, #videos-view .ic, .files-sheet .ic { display: inline-grid; place-items: center; width: 16px; height: 16px; flex: none; }
+#edit-view .ic svg, #publish-view .ic svg, #videos-view .ic svg, .files-sheet .ic svg { width: 100%; height: 100%; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 #edit-view .ev-play .ic svg, #edit-view .ic.fill svg { fill: currentColor; stroke: none; }
 
 /* ---------- shared bits ---------- */
@@ -53,7 +53,7 @@ body.booting #edit-view, body.booting #publish-view { opacity: 0; }
 .ev-mpick-btn .mp-chev { width: 13px; height: 13px; color: var(--e-t3); transition: transform .18s cubic-bezier(.22,1,.36,1), color .15s; }
 .ev-mpick.open .ev-mpick-btn .mp-chev, .ev-rpick.open .ev-mpick-btn .mp-chev { transform: rotate(180deg); color: var(--e-t2); }
 .mp-glyph { width: 14px !important; height: 14px !important; }
-#edit-view .mp-glyph:not(.p-none) svg { fill: currentColor; stroke: none; }
+#edit-view .mp-glyph:not(.p-none) svg, #videos-view .mp-glyph:not(.p-none) svg { fill: currentColor; stroke: none; }
 .mp-glyph.p-claude { color: #D97757; }
 .mp-glyph.p-codex { color: #EFEFEF; }
 .mp-glyph.p-antigravity { color: #4285F4; }

@@ -63,6 +63,46 @@ pub fn folder_name(title: &str) -> String {
     if short.is_empty() { "Untitled project".into() } else { short }
 }
 
+/// A project id is a piece's id, or `<piece id>/shorts/<slug>` for a short cut from its video. A short is a whole
+/// project folder of its own, inside the video's: `<project>/Shorts/<slug>/`.
+///
+/// This is the only place ids become folders. A slug is lowercase letters, digits and single dashes, so it can
+/// never name anything outside `Shorts/`.
+pub fn split_id(id: &str) -> Option<(&str, Option<&str>)> {
+    match id.split_once('/') {
+        None => Some((id, None)),
+        Some((piece, rest)) => {
+            let slug = rest.strip_prefix("shorts/")?;
+            (!piece.is_empty() && valid_slug(slug)).then_some((piece, Some(slug)))
+        }
+    }
+}
+
+pub fn valid_slug(s: &str) -> bool {
+    (1..=64).contains(&s.len())
+        && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !s.starts_with('-')
+        && !s.ends_with('-')
+        && !s.contains("--")
+}
+
+const SHORTS: &str = "Shorts";
+
+/// The shorts in a project folder, by slug.
+pub fn shorts(folder: &Path) -> Vec<String> {
+    let mut v: Vec<String> = fs::read_dir(folder.join(SHORTS))
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|n| valid_slug(n))
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
 /// The title a project's folder is named after: the X title, else the YouTube title.
 pub fn project_title(a: &Article) -> String {
     let x = a.title.trim();
@@ -93,9 +133,13 @@ impl Projects {
         self.save()
     }
 
-    /// The project's folder, if it has one that still exists.
+    /// The project's folder, if it has one that still exists. Takes a short's id too (`split_id`).
     pub fn folder(&self, id: &str) -> Option<PathBuf> {
-        let p = PathBuf::from(self.data.folders.get(id)?);
+        let (piece, short) = split_id(id)?;
+        let mut p = PathBuf::from(self.data.folders.get(piece)?);
+        if let Some(slug) = short {
+            p = p.join(SHORTS).join(slug);
+        }
         p.is_dir().then_some(p)
     }
 
@@ -249,6 +293,40 @@ mod tests {
         assert!(moved.is_dir() && !a.exists());
         let again = Projects::load(&tmp);
         assert_eq!(again.folder("a").unwrap(), moved);
+        fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
+    fn ids_of_shorts() {
+        assert_eq!(split_id("AB-12"), Some(("AB-12", None)));
+        assert_eq!(split_id("AB-12/shorts/first-tip"), Some(("AB-12", Some("first-tip"))));
+        let long = format!("A/shorts/{}", "x".repeat(65));
+        for bad in [
+            "A/", "A/shorts", "A/shorts/", "/shorts/x", "A/other/x", "A/shorts/..", "A/shorts/.", "A/shorts/a.b", "A/shorts/a/b",
+            "A/shorts/../../x", "A/shorts/a\\b", "A/shorts/Up", "A/shorts/-a", "A/shorts/a-", "A/shorts/a--b", "A/shorts/a b", "A/shorts/é", &long,
+        ] {
+            assert_eq!(split_id(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_short_lives_in_its_videos_folder() {
+        let tmp = std::env::temp_dir().join(format!("cd-shorts-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let mut p = Projects::load(&tmp);
+        p.set_root(Some(tmp.join("Projects"))).unwrap();
+        assert_eq!(p.folder("a/shorts/tip"), None);
+        let a = p.ensure("a", "My video").unwrap();
+        assert_eq!(p.folder("a/shorts/tip"), None, "looking never makes one");
+        assert!(!a.join("Shorts").exists());
+        for n in ["tip", "another-one", "Not A Slug", ".hidden"] {
+            fs::create_dir_all(a.join("Shorts").join(n)).unwrap();
+        }
+        fs::write(a.join("Shorts/file"), "").unwrap();
+        assert_eq!(p.folder("a/shorts/tip").unwrap(), a.join("Shorts/tip"));
+        assert_eq!(p.folder("a/shorts/../.."), None);
+        assert_eq!(shorts(&a), ["another-one", "tip"]);
         fs::remove_dir_all(&tmp).unwrap();
     }
 

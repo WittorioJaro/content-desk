@@ -1,0 +1,154 @@
+/* The areas of the app: the nav in the header, the list of videos down the side (rail.js) and all of Edit's
+   videos (overview.js). */
+
+/* ---------- header ---------- */
+.steps { grid-template-columns: none; display: flex; }
+.step { padding: 0 13px; }
+.step-pill { left: 0; width: var(--w, 0); transform: translateX(var(--x, 0)); transition: none; }
+@media (max-width: 1240px) { body.step-write:not(.home) .steps { position: relative; left: auto; transform: none; } body:not(.home).step-edit .step { padding: 0 9px; } body.step-edit #project-name { display: none; } }
+
+/* Brand is a page of its own: the desk's tools and lists aren't about it. */
+body.step-brand :is(.chrome.bottom, #goal-line, #mode-switch, #btn-copy, #btn-covers, #btn-sparks, #blk-handle, #project-folder) { display: none !important; }
+body.step-brand .chrome { opacity: 1 !important; filter: none !important; transform: none !important; pointer-events: auto !important; }
+body.step-brand #scroller, body.step-publish #scroller { visibility: hidden; pointer-events: none; }
+:where(#brand-view) { position: fixed; inset: 52px 0 0 0; overflow: auto; z-index: 2; background: var(--paper); color: var(--ink); }
+:where(body.home) #brand-view { display: none; }
+
+/* ---------- the list of videos ---------- */
+body { --rail-w: 0px; }
+body.has-rail { --rail-w: 48px; }
+body.has-rail.rail-open { --rail-w: 208px; }
+#rail { display: none; position: fixed; left: 0; top: 52px; bottom: 0; width: var(--rail-w); z-index: 4; flex-direction: column;
+  background: var(--paper); border-right: 1px solid var(--line); overflow: hidden; }
+body.has-rail:not(.home) #rail { display: flex; }
+body.has-rail:not(.home) :is(#record-view, #edit-view, #publish-view, #videos-view, #scroller) { left: var(--rail-w); }
+body.has-rail:not(.home) .chrome.bottom { left: var(--rail-w); }
+body.booting #rail { opacity: 0; }
+body.writing #rail { opacity: 0; pointer-events: none; }
+#rail { transition: opacity .3s; }
+#rail button { cursor: default; font: inherit; color: inherit; text-align: left; }
+#rail .ic { display: inline-grid; place-items: center; width: 15px; height: 15px; flex: none; }
+.rl-head { display: flex; align-items: center; gap: 2px; height: 38px; padding: 0 9px; flex: none; }
+.rl-head b { flex: 1; font: 600 12px var(--sans); color: var(--ink-3); padding-left: 3px; }
+.rl-head button { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 8px; color: var(--ink-3); }
+.rl-head button:hover { background: var(--line); color: var(--ink); }
+.rl-fold .ic { transform: rotate(90deg); }
+body:not(.rail-open) .rl-fold .ic { transform: rotate(-90deg); }
+body:not(.rail-open) .rl-head { flex-direction: column; height: auto; padding: 5px 0 4px; }
+.rl-name { margin: 2px 8px 8px; height: 32px; padding: 0 9px; border-radius: 8px; border: 1px solid var(--line-2); background: var(--paper-2); color: var(--ink); font: 13px var(--sans); outline: 0; flex: none; }
+.rl-name:focus { border-color: var(--ink-3); }
+.rl-all { display: flex; align-items: center; gap: 9px; height: 34px; margin: 0 8px 6px; padding: 0 9px; border-radius: 9px; color: var(--ink-2) !important; font: 500 13px var(--sans) !important; flex: none; }
+.rl-all:hover { background: var(--line); }
+.rl-all.on { background: var(--line-2); color: var(--ink) !important; }
+body:not(.rail-open) .rl-all { justify-content: center; padding: 0; margin: 0 8px 6px; height: 32px; }
+.rl-list { list-style: none; margin: 0; padding: 0 8px 16px; overflow-y: auto; overflow-x: hidden; flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 2px; }
+.rl-list::-webkit-scrollbar { width: 0; }
+.rl-list li { flex: none; border-radius: 9px; }
+.rl-list li.on { background: var(--line-2); }
+.rl-item { position: relative; display: grid; gap: 3px; width: 100%; padding: 8px 9px; border-radius: 9px; min-width: 0; }
+.rl-list li:not(.on) .rl-item:hover { background: var(--line); }
+.rl-title { font: 500 13px/1.3 var(--sans); color: var(--ink-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rl-list li.on .rl-title { color: var(--ink); }
+.rl-list li.on .vd-status { color: var(--ink-2); }
+.rl-list li.child { margin-left: 14px; }
+.rl-next { display: flex; align-items: center; gap: 7px; flex-direction: row-reverse; justify-content: flex-end; width: 100%; padding: 6px 9px 8px; border-radius: 9px; font: 500 12px var(--sans) !important; color: var(--ink-2) !important; }
+.rl-next:hover { color: var(--ink) !important; background: var(--line); }
+.rl-next .ic { width: 13px !important; height: 13px !important; }
+.rl-empty { margin: 4px 17px; font: 12.5px/1.5 var(--sans); color: var(--ink-3); }
+body:not(.rail-open) .rl-item { place-items: center; height: 32px; padding: 0; }
+body:not(.rail-open) .rl-list li.child { margin-left: 0; }
+.rl-short { font: 600 11px var(--sans); letter-spacing: .02em; color: var(--ink-3); }
+.rl-list li.on .rl-short { color: var(--ink); }
+.rl-item > .vd-dot { position: absolute; right: 3px; top: 3px; }
+body:not(.rail-open) .rl-next { justify-content: center; padding: 6px 0; }
+
+/* A status: a dot and a few words, the same everywhere. */
+.vd-status { display: flex; align-items: center; gap: 6px; min-width: 0; font: 11.5px/1.3 var(--sans); color: var(--ink-3); font-variant-numeric: tabular-nums; }
+.vd-status > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vd-status > span:empty { display: none; }
+.vd-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; flex: none; display: none; }
+.vd-status:is(.working, .waiting, .attention, .ready, .done) .vd-dot, .vd-dot:is(.working, .waiting, .attention, .ready, .done) { display: block; }
+.vd-status.working .vd-dot, .vd-dot.working { background: #FF7A3D; }
+.vd-status.waiting .vd-dot, .vd-dot.waiting { background: transparent; box-shadow: inset 0 0 0 1.5px var(--ink-3); }
+.vd-status.attention .vd-dot, .vd-dot.attention { background: #FF4D45; }
+.vd-status.ready .vd-dot, .vd-dot.ready { background: #FFB547; }
+.vd-status.done .vd-dot, .vd-dot.done { background: #3DD68C; }
+.vd-status.working, .vd-status.attention { color: var(--ink-2); }
+.vd-bar { display: block; height: 2px; border-radius: 1px; background: var(--line-2); overflow: hidden; }
+.vd-bar i { display: block; height: 100%; background: #FF7A3D; transition: width .4s; }
+.rl-item > .vd-bar { margin-top: 3px; }
+body:not(.rail-open) .rl-item > .vd-bar { position: absolute; left: 6px; right: 6px; bottom: 2px; margin: 0; }
+
+/* ---------- Edit: all videos ---------- */
+#videos-view { display: none; overflow: auto; }
+body.step-edit.all-videos:not(.home) #videos-view { display: block; }
+body.step-edit.all-videos #edit-view, body.step-edit.all-videos .ev-modes, body.step-edit.all-videos #motion-gallery, body.step-edit.all-videos #project-folder { display: none !important; }
+.ov-page { max-width: 1240px; margin: 0 auto; padding: 30px 32px 110px; }
+.ov-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 20px; margin-bottom: 24px; }
+.ov-head h2 { font: 600 28px/1.2 var(--sans); letter-spacing: -.02em; margin: 0; }
+.ov-head p { margin: 6px 0 0; font-size: 13.5px; color: var(--e-t2); }
+.ov-limit { display: flex; align-items: center; gap: 4px; font-size: 12.5px; color: var(--e-t2); white-space: nowrap; }
+.ov-limit > span { margin-right: 6px; }
+.ov-limit b { min-width: 18px; text-align: center; font-weight: 600; color: var(--e-t1); font-variant-numeric: tabular-nums; }
+.ov-limit button { display: grid; place-items: center; width: 26px; height: 26px; border-radius: 8px; background: var(--e-2); color: var(--e-t1); }
+.ov-limit button:hover { background: var(--e-3); }
+.ov-limit button:disabled { opacity: .35; }
+.ov-grid { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(232px, 1fr)); gap: 26px 20px; }
+.ov-card { position: relative; min-width: 0; }
+.ov-open { display: block; width: 100%; text-align: left; }
+.ov-pic { position: relative; aspect-ratio: 16 / 9; border-radius: 12px; overflow: hidden; background: var(--e-2); display: grid; place-items: center; box-shadow: 0 0 0 1px var(--e-line); }
+.ov-pic img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.ov-pic > .ic { width: 26px; height: 26px; color: var(--e-t3); }
+.ov-open:hover .ov-pic { box-shadow: 0 0 0 1px rgba(255,255,255,.25); }
+.ov-card.on .ov-pic { box-shadow: 0 0 0 2px var(--e-ember); }
+.ov-time { position: absolute; right: 8px; bottom: 8px; padding: 2px 6px; border-radius: 6px; background: rgba(0,0,0,.72); color: #fff; font: 500 11px var(--sans); font-variant-numeric: tabular-nums; }
+.ov-pic > .vd-bar { position: absolute; left: 0; right: 0; bottom: 0; height: 3px; border-radius: 0; background: rgba(0,0,0,.5); }
+.ov-pic:has(> .vd-bar) .ov-time { bottom: 10px; }
+.ov-open > b { display: block; margin: 11px 0 5px; font: 500 14px/1.35 var(--sans); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ov-line { display: flex; align-items: center; gap: 10px; min-width: 0; --ink-2: var(--e-t1); --ink-3: var(--e-t2); }
+.ov-line .vd-status { font-size: 12.5px; flex: none; }
+.ov-more { font-size: 12.5px; color: var(--e-t3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.ov-why { margin: 5px 0 0; font-size: 12px; line-height: 1.45; color: var(--e-t2); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.ov-check { position: absolute; left: 9px; top: 9px; width: 24px; height: 24px; border-radius: 8px; display: grid; place-items: center; background: rgba(0,0,0,.55); box-shadow: inset 0 0 0 1.5px rgba(255,255,255,.55); opacity: 0; }
+.ov-check .ic { opacity: 0; }
+.ov-card:hover .ov-check, .ov-check:focus-visible, .ov-grid:has(.ov-card.on) .ov-check { opacity: 1; }
+.ov-card.on .ov-check { background: var(--e-ember); box-shadow: none; color: #1a0d06; }
+.ov-card.on .ov-check .ic { opacity: 1; }
+.ov-card.child .ov-pic { margin-left: 22px; }
+.ov-card.child :is(.ov-open > b, .ov-line, .ov-why) { margin-left: 22px; }
+.ov-card.child .ov-check { left: 31px; }
+.ov-bar { position: fixed; left: calc(50% + var(--rail-w) / 2); bottom: 24px; transform: translateX(-50%); display: flex; align-items: center; gap: 7px; padding: 8px 8px 8px 16px; border-radius: 14px; background: var(--e-3); box-shadow: 0 0 0 1px var(--e-line-2), 0 18px 50px -12px rgba(0,0,0,.8); white-space: nowrap; }
+.ov-bar b { font-size: 13px; font-weight: 600; margin-right: 9px; }
+.ov-brief { margin: 0 0 30px; padding: 20px; border-radius: 16px; background: var(--e-1); box-shadow: 0 0 0 1px var(--e-line-2); }
+.ov-brief h3 { margin: 0 0 14px; font: 600 17px var(--sans); }
+.ov-brief .ev-warn { margin: 12px 0 0; font-size: 12.5px; }
+.ov-brief .ev-row { margin-top: 14px; }
+.ov-gap { flex: 1; }
+.ov-none { padding: 60px 0; text-align: center; color: var(--e-t2); font-size: 14px; }
+.ov-none p { margin: 0 0 16px; }
+.ev-queue { display: inline-flex; gap: 6px; margin-left: auto; }
+
+.pb-add { min-height: 108px; }
+
+/* ---------- Record: moving a take to another video ---------- */
+.rv-move { position: relative; }
+.rv-move select { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; font-size: 13px; }
+.rv-for { margin: 2px 0 0; font: 12.5px/1.4 var(--sans); color: var(--rv-t2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* ---------- Edit, with the list beside it ---------- */
+/* The bar under the picture never pushes the picture under the side panel: its less important parts go first. */
+.ev-main { grid-template-columns: minmax(0, 1fr); container: ev-main / inline-size; }
+.ev-transport { min-width: 0; }
+.ev-tr-l, .ev-tr-r { flex: none; }
+@container ev-main (max-width: 1000px) {
+  .ev-notebar { margin: 0 8px; gap: 6px; }
+  .ev-remote-pill { width: 28px; padding: 0; justify-content: center; }
+  .ev-remote-pill > span { display: none; }
+  .ev-stash .ev-mpick-btn .mp-name, .ev-stash .ev-mpick-btn .mp-chev { display: none; }
+}
+@container ev-main (max-width: 760px) {
+  .ev-tc.dur, .ev-stash .ev-pickers { display: none; }
+  .ev-notebar { margin: 0 6px; }
+}
+body.has-rail #page-cover { width: min(880px, 100vw - var(--rail-w) - 64px); }
+body.has-rail.mode-youtube #page-cover { width: min(680px, 100vw - var(--rail-w) - 64px); }

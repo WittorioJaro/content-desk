@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { EDITOR_ROOT, dataRoot } from './config.mjs';
 import { FFMPEG, must, run, round3, hashKey, which } from './util.mjs';
+import { makeWhole } from './shared-state.mjs';
 
 const SRC = path.join(EDITOR_ROOT, 'native', 'faces.swift');
 
@@ -14,7 +15,7 @@ async function detector() {
   if (fs.existsSync(bin)) return bin;
   if (!which('swiftc')) return null;
   fs.mkdirSync(path.dirname(bin), { recursive: true });
-  const r = await run('swiftc', ['-O', SRC, '-o', bin]);
+  const r = await makeWhole(bin, (tmp) => run('swiftc', ['-O', SRC, '-o', tmp]));
   return r.code === 0 && fs.existsSync(bin) ? bin : null;
 }
 

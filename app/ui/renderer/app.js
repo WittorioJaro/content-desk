@@ -9,6 +9,11 @@ import { publishStep } from './publish.js';
 import { brandPage } from './brand.js';
 import { showProjectFolder } from './files.js';
 import { rebuild, invalidate, onSettle } from './stable.js';
+import { areas, articleOf, shortOf } from './areas.js';
+import { videos } from './videos.js';
+import { listFor, shortTitle } from './lists.js';
+import { rail } from './rail.js';
+import { overview } from './overview.js';
 
 const $ = (s) => document.querySelector(s);
 const desk = window.desk;
@@ -296,7 +301,8 @@ function restoreWriting() {
 function switchTo(id, { focus = true, mode = null, instant = true } = {}) {
   pendingSwitch = id;
   const leaving = article();
-  if (leaving && createdHere.has(leaving.id) && isEmptyPiece(leaving) && leaving.id !== id) {
+  // (Not one you're recording or editing: it's only its text that's empty.)
+  if (leaving && createdHere.has(leaving.id) && isEmptyPiece(leaving) && leaving.id !== id && !areas.uses(leaving.id) && !videos.get(leaving.id)) {
     op('deleteArticle', leaving.id);
   }
   savedFocus = null;
@@ -317,9 +323,6 @@ function switchTo(id, { focus = true, mode = null, instant = true } = {}) {
     }
     fillEditor();
     renderProjectName();
-    if (step === 'record' && !home) record.enter(id);
-    if (step === 'edit' && !home) editStep.enter(id);
-    if (step === 'publish' && !home) publishStep.enter(id);
     el.scroller.scrollTop = 0;
     el.page.classList.remove('leaving');
     if (!instant) {
@@ -335,13 +338,97 @@ function switchTo(id, { focus = true, mode = null, instant = true } = {}) {
   if (instant) land(); else setTimeout(land, 180);
 }
 
+// ---------- The video of each area ----------
+const currentOf = (area = step) => (area === 'write' ? currentId : areas.get(area));
+/** Opens a video in one area (null in Edit: all of them). The other areas stay on theirs. */
+async function openIn(area, id, opts = {}) {
+  if (area === 'record' && record.recording && id !== areas.get('record')) { toast('Stop recording first. This take belongs to the video you’re on.', 'error'); return; }
+  if (area !== 'write') areas.set(area, id);
+  if (home) showHome(false, { step: area });
+  else if (step !== area) await setStep(area);
+  else await enterArea();
+  if (area === 'write' && id && id !== currentId) switchTo(id, { focus: false, ...opts });
+  drawLists();
+}
+/** Shows the current area's video. */
+async function enterArea() {
+  const at = step;
+  renderProjectName();
+  if (home || at === 'write' || at === 'brand') return;
+  if (!snap.writable && at === 'record') { toast('Editing is off, so recording is too.', 'error'); return; }
+  areas.prune((id) => !!article(id));
+  let id = areas.get(at);
+  // The first time: Record takes the piece you're writing, Publish the first video that's ready for it.
+  if (!id && at === 'record') id = currentId || await ensureArticle();
+  if (!id && at === 'publish') id = railItems('publish')[0]?.id || null;
+  if (home || step !== at) return;
+  areas.set(at, id);
+  renderProjectName();
+  el.body.classList.toggle('all-videos', at === 'edit' && !id);
+  if (at === 'record') { if (id) await record.enter(id); }
+  else if (at === 'publish') { if (id) await publishStep.enter(id); else publishStep.none(); }
+  else if (id) { overview.leave(); await editStep.enter(id); }
+  else { editStep.leave(); overview.enter(); }
+}
+/** Pieces and videos in play in an area, for its list. */
+function railItems(area, current = currentOf(area)) {
+  return listFor(area, {
+    articles: snap.state.articles, current, status: (id) => videos.get(id), live: videos.info.supported,
+    title: projectTitle, words: scriptWords, settled: (a) => isSettled(a, 'all'), posted: (a) => isPosted(a, 'youtube'),
+  });
+}
+/** Carrying on with the same video: what comes after an area, once there's something to carry on with. */
+function nextFor(area, id) {
+  const s = videos.get(id);
+  if (area === 'write') return { area: 'record', label: 'Record this' };
+  if (area === 'record') return s?.takes ? { area: 'edit', label: 'Edit this' } : null;
+  if (area === 'edit') return s?.timeline ? { area: 'publish', label: 'Publish this' } : null;
+  return null;
+}
+async function newVideo(title) {
+  if (!snap.writable) return;
+  const area = step;
+  const id = await op('newArticle');
+  if (!id) return;
+  await op('setTitle', id, title);
+  await openIn(area, id);
+}
+function drawLists() {
+  if (!snap) return;
+  rail.show(home || step === 'brand' ? null : step);
+  rail.draw();
+  overview.draw();
+}
+rail.setup({
+  items: railItems, current: currentOf, next: nextFor,
+  pick: (id) => { if (id !== currentOf()) openIn(step, id, { focus: true }); },
+  carry: (area, id) => openIn(area, id),
+  add: (title) => (step === 'write' ? newPiece() : newVideo(title)),
+});
+overview.setup({ toast, items: () => railItems('edit', null), open: (id) => openIn('edit', id), title: (id) => titleOf(id), record: () => setStep('record') });
+editStep.setup({ toast, title: (id) => titleOf(id), go: (area, id) => openIn(area, id) });
+record.setup({ toast, others: () => railItems('record').filter((v) => v.id !== areas.get('record')), title: (id) => titleOf(id), moved: () => videos.refresh() });
+videos.onChange(() => drawLists());
+addEventListener('keydown', (e) => {
+  if (e.key !== 'Tab' || !e.ctrlKey || e.metaKey || e.altKey || home || anyOpen()) return;
+  e.preventDefault();
+  stepVideo(e.shiftKey ? -1 : 1);
+});
+// The menu has the same shortcut, for when the page doesn't get the key. Once per press, whoever hears it.
+let steppedAt = 0;
+function stepVideo(dir) {
+  if (home || performance.now() - steppedAt < 60) return;
+  steppedAt = performance.now();
+  rail.step(dir);
+}
+
 async function newPiece() {
   closeAll();
   const a = article();
-  if (a && isEmptyPiece(a)) { if (home) showHome(false, { step: 'write' }); el.title.focus({ preventScroll: true }); return; }
+  if (a && isEmptyPiece(a) && !areas.uses(a.id) && !videos.get(a.id)) { if (home || step !== 'write') showHome(false, { step: 'write' }); el.title.focus({ preventScroll: true }); return; }
   if (!snap.writable) return;
   const id = await op('newArticle');
-  if (id) { createdHere.add(id); switchTo(id); showHome(false, { step: 'write' }); }
+  if (id) { createdHere.add(id); showHome(false, { step: 'write' }); switchTo(id); }
 }
 
 // ---------- Momentum (goal line, chip, celebration) ----------
@@ -631,9 +718,9 @@ function libRow(a, i, prev, settled) {
     }
     closeAll();
     const want = lib.kind === 'all' ? null : mode;
-    if (a.id !== currentId) switchTo(a.id, { mode: want, focus: step === 'write', instant: true });
-    else if (want && want !== currentMode) setMode(want);
-    showHome(false);
+    if (step === 'brand') step = 'write';
+    if (step === 'write' && a.id === currentId && want && want !== currentMode) setMode(want);
+    openIn(step, a.id, { mode: want, focus: true });
   });
   return li;
 }
@@ -674,6 +761,7 @@ $('#sel-delete').addEventListener('click', async () => {
   const ids = [...selection];
   for (const id of ids) await op('deleteArticle', id);
   if (ids.includes(currentId)) { currentId = null; fillEditor(); }
+  areas.prune((id) => !!article(id));
   toast(`Deleted ${plural(ids.length, 'project')}. Their folders on this Mac are kept.`);
   setSelecting(false);
   renderArticles();
@@ -862,7 +950,7 @@ function backlogRow(i, li) {
     if (!id) return;
     createdHere.add(id); // left empty, it's cleaned up and the spark returns to the backlog
     closeAll();
-    switchTo(id);
+    openIn('write', id, { focus: true });
   });
   const drop = h('button', 'ghost small', 'Pass');
   drop.title = 'Not going to write this one';
@@ -891,7 +979,7 @@ function logRow(i, s) {
     if (piece) {
       const open = h('button', 'sp-piece', piece.title.trim() || 'Untitled piece');
       open.title = 'Open the piece';
-      open.addEventListener('click', () => { closeAll(); switchTo(piece.id, { focus: false }); });
+      open.addEventListener('click', () => { closeAll(); openIn('write', piece.id); });
       row.append(open);
     }
     row.append(inlineField('Post link, once it’s live', s.publishedLink, (v) => op('setSparkField', i.id, 'publishedLink', v)));
@@ -1349,9 +1437,9 @@ $('#cover-notice').addEventListener('click', () => {
   const id = n.dataset.id;
   const mode = n.dataset.mode === 'youtube' ? 'youtube' : 'x';
   hideCoverNotice();
-  if (id && id !== currentId) switchTo(id, { focus: false, mode });
-  else if (mode !== currentMode) setMode(mode);
-  setTimeout(() => openOverlay('covers'), id && id !== currentId ? 220 : 0);
+  if (id && (id !== currentId || step !== 'write' || home)) openIn('write', id, { mode });
+  if (mode !== currentMode) setMode(mode);
+  openOverlay('covers');
 });
 
 desk.onCovers(({ covers, id, status, mode = 'x' }) => {
@@ -1449,7 +1537,7 @@ async function togglePosted(id = currentId, mode = currentMode) {
   }
   renderArticles();
 }
-publishStep.setup({ toast, posted: (id) => isPosted(article(id), 'youtube'), togglePosted: (id) => togglePosted(id, 'youtube'), title: (id) => { const a = article(id); return a?.youtube?.title?.trim() || a?.title?.trim() || ''; } });
+publishStep.setup({ toast, go: (area, id) => openIn(area, id), posted: (id) => isPosted(article(id), 'youtube'), togglePosted: (id) => togglePosted(id, 'youtube'), title: (id) => { const a = article(id); return shortOf(id) ? shortTitle(shortOf(id)) : a?.youtube?.title?.trim() || a?.title?.trim() || ''; } });
 
 // ---------- Sync ----------
 function renderSync(s) {
@@ -1610,20 +1698,39 @@ $('#re-copy')?.addEventListener('click', async () => {
   toast('Pairing link copied');
 });
 
-// ---------- Steps: 1 Write · 2 Record · 3 Edit · 4 Publish ----------
-// Every piece is a project that moves through four steps. Write is the desk (article, script, covers);
-// Record is the camera and mic (record.js); Edit & export is the editing agent and a small editor (edit.js);
-// Publish is what goes with the video on YouTube, and its archive (publish.js).
-const STEPS = ['write', 'record', 'edit', 'publish'];
+// ---------- Areas: Write, Record, Edit, Publish, and Brand ----------
+// Write is the desk (article, script, covers); Record is the camera and mic (record.js); Edit & export is the
+// editing agent and a small editor (edit.js), and all your videos at a glance (overview.js); Publish is what goes
+// with the video on YouTube, and its archive (publish.js). Each has its own list of videos (rail.js) and its own
+// current one. Brand is about all of them, so it has neither (brand.js).
+const STEPS = ['write', 'record', 'edit', 'publish', 'brand'];
 let step = STEPS.includes(store.get('step', 'write')) ? store.get('step', 'write') : 'write';
 function projectTitle(a = article()) {
   if (!a) return '';
   return a.title.trim() || a.youtube?.title?.trim() || 'Untitled project';
 }
-function renderProjectName() {
-  $('#project-name').textContent = step === 'write' ? '' : projectTitle();
+function titleOf(id) {
+  const name = projectTitle(article(articleOf(id)));
+  return shortOf(id) ? `${shortTitle(shortOf(id))} (short of ${name})` : name;
 }
+function renderProjectName() {
+  const id = step === 'write' || step === 'brand' ? null : currentOf();
+  $('#project-name').textContent = id ? titleOf(id) : '';
+}
+/** The nav shows where you are; the pill moves under it (the words are of different widths). */
+function markStep() {
+  const at = home ? 'home' : step;
+  for (const b of document.querySelectorAll('#steps .step')) {
+    const on = b.dataset.step === at;
+    b.classList.toggle('active', on);
+    if (on) { b.setAttribute('aria-current', 'page'); $('#steps').style.setProperty('--x', `${b.offsetLeft}px`); $('#steps').style.setProperty('--w', `${b.offsetWidth}px`); }
+    else b.removeAttribute('aria-current');
+  }
+}
+addEventListener('resize', markStep);
+document.fonts?.ready.then(() => markStep());
 async function setStep(next, { initial = false } = {}) {
+  if (next === 'home') { if (!home) showHome(true); return; }
   if (!STEPS.includes(next)) return;
   if (home && !initial) { showHome(false, { step: next }); return; }
   if (next === step && !initial) return;
@@ -1634,42 +1741,26 @@ async function setStep(next, { initial = false } = {}) {
   el.body.classList.remove('writing');
   if (prev === 'write' && step !== 'write') rememberWriting();
   for (const k of STEPS) el.body.classList.toggle(`step-${k}`, k === step);
-  document.querySelectorAll('#steps .step').forEach((b, i) => {
-    b.classList.toggle('active', b.dataset.step === step);
-    b.setAttribute('aria-selected', String(b.dataset.step === step));
-    if (b.dataset.step === step) $('#steps').style.setProperty('--i', i);
-  });
+  markStep();
   renderProjectName();
   if (prev === 'record' && step !== 'record') record.leave();
-  if (prev === 'edit' && step !== 'edit') editStep.leave();
+  if (prev === 'edit' && step !== 'edit') { editStep.leave(); overview.leave(); }
   if (prev === 'publish' && step !== 'publish') publishStep.leave();
-  if (step === 'record' && !home) {
-    if (!snap.writable) { toast('Editing is off, so recording is too.', 'error'); return; }
-    if (pendingSwitch) return; // switchTo opens the project in the recorder once it lands
-    const id = await ensureArticle();
-    if (step === 'record' && !home && id) record.enter(id);
-  }
-  if (step === 'edit' && !home) {
-    if (pendingSwitch) return;
-    const id = await ensureArticle();
-    if (step === 'edit' && !home && id) editStep.enter(id);
-  }
-  if (step === 'publish' && !home) {
-    if (pendingSwitch) return;
-    const id = await ensureArticle();
-    if (step === 'publish' && !home && id) publishStep.enter(id);
-  }
+  if (prev === 'brand' && step !== 'brand') brandPage.leave();
+  if (step === 'brand' && !home) brandPage.enter();
+  drawLists();
+  await enterArea();
   if (step === 'write' && !home && !initial) restoreWriting();
 }
-document.querySelectorAll('#steps .step').forEach((b) => b.addEventListener('click', () => setStep(b.dataset.step)));
+document.querySelectorAll('#steps .step').forEach((b) => b.addEventListener('click', () => (b.dataset.step === 'home' ? openDrawer('articles') : setStep(b.dataset.step))));
 $('#project-folder').addEventListener('click', async () => {
-  const id = await ensureArticle();
+  const id = currentOf() || await ensureArticle();
   showProjectFolder(id);
 });
 $('#motion-gallery').addEventListener('click', () => editStep.openGallery());
-$('#project-name').addEventListener('click', () => showProjectFolder(currentId));
+$('#project-name').addEventListener('click', () => showProjectFolder(currentOf()));
 record.onChange(() => $('#steps').classList.toggle('recording', record.recording));
-desk.onProject(({ id, folder }) => { if (id === currentId) record.setFolder(folder); });
+desk.onProject(({ id, folder }) => { if (id === areas.get('record')) record.setFolder(folder); });
 
 // ---------- Projects: the home page (and the page Content Desk opens on) ----------
 let home = true;
@@ -1680,7 +1771,7 @@ function renderHomeHead() {
     : `${plural(open, 'project')} in progress${all.length > open ? ` · ${all.length - open} posted` : ''}`;
 }
 function showHome(on, { step: want } = {}) {
-  if (on && !home) { record.leave(); editStep.leave(); publishStep.leave(); }
+  if (on && !home) { record.leave(); editStep.leave(); overview.leave(); publishStep.leave(); brandPage.leave(); }
   if (!on && selecting) setSelecting(false);
   if (on && !home && step === 'write') rememberWriting();
   home = on;
@@ -1688,11 +1779,12 @@ function showHome(on, { step: want } = {}) {
   closeOverlays();
   el.drawerP.classList.remove('open');
   el.body.classList.remove('drawer-open', 'writing');
-  $('#btn-articles').classList.toggle('on', on);
+  markStep();
   if (on) {
     if (document.activeElement && document.activeElement !== el.filter) document.activeElement.blur();
     resetList();
     renderArticles();
+    drawLists();
     return;
   }
   const before = step;
@@ -1704,7 +1796,7 @@ brandPage.setup({ toast });
 
 // ---------- Drawers & overlays ----------
 function openDrawer(which) {
-  if (which === 'articles') { showHome(!home || !article()); return; }
+  if (which === 'articles') { showHome(true); return; }
   const d = which === 'articles' ? el.drawerA : el.drawerP;
   const other = which === 'articles' ? el.drawerP : el.drawerA;
   closeOverlays();
@@ -1759,9 +1851,7 @@ document.querySelectorAll('.overlay').forEach((o) => o.addEventListener('mousedo
 document.querySelectorAll('[data-close]').forEach((b) => b.addEventListener('click', closeOverlays));
 document.querySelectorAll('[data-reveal]').forEach((b) => b.addEventListener('click', () => desk.reveal(b.dataset.reveal)));
 $('#scrim').addEventListener('click', closeDrawers);
-$('#btn-articles').addEventListener('click', () => openDrawer('articles'));
 $('#btn-sparks').addEventListener('click', () => openDrawer('sparks'));
-$('#btn-new').addEventListener('click', newPiece);
 $('#btn-covers').addEventListener('click', () => openOverlay('covers'));
 $('#btn-sync').addEventListener('click', () => openOverlay('sync'));
 $('#momentum-chip').addEventListener('click', () => openOverlay('momentum'));
@@ -1773,7 +1863,7 @@ addEventListener('keydown', (e) => {
     if ($('#lightbox').classList.contains('open')) $('#lightbox').classList.remove('open');
     else if (anyOpen()) closeAll();
     else if (selecting) setSelecting(false);
-    else if (home && article()) showHome(false);
+    else if (home && article() && !el.filter.value) showHome(false);
     else el.body.classList.remove('writing');
   }
 });
@@ -1920,9 +2010,10 @@ desk.onCommand((c) => {
      'insert-hr': () => blockCommand('hr'), 'insert-image': () => blockCommand('img'),
      focus: () => { closeAll(); el.body.classList.toggle('writing'); el.text.focus(); },
      'step-write': () => setStep('write'), 'step-record': () => setStep('record'), 'step-edit': () => setStep('edit'), 'step-publish': () => setStep('publish'),
+     'step-brand': () => setStep('brand'), 'next-video': () => stepVideo(1), 'previous-video': () => stepVideo(-1),
      'record-toggle': () => (step === 'record' && !home ? record.toggle() : setStep('record')),
      'mark-mistake': () => { if (step === 'record' && !home) record.markMistake(); },
-     'show-project': async () => { const id = await ensureArticle(); showProjectFolder(id); } }[c] || (() => {}))();
+     'show-project': async () => { const id = (step !== 'brand' && !home && currentOf()) || await ensureArticle(); showProjectFolder(id); } }[c] || (() => {}))();
 });
 
 // ---------- State from main (sync, inbox) ----------
@@ -1932,6 +2023,7 @@ function afterChange() {
   renderArticles();
   renderSparks();
   renderPageSpark();
+  drawLists();
 }
 
 let refreshTimer = null;
@@ -1961,6 +2053,10 @@ function refreshEditorWhenIdle() {
 
 desk.onState((s) => {
   snap = s;
+  // Deleted on another Mac while it's open here.
+  const open = step !== 'write' && step !== 'brand' && currentOf();
+  areas.prune((id) => !!article(id));
+  if (open && !currentOf() && !home) enterArea();
   if (s.covers) coversState = s.covers;
   afterChange();
   if (Date.now() > heroHoldUntil) renderHero();
@@ -1969,8 +2065,10 @@ desk.onState((s) => {
 desk.onFocus(({ id, mode } = {}) => {
   if (!id || !article(id)) return;
   closeAll();
-  if (id !== currentId) switchTo(id, { focus: false, mode: mode || null });
-  else if (mode && mode !== currentMode) setMode(mode);
+  // Asked for from outside (an agent, a script). Never takes you away from a recording.
+  if (record.recording) { if (id !== currentId) switchTo(id, { focus: false, mode: mode || null }); }
+  else openIn('write', id, { mode: mode || null });
+  if (mode && mode !== currentMode) setMode(mode);
 });
 desk.onSync((s) => renderSync(s));
 desk.remoteEdit.onStatus((st) => renderRemoteEdit(st));
@@ -2015,6 +2113,8 @@ async function boot() {
   $('#btn-covers').classList.toggle('drawing', !!coversState.running);
   renderHero();
   for (const k of STEPS) el.body.classList.toggle(`step-${k}`, k === step);
+  areas.prune((id) => !!article(id));
+  videos.setup(() => [...snap.state.articles.filter((a) => !isSettled(a, 'all')).map((a) => a.id), ...['record', 'edit', 'publish'].map((k) => areas.get(k)).filter(Boolean)]);
   showHome(true);
   requestAnimationFrame(() => {
     el.body.classList.remove('booting');
@@ -2027,4 +2127,6 @@ async function boot() {
 boot();
 
 // Exposed for the end-to-end test.
-window.__desk = { record, editStep, publishStep, brandPage, setStep, showHome, get home() { return home; }, get step() { return step; }, editor, copyArticle, copyCover, copyTitle, togglePosted, blockCommand, loadImage, get lib() { return lib; }, get dragReady() { return lastDragFile; }, celebrate, openOverlay, closeAll, switchTo, setMode, useCover, genChoice, showCoverNotice, get coversState() { return coversState; }, get snap() { return snap; }, get currentId() { return currentId; }, get currentMode() { return currentMode; }, seedFrom, renderCover, exportCover, op };
+// `switchTo` there takes a project to every area, as the scripts that drive one project through them expect.
+const everywhere = (id, opts) => { for (const k of ['record', 'edit', 'publish']) areas.set(k, id); switchTo(id, opts); if (step !== 'write' && !home) enterArea(); };
+window.__desk = { openIn, areas, videos, rail, overview, stepVideo, record, editStep, publishStep, brandPage, setStep, showHome, get home() { return home; }, get step() { return step; }, editor, copyArticle, copyCover, copyTitle, togglePosted, blockCommand, loadImage, get lib() { return lib; }, get dragReady() { return lastDragFile; }, celebrate, openOverlay, closeAll, switchTo: everywhere, setMode, useCover, genChoice, showCoverNotice, get coversState() { return coversState; }, get snap() { return snap; }, get currentId() { return currentId; }, get currentMode() { return currentMode; }, seedFrom, renderCover, exportCover, op };

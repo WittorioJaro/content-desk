@@ -11,6 +11,7 @@ import { motionIssues, motionPlacements } from '../lib/motion-edit.mjs';
 import { requireProject, loadSettings, saveSettings, requireBrandKit, brandKit, EDITOR_ROOT } from '../lib/config.mjs';
 import { trackEdit, saveEdit } from '../lib/timeline-store.mjs';
 import { UserError, readJSON, writeJSON, writeText, tc, parseTime, round3, which, FFMPEG, must } from '../lib/util.mjs';
+import { claimSourceIds } from '../lib/source-ids.mjs';
 import { probe } from '../lib/media.mjs';
 import { transcribeAll, audio16k } from '../lib/transcribe.mjs';
 import { analyzeSource, loadEnvelope } from '../lib/analyze.mjs';
@@ -715,6 +716,7 @@ Look, check, export
       edit.fps = first.fps; edit.width = first.width; edit.height = first.height;
       Object.assign(edit, defaultStyleFields());
     }
+    claimSourceIds(P, edit.sources);
     if (flags.title) edit.title = String(flags.title);
     if (!edit.title) {
       const vmd = path.join(P.root, 'Video.md');

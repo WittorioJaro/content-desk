@@ -184,7 +184,7 @@ test('export: switching project while it waits never exports the other project, 
   assert.equal(editStep.state.edit.title, 'B');
 });
 
-test('export: switching project while it finishes graphics stops it cleanly; the render never runs on the next project', async () => {
+test('export: switching project while it finishes graphics carries on with its own project, never the next one', async () => {
   await reset();
   disk.A.edit.overlays.push({ id: 'g1', kind: 'graphic', layer: 'over', label: 'g', scene: 'Edit/graphics/g1/scene.mjs', at: { src: 'A1', t: 5 }, dur: 2 });
   const reopen = editStep.enter('C'); await tick(); await answerAll('open'); await reopen;
@@ -199,7 +199,7 @@ test('export: switching project while it finishes graphics stops it cleanly; the
   await answerAll('run'); await answerAll('state');
   await exporting.catch((e) => unhandled.push(e));
   for (const r of calls.filter((c) => c.name === 'run')) assert.equal(r.args[0], 'A');
-  assert.equal(calls.filter((c) => c.name === 'run' && c.args[2] === 'export').length, 0, 'the export went on after you left');
+  assert.equal(calls.filter((c) => c.name === 'run' && c.args[2] === 'export').length, 1, 'the export was lost when you left');
   assert.deepEqual(unhandled, []);
   assert.equal(editStep.state.edit.title, 'B');
 });
@@ -237,4 +237,66 @@ test('a render-only conflict keeps the local edit', async () => {
   disk.A.edit.rev++;
   await answerAll('save');
   assert.equal(disk.A.edit.overlays[0].dur, 4);
+});
+
+// ---- several videos at once: what belongs to one never shows up in, or is written to, another ----------------
+const open = async (id) => { const e = editStep.enter(id); await tick(); await answerAll('save'); await answerAll('open'); await e; };
+
+test('each video keeps its undo while you work on another', async () => {
+  await reset();
+  editStep.editOverlay('b1', (o) => { o.dur = 4; });
+  await tick(); await answerAll('save');
+  await open('B');
+  editStep.undo();
+  await tick(); await answerAll('save');
+  assert.equal(disk.B.edit.rev, 1, 'undo in B used A’s history');
+  await open('A');
+  editStep.undo();
+  await tick(); await answerAll('save');
+  assert.equal(disk.A.edit.overlays[0].dur, 3, 'A’s undo was gone');
+});
+
+test('undo is dropped when an agent changed the timeline while you were on another video', async () => {
+  await reset();
+  editStep.editOverlay('b1', (o) => { o.dur = 4; });
+  await tick(); await answerAll('save');
+  await open('B');
+  disk.A.edit.clips[0].out = 30; disk.A.edit.rev++;
+  await open('A');
+  editStep.undo();
+  await tick(); await answerAll('save');
+  assert.equal(disk.A.edit.clips[0].out, 30, 'undo put the timeline from before the agent back');
+});
+
+test('an export goes on, and counts, while you are on another video', async () => {
+  await reset();
+  const exporting = editStep.exportNow(); await tick();
+  await open('B');
+  assert.equal(editStep.state.exporting, null, 'B shows A’s export');
+  handlers.run({ folder: '/p/A', tag: 'export', line: JSON.stringify({ phase: 'video', done: 50, total: 100 }) });
+  assert.equal(editStep.state.exporting, null);
+  await open('A');
+  assert.equal(editStep.state.exporting.progress, 0.08 + 0.87 * 0.5);
+  await open('B');
+  handlers.run({ folder: '/p/A', tag: 'export', line: JSON.stringify({ phase: 'done', result: { file: '/p/A/Exports/A.mp4' } }) });
+  await answerAll('run'); await exporting; await tick();
+  await open('A');
+  assert.equal(editStep.state.exporting.file, '/p/A/Exports/A.mp4', 'the result was lost');
+  assert.deepEqual(unhandled, []);
+});
+
+test('going from one video to a third while the second still opens ends on the third', async () => {
+  await reset();
+  editStep.editOverlay('b1', (o) => { o.dur = 4; });     // both switches wait for this save
+  await tick();
+  const b = editStep.enter('B'), c = editStep.enter('C');
+  await tick(); await answerAll('save'); await answerAll('open'); await Promise.all([b, c]);
+  assert.equal(editStep.state.S.folder, '/p/C');
+  assert.equal(calls.filter((x) => x.name === 'open' && x.args[0] === 'B').length, 0);
+  // Nor does leaving Edit while a switch waits bring the editor back.
+  editStep.editOverlay('b1', (o) => { o.dur = 5; });
+  await tick();
+  const a = editStep.enter('A'); editStep.leave();
+  await tick(); await answerAll('save'); await answerAll('open'); await a;
+  assert.equal(editStep.visible, false);
 });

@@ -1,4 +1,4 @@
-// Step 3, Edit & export. The editing is done by an agent (editjob.rs uses the content-desk-edit
+// Edit & export. The editing is done by an agent (editjob.rs uses the content-desk-edit
 // skill and the cdedit toolkit); this step is where you brief it, watch it work, nudge what it made and export.
 //
 // Views:  empty (no takes yet) · brief (what you want) · job (the first edit in progress) · editor.
@@ -16,6 +16,7 @@ import { createCaptions, captionStyleName } from './captions-panel.js';
 import { DEFAULT_THEME } from '../shared/theme.mjs';
 import * as Host from './scenehost.js';
 import { interacting, onSettle } from './stable.js';
+import { exportPart, nth } from './videos.js';
 import { createPlayer, webCodecsSupported } from './player.js';
 
 const desk = window.desk;
@@ -57,9 +58,15 @@ let pps = null;            // timeline pixels per second (null = fit)
 let forceBrief = false;
 let words = [];            // [{ w, t }] kept words on the output clock (for snapping and the A-roll row)
 let wordsKey = '';
-const rendering = new Set();
+// Renders and exports go on when you move to another video, so what's running is kept per video; these are the
+// ones of the video you're on.
+const renderingOf = new Map(); // project id -> ids of the graphics being rendered
+const ofProject = (map, pid, make) => { if (!map.has(pid)) map.set(pid, make()); return map.get(pid); };
+let rendering = new Set();
 const renderQueue = [];
 let exportState = null;    // { message, progress, file?, error? }
+const exportsOf = new Map(); // project id -> its last export's state
+const setExport = (pid, st) => { if (st) exportsOf.set(pid, st); else exportsOf.delete(pid); if (pid === projectId) exportState = st; };
 let codec = store.get('editCodec', 'hevc');
 let toastTimer = 0;
 
@@ -103,7 +110,9 @@ function derive({ preview = false } = {}) {
   if (!preview) syncEngine();
 }
 
-const goTo = (step) => document.querySelector(`#steps .step[data-step="${step}"]`)?.click();
+// What the window does for this step: say something wherever you are, name a video, open one in another area.
+let host = { toast: null, title: () => '', go() {} };
+const goTo = (area) => host.go(area, projectId);
 
 // ---------- loading ----------
 let lastAssetMtimes = '';
@@ -180,6 +189,7 @@ async function load(fresh) {
   lastMediaBase = nextBase;
   S = fresh;
   updateRemoteBadge();
+  followExport(fresh);
   // The agent is changing the timeline: what you could undo no longer applies.
   if (fresh.running) { undoStack = []; redoStack = []; }
   const e = fresh.edit && fresh.edit.version ? fresh.edit : null;
@@ -198,6 +208,16 @@ async function load(fresh) {
   }
   else if (!e) { edit = null; }
   render();
+}
+
+/** An export this window didn't start (it was reloaded, or started from another Mac): shown while it runs. */
+function followExport(fresh) {
+  const now = fresh.exporting, st = exportState;
+  if (now && (!st || st.done)) {
+    let last = now.last;
+    try { if (typeof last === 'string') last = JSON.parse(last); } catch { last = null; }
+    setExport(projectId, { followed: true, folder: fresh.folder, remote: !!fresh.remote, progress: exportPart(last), message: now.waiting ? 'Waiting for another export to finish' : last?.message || 'Exporting…' });
+  } else if (!now && st?.followed && !st.done) setExport(projectId, null);
 }
 
 function adopt(e) {
@@ -241,13 +261,15 @@ async function loadWords() {
   if (key !== wordsKey) {
     wordsKey = key;
     // Filled first, then swapped in whole: whatever caches what it's made from (captions) sees a new object.
-    const cache = {};
-    for (const src of Object.keys(edit.sources)) {
+    const cache = {}, folder = S.folder;
+    // The addresses are worked out now: by the time the first one is here you may be on another video.
+    for (const [src, url] of Object.keys(edit.sources).map((src) => [src, media(`Edit/transcripts/${src}.json`)])) {
       try {
-        const r = await fetch(media(`Edit/transcripts/${src}.json`));
+        const r = await fetch(url);
         if (r.ok) cache[src] = (await r.json()).words || [];
       } catch {}
     }
+    if (wordsKey !== key || S?.folder !== folder || !edit) return;
     loadWords.cache = cache;
     gfxDirty = true;
     if (built && visible && !playing) frame(false);
@@ -265,9 +287,9 @@ async function loadWords() {
 // ---------- view ----------
 function decideView() {
   if (!S) return 'empty';
-  if (forceBrief && !S.running) return 'brief';
+  if (forceBrief && !S.running && !S.queued) return 'brief';
   if (hasPreviews() && !(S.running && !S.job?.revision && !S.job?.ready)) return 'editor';
-  if (S.running) return 'job';
+  if (S.running || S.queued) return 'job';
   const st = S.job?.state;
   if (S.job && !hasPreviews() && (st === 'failed' || st === 'cancelled' || st === 'running')) return 'job';
   if (!S.takes.length) return 'empty';
@@ -302,8 +324,8 @@ function renderEmpty() {
   const rem = S?.remote;
   const remoteOn = !!lastRemoteStatus?.client?.enabled;
   if (!S && remoteOn && lastOpenError) {
-    const host = lastRemoteStatus?.client?.hostName || lastRemoteStatus?.client?.url || 'remote Mac';
-    card.append(h('span', 'ev-kicker', `Step 3 · Remote (${host})`), h('h2', '', 'Remote Mac unreachable'),
+    const hostName = lastRemoteStatus?.client?.hostName || lastRemoteStatus?.client?.url || 'remote Mac';
+    card.append(h('span', 'ev-kicker', `Edit · Remote (${hostName})`), h('h2', '', 'Remote Mac unreachable'),
       h('p', '', lastOpenError));
     const row = h('div', 'ev-row');
     row.append(
@@ -315,7 +337,7 @@ function renderEmpty() {
     return;
   }
   if (S?.archived?.offloaded) {
-    card.append(h('span', 'ev-kicker', 'Step 3'), h('h2', '', 'This project is archived'),
+    card.append(h('span', 'ev-kicker', 'Edit'), h('h2', '', 'This project is archived'),
       h('p', '', `Its recordings and edit are in ${S.archived.destination}. Restore them to edit or export again.`));
     const back = h('div', 'ev-row');
     back.append(button('ev-btn', 'Go to Publish to restore', () => goTo('publish')));
@@ -323,7 +345,7 @@ function renderEmpty() {
     p.append(card);
     return;
   }
-  card.append(h('span', 'ev-kicker', rem ? `Step 3 · Remote (${rem.host})` : 'Step 3'), h('h2', '', 'Edit & export'),
+  card.append(h('span', 'ev-kicker', rem ? `Edit · Remote (${rem.host})` : 'Edit'), h('h2', '', 'Edit & export'),
     h('p', '', rem
       ? `Connected to ${rem.host}, but this project has no takes on that Mac yet. Record takes on ${rem.host} or switch back to local editing.`
       : 'Record some takes first. Once they’re in, an editor cuts the pauses and bad takes, adds zooms, graphics, B-roll and screen recordings, grades the picture and levels the sound. You nudge what it made, then export.'));
@@ -332,7 +354,7 @@ function renderEmpty() {
     row.append(button('ev-btn', 'Remote Edit settings', () => window.__desk?.openOverlay?.('sync')),
       button('ev-btn ghost', 'Show project files', () => showProjectFolder(projectId), { ic: 'folder' }));
   } else {
-    row.append(button('ev-btn', 'Go to Record', () => goTo('record')),
+    row.append(button('ev-btn', 'Record this', () => goTo('record')),
       button('ev-btn ghost', 'Edit on another Mac…', () => window.__desk?.openOverlay?.('sync')),
       button('ev-btn ghost', 'Show project folder', () => showProjectFolder(projectId), { ic: 'folder' }));
   }
@@ -470,21 +492,23 @@ function syncAllPickers() {
     btn.disabled = !editingAgent()?.installed || !!S?.busyElsewhere;
   }
 }
-function setModelSelection(providerId, modelId) {
+function setModelSelection(providerId, modelId, pid = projectId) {
   store.set('editProvider', providerId);
-  store.set('editProvider:' + projectId, providerId);
+  store.set('editProvider:' + pid, providerId);
   if (modelId) {
     store.set(`editModel:${providerId}`, modelId);
-    store.set(`editModel:${projectId}:${providerId}`, modelId);
+    store.set(`editModel:${pid}:${providerId}`, modelId);
   }
   syncAllPickers();
 }
-function setEffortSelection(level) {
+function setEffortSelection(level, pid = projectId) {
   if (!level) return;
   store.set('editEffort', level);
-  store.set('editEffort:' + projectId, level);
+  store.set('editEffort:' + pid, level);
   syncAllPickers();
 }
+// Whose agent a picker picks: the video you're on, or the ones a shared brief is for.
+const onScreen = { get st() { return S; }, get pid() { return projectId; } };
 function effortBars(level) {
   const meta = EFFORT_META[level] || EFFORT_META.high;
   const el = h('span', `ev-bars${meta.peak ? ' peak' : ''}`);
@@ -528,7 +552,7 @@ function wirePopover(wrap, btn, menu, renderMenu, menuWidth, menuHeight) {
   });
 }
 
-function modelPickerControl(quick = false) {
+function modelPickerControl(quick = false, who = onScreen) {
   const wrap = h('div', 'ev-mpick');
   const btn = h('button', 'ev-mpick-btn');
   btn.type = 'button';
@@ -540,8 +564,8 @@ function modelPickerControl(quick = false) {
   menu.setAttribute('role', 'listbox');
 
   const renderTrigger = () => {
-    const agent = editingAgent();
-    const mid = editingModel(agent, quick);
+    const agent = editingAgent(who.st, who.pid);
+    const mid = editingModel(agent, quick, who.st, who.pid);
     const label = agent ? modelDisplayName(agent.id, mid) : 'No agent';
     const glyph = agent && ICON[agent.id] ? agent.id : 'spark';
     btn.replaceChildren(
@@ -554,9 +578,9 @@ function modelPickerControl(quick = false) {
 
   const renderMenu = () => {
     menu.replaceChildren();
-    const curAgent = editingAgent();
-    const curModel = editingModel(curAgent, quick);
-    for (const agent of S?.toolkit?.providers || []) {
+    const curAgent = editingAgent(who.st, who.pid);
+    const curModel = editingModel(curAgent, quick, who.st, who.pid);
+    for (const agent of who.st?.toolkit?.providers || []) {
       const group = h('div', `ev-mpick-group${agent.installed ? '' : ' off'}`);
       const gh = h('div', 'ev-mpick-gh');
       gh.append(icon(ICON[agent.id] ? agent.id : 'spark', `mp-glyph p-${agent.id}`), h('span', '', AGENT_NAMES[agent.id] || agent.id));
@@ -576,7 +600,7 @@ function modelPickerControl(quick = false) {
         if (m.blurb) opt.append(h('span', 'mp-opt-blurb', m.blurb));
         opt.addEventListener('click', (e) => {
           e.stopPropagation();
-          setModelSelection(agent.id, m.id);
+          setModelSelection(agent.id, m.id, who.pid);
           closePickerMenus();
           btn.focus();
         });
@@ -593,7 +617,7 @@ function modelPickerControl(quick = false) {
   return wrap;
 }
 
-function reasoningPickerControl(quick = false) {
+function reasoningPickerControl(quick = false, who = onScreen) {
   const wrap = h('div', 'ev-rpick');
   const btn = h('button', 'ev-mpick-btn ev-rpick-btn');
   btn.type = 'button';
@@ -605,9 +629,9 @@ function reasoningPickerControl(quick = false) {
   menu.setAttribute('role', 'listbox');
 
   const renderTrigger = () => {
-    const agent = editingAgent();
-    const mid = editingModel(agent, quick);
-    const level = editingEffort(agent, mid);
+    const agent = editingAgent(who.st, who.pid);
+    const mid = editingModel(agent, quick, who.st, who.pid);
+    const level = editingEffort(agent, mid, who.st, who.pid);
     btn.disabled = !agent?.installed;
     btn.replaceChildren(
       effortBars(level),
@@ -619,10 +643,10 @@ function reasoningPickerControl(quick = false) {
 
   const renderMenu = () => {
     menu.replaceChildren();
-    const agent = editingAgent();
-    const mid = editingModel(agent, quick);
+    const agent = editingAgent(who.st, who.pid);
+    const mid = editingModel(agent, quick, who.st, who.pid);
     const allowed = modelEfforts(agent, mid);
-    const current = editingEffort(agent, mid);
+    const current = editingEffort(agent, mid, who.st, who.pid);
     const gh = h('div', 'ev-mpick-gh');
     gh.append(h('span', '', 'Reasoning effort'));
     menu.append(gh);
@@ -640,7 +664,7 @@ function reasoningPickerControl(quick = false) {
       if (meta.blurb) opt.append(h('span', 'mp-opt-blurb', meta.blurb));
       opt.addEventListener('click', (e) => {
         e.stopPropagation();
-        setEffortSelection(lv);
+        setEffortSelection(lv, who.pid);
         closePickerMenus();
         btn.focus();
       });
@@ -655,9 +679,9 @@ function reasoningPickerControl(quick = false) {
   return wrap;
 }
 
-function agentPicker(quick = false) {
+function agentPicker(quick = false, who = onScreen) {
   const row = h('div', 'ev-pickers');
-  row.append(modelPickerControl(quick), reasoningPickerControl(quick));
+  row.append(modelPickerControl(quick, who), reasoningPickerControl(quick, who));
   return row;
 }
 function resumableSession() {
@@ -696,17 +720,13 @@ function resumeNoteInput(onSubmit, compact = false) {
   return ta;
 }
 
-function renderBrief() {
-  const p = panes.brief;
-  if (!briefDraft) {
-    const saved = store.get('editBrief', { style: 'standard', ...STYLES.standard });
-    briefDraft = { style: saved.style || 'standard', zooms: saved.zooms ?? true, graphics: saved.graphics ?? true, broll: saved.broll ?? true, screens: saved.screens ?? true, captions: saved.captions ?? false, text: parseBrief(S.brief) };
-  }
-  const b = briefDraft;
-  if (held(p)) return;
-  p.innerHTML = '';
-  const card = h('div', 'ev-card wide ev-drop');
-  card.append(h('span', 'ev-kicker', `Step 3 · ${S.takes.length} take${S.takes.length === 1 ? '' : 's'}`), h('h2', '', hasClips() ? 'Edit again' : 'How should it be edited?'));
+const savedBrief = () => {
+  const saved = store.get('editBrief', { style: 'standard', ...STYLES.standard });
+  return { style: saved.style || 'standard', zooms: saved.zooms ?? true, graphics: saved.graphics ?? true, broll: saved.broll ?? true, screens: saved.screens ?? true, captions: saved.captions ?? false, text: '' };
+};
+const keepBrief = (b) => store.set('editBrief', { style: b.style, zooms: b.zooms, graphics: b.graphics, broll: b.broll, screens: b.screens, captions: b.captions });
+/** The choices of a brief: a style, and what goes on top. They change `b` in place. */
+function briefChoices(b) {
   const styles = h('div', 'ev-styles');
   for (const [k, st] of Object.entries(STYLES)) {
     const c = h('button', `ev-style${b.style === k ? ' on' : ''}`);
@@ -714,7 +734,6 @@ function renderBrief() {
     c.addEventListener('click', () => { b.style = k; Object.assign(b, { zooms: st.zooms, graphics: st.graphics, broll: st.broll, screens: st.screens }); paint(); });
     styles.append(c);
   }
-  card.append(styles);
   const extras = h('div', 'ev-extras');
   for (const [k, label] of EXTRAS) {
     const t = h('button', `ev-chip${b[k] ? ' on' : ''}`);
@@ -722,16 +741,47 @@ function renderBrief() {
     t.addEventListener('click', () => { b[k] = !b[k]; paint(); });
     extras.append(t);
   }
-  card.append(extras);
-  const mediaRow = h('div', 'ev-row');
-  mediaRow.append(button('ev-btn ghost sm', 'Open project folder', () => showProjectFolder(projectId), { ic: 'folder' }),
-    h('span', 'ev-hint', 'Add B-roll and screen recordings here before starting, or paste them below. The editor will check them against the transcript.'));
-  card.append(mediaRow);
   // Your own picks update the buttons in place (a rebuild waits while the text box has focus).
   function paint() {
     [...styles.children].forEach((c, i) => c.classList.toggle('on', Object.keys(STYLES)[i] === b.style));
     [...extras.children].forEach((t, i) => { const on = !!b[EXTRAS[i][0]]; if (t.classList.contains('on') !== on) { t.classList.toggle('on', on); t.firstChild.replaceWith(icon(on ? 'check' : 'x')); } });
   }
+  return [styles, extras];
+}
+/** One brief for several videos (overview.js): the same choices, words and agent for each. */
+export function sharedBrief(toolkit) {
+  const who = { st: { toolkit }, pid: 'several' }, b = savedBrief();
+  const node = h('div', 'ev-shared');
+  const ta = h('textarea', 'ev-text');
+  ta.rows = 3;
+  ta.placeholder = 'Anything else, for all of them? e.g. “keep the intro long”, “no B-roll in the first minute”';
+  ta.setAttribute('aria-label', 'Instructions for all of them');
+  ta.addEventListener('input', () => { b.text = ta.value; });
+  const pickers = agentPicker(false, who);
+  node.append(...briefChoices(b), ta);
+  return {
+    node, pickers,
+    get ready() { return !!editingAgent(who.st, who.pid)?.installed; },
+    take() {
+      keepBrief(b);
+      const agent = editingAgent(who.st, who.pid), model = editingModel(agent, false, who.st, who.pid);
+      return { brief: composeBrief(b), provider: agent.id, model, effort: editingEffort(agent, model, who.st, who.pid) };
+    },
+  };
+}
+function renderBrief() {
+  const p = panes.brief;
+  if (!briefDraft) briefDraft = { ...savedBrief(), text: parseBrief(S.brief) };
+  const b = briefDraft;
+  if (held(p)) return;
+  p.innerHTML = '';
+  const card = h('div', 'ev-card wide ev-drop');
+  card.append(h('span', 'ev-kicker', `${S.takes.length} take${S.takes.length === 1 ? '' : 's'}`), h('h2', '', hasClips() ? 'Edit again' : 'How should it be edited?'));
+  card.append(...briefChoices(b));
+  const mediaRow = h('div', 'ev-row');
+  mediaRow.append(button('ev-btn ghost sm', 'Open project folder', () => showProjectFolder(projectId), { ic: 'folder' }),
+    h('span', 'ev-hint', 'Add B-roll and screen recordings here before starting, or paste them below. The editor will check them against the transcript.'));
+  card.append(mediaRow);
   const ta = h('textarea', 'ev-text');
   ta.placeholder = 'Anything else? e.g. “keep the intro long”, “show the Notion pricing page when I mention it”, “a graphic for the 3 steps”, “cut the part about school”';
   ta.value = b.text;
@@ -750,10 +800,10 @@ function renderBrief() {
   go.dataset.startBtn = '1';
   row.append(go);
   card.append(row);
-  card.append(h('p', 'ev-fine', hasClips() ? 'A new edit replaces the current timeline. To change a few things, use “Ask for changes” in the editor instead.' : 'Takes about 10–25 minutes for a 10-minute take. You can leave this step meanwhile.'));
+  card.append(h('p', 'ev-fine', hasClips() ? 'A new edit replaces the current timeline. To change a few things, use “Ask for changes” in the editor instead.' : 'Takes about 10–25 minutes for a 10-minute take. You can work on other videos meanwhile.'));
   p.append(card);
   async function start() {
-    store.set('editBrief', { style: b.style, zooms: b.zooms, graphics: b.graphics, broll: b.broll, screens: b.screens, captions: b.captions });
+    keepBrief(b);
     go.disabled = true;
     const pid = projectId;
     const files = attached();
@@ -787,12 +837,40 @@ function logEntry(e) {
   else n.append(h('span', 'lg-text', e.text));
   return n;
 }
+/** The edit you asked for that hasn't started: it's in line, or the app quit before its turn came. */
+const queuedText = (q) => (q.state === 'queued'
+  ? { kicker: 'In line', head: q.position > 1 ? `Starts after ${q.position - 1} other${q.position > 2 ? 's' : ''}` : 'Starts next', text: 'Other videos are being edited. This one starts by itself when it’s its turn.' }
+  : { kicker: 'Not started', head: 'This edit hasn’t started', text: q.error || 'Content Desk quit before its turn came, or you took it out of the line. The project is as it was.' });
+async function queuedAct(op) {
+  const pid = projectId;
+  const r = op === 'cancel' ? await desk.edit.cancel(pid) : await desk.edit.line(op, pid);
+  if (r?.ok === false && r.error) (projectId === pid ? toast : host.toast || toast)(r.error, 'error');
+  if (projectId === pid) await refresh();
+}
+function queuedButtons(cls = 'ev-btn') {
+  return S.queued.state === 'queued'
+    ? [button(`${cls} ghost`, 'Take it out of the line', () => queuedAct('cancel'), { ic: 'x' })]
+    : [button(`${cls} primary`, 'Start now', () => queuedAct('start'), { ic: 'play' }), button(`${cls} ghost`, 'Forget it', () => queuedAct('discard'), { title: 'Drops this request. The project stays as it is.' })];
+}
+function renderQueued(p) {
+  const key = JSON.stringify([projectId, S.queued]);
+  if (key === jobKey && p.querySelector('.ev-queued')) return;
+  if (held(p)) return;
+  jobKey = key; logBox = null;
+  p.innerHTML = '';
+  const t = queuedText(S.queued), left = h('div', 'ev-job-main ev-queued');
+  const row = h('div', 'ev-row');
+  row.append(...queuedButtons());
+  left.append(h('span', 'ev-kicker', t.kicker), h('h2', 'ev-job-msg', t.head), h('p', 'ev-hint', t.text), row);
+  p.append(left);
+}
 let logBox = null, logShown = 0, jobKey = '';
 function renderJob() {
   const p = panes.job;
   const job = S.job || {};
   // The log grows while the editor works: new lines are appended (and followed only if you're at the bottom),
   // the rest is rebuilt only when it changes. It used to be rebuilt per file event, losing your scroll.
+  if (S.queued && !S.running) { renderQueued(p); return; }
   const key = JSON.stringify([S.running, S.busyElsewhere, job.state, job.message, job.phases, job.startedAt, job.revision, job.quick, S.session?.sessionId, S.session?.provider, S.session?.folder, projectId, S.toolkit?.ok]);
   if (key === jobKey && logBox?.isConnected) {
     const log = S.log || [];
@@ -880,7 +958,8 @@ const keysDown = new Set();
 
 // Review and Timeline share the same player, notes and edit. Only Timeline needs
 // the filmstrips, tracks, selection handles and inspector.
-let review = true, sending = false;
+let review = true;
+const sending = new Set(); // project ids whose message is on its way to the agent
 function setReview(value) {
   if (value && built) caps.finish();
   review = value;
@@ -1097,7 +1176,8 @@ function threadPanel() {
   E.activity.setAttribute('role', 'status');
   E.resume = button('ev-btn sm ev-resume-pill', 'Resume', () => resumeJob(E.resume), { ic: 'play', title: 'Continue the stopped session from where it left off' });
   E.resume.hidden = true;
-  E.statusBar.append(E.statusDot, E.activity, E.resume);
+  E.queue = h('span', 'ev-queue');
+  E.statusBar.append(E.statusDot, E.activity, E.queue, E.resume);
 
   const form = h('div', 'ev-compose');
   E.pendingNotes = h('div', 'ev-pending');
@@ -1144,7 +1224,7 @@ function threadPanel() {
 }
 function updateSend() {
   const running = locked();
-  const ready = !sending && !attaching && !running && !S?.busyElsewhere && !!editingAgent()?.installed && (notes.length > 0 || !!E.message.value.trim());
+  const ready = !sending.has(projectId) && attaching?.pid !== projectId && !running && !S?.queued && !S?.busyElsewhere && !!editingAgent()?.installed && (notes.length > 0 || !!E.message.value.trim());
   E.chatSend.disabled = !ready;
   E.chatSend.hidden = running;
   E.chatSend.classList.toggle('ready', ready);
@@ -1384,8 +1464,6 @@ function renderConversation() {
   const changed = E.chatProject !== projectId;
   E.chatProject = projectId;
   if (changed) {
-    E.message.value = store.get('editDraft:' + projectId, '');
-    E.noteIn.value = '';
     renderAttached();
   }
   const curAgent = editingAgent();
@@ -1415,13 +1493,15 @@ function renderConversation() {
     if (stick) requestAnimationFrame(() => { if (E.historyKey === historyKey) { box.scrollTop = box.scrollHeight; E.syncScrollHint?.(); } });
     else E.syncScrollHint?.();
   }
-  const canResume = !locked() && ['failed', 'cancelled', 'running'].includes(job.state) && !!resumableSession()?.installed;
+  const canResume = !locked() && !S.queued && ['failed', 'cancelled', 'running'].includes(job.state) && !!resumableSession()?.installed;
   E.resume.disabled = false;
   E.resume.hidden = !canResume;
-  const statusText = locked() ? lastActivity() || job.message || 'Editing…'
+  const statusText = S.queued && !locked() ? `${queuedText(S.queued).kicker}. ${queuedText(S.queued).head}.` : locked() ? lastActivity() || job.message || 'Editing…'
     : S.busyElsewhere ? 'Another project is being edited.'
     : !editingAgent()?.installed ? 'Choose an installed model to edit.'
     : canResume ? 'Previous edit stopped early.' : '';
+  const queueKey = S.queued && !locked() ? JSON.stringify(S.queued) : '';
+  if (E.queue.dataset.key !== queueKey) { E.queue.dataset.key = queueKey; E.queue.replaceChildren(...(queueKey ? queuedButtons('ev-btn sm') : [])); }
   E.activity.textContent = statusText;
   E.statusBar.classList.toggle('working', locked());
   E.statusBar.hidden = !statusText && !canResume;
@@ -1567,6 +1647,8 @@ function renderEditor() {
   if (!built) buildEditor();
   if (!E.loaded || E.loaded !== S.folder) {
     E.loaded = S.folder;
+    E.message.value = store.get('editDraft:' + projectId, '');
+    renderAttached();
     setReview(review);
     mediaReleased = false;
     E.va.removeAttribute('src'); E.vb.removeAttribute('src');
@@ -1670,7 +1752,8 @@ function cueNext(i, delay = 0) {
 // as one preview file in the background (cdedit flat, ~1 s after an edit: only changed clips re-render), and
 // plays from that when it matches the timeline. Right after an edit, until it's ready, the two players play.
 let flat = null;                 // { key, url, segs: [{ start, dur }] } (segs[i]: clip i's place in the file)
-let flatBusy = false, flatAgain = false, flatTimer = 0, flatTried = '';
+const flatting = new Set();       // project ids whose file is being made
+let flatAgain = false, flatTimer = 0, flatTried = '';
 let flatMemo = { lay: null, key: '', clips: null };
 function flatSpec() {
   if (flatMemo.lay !== lay) {
@@ -1689,10 +1772,10 @@ function wantFlat() {
   flatTimer = setTimeout(buildFlat, 700);
 }
 async function buildFlat() {
-  if (flatBusy) { flatAgain = true; return; }
+  if (flatting.has(projectId)) { flatAgain = true; return; }
   if (!edit || !lay?.clips.length) return;
   const { key, clips } = flatSpec(), pid = projectId;
-  flatBusy = true; flatTried = key;
+  flatting.add(pid); flatTried = key;
   const t0 = performance.now();
   try {
     const r = await desk.edit.run(pid, ['flat', '--clips', JSON.stringify(clips), '--fps', String(fps()), '--json', 'compact'], 'flat');
@@ -1706,8 +1789,8 @@ async function buildFlat() {
   } catch (e) {
     diag(`preview file failed: ${e?.message || e}`);
   } finally {
-    flatBusy = false;
-    if (flatAgain) { flatAgain = false; wantFlat(); }
+    flatting.delete(pid);
+    if (flatAgain && projectId === pid) { flatAgain = false; wantFlat(); }
   }
 }
 /** Timeline time -> time in the flat file, and back. */
@@ -2554,7 +2637,7 @@ function renderStash() {
   const n = notes.length;
   E.stashBtn.parentElement.classList.toggle('on', n > 0);
   E.stashBtn.textContent = `${n} note${n === 1 ? '' : 's'}`;
-  E.sendBtn.disabled = !n || locked() || !editingAgent()?.installed || !!S?.busyElsewhere;
+  E.sendBtn.disabled = !n || locked() || !!S?.queued || !editingAgent()?.installed || !!S?.busyElsewhere;
   E.sendBtn.title = locked() ? 'The editor is working on the video: send when it’s done' : 'Send all your notes to the editor (⌘Enter in the box)';
   if (E.notesPop.classList.contains('on')) renderNotesPop();
 }
@@ -2577,17 +2660,18 @@ function renderNotesPop() {
 let notesPopKey = '';
 /** Sends every note as a revision to the same editing session. */
 async function sendRevision() {
-  if (sending || attaching || S?.busyElsewhere) return false;
+  if (sending.has(projectId) || attaching?.pid === projectId || S?.busyElsewhere) return false;
   const message = review ? E.message.value.trim() : '';
   if (!notes.length && !message) return false;
   if (!editingAgent()?.installed) { toast('Select an installed editing agent first.', 'error'); return false; }
   if (locked()) { toast('The editor is working on the video. Send your notes when it’s done.', 'error'); return false; }
+  if (S?.queued) { toast('Your last request is still waiting to start. Take it out of the line to send another.', 'error'); return false; }
   pause();
   const pid = projectId;
   await saving;
   // The notes are this project's: a switch meanwhile sends nothing (they stay for when you come back).
   // Nor is there anything to revise when that save found the timeline gone from disk.
-  if (projectId !== pid || sending || locked() || !edit) return false;
+  if (projectId !== pid || sending.has(pid) || locked() || !edit) return false;
   if (saveError) { toast(`Not sent: your last change isn’t saved (${saveError})`, 'error'); return false; }
   const batch = notes.slice();
   const files = review ? attached() : [];
@@ -2610,7 +2694,7 @@ async function sendRevision() {
   const original = (S.job?.brief || S.brief || '').replace(/^\*\*Revision\*\*[\s\S]*?---\nThe original brief:\n\n/, '');
   const brief = `${parts.join('\n\n')}\n\n---\nThe original brief:\n\n${original}`;
   // Continue the full editing session, keeping new drafts and pins added during launch.
-  sending = true;
+  sending.add(pid);
   updateSend();
   try {
     const r = await desk.edit.start(pid, brief, true, editingModel(), false, editingAgent()?.id, editingEffort());
@@ -2625,10 +2709,10 @@ async function sendRevision() {
     renderAttached();
     E.notesPop.classList.remove('on');
     await load(r.state);
-    toast('Sent. The editor is on it.');
+    toast(r.state?.queued ? 'Sent. It starts when another edit finishes.' : 'Sent. The editor is on it.');
     return true;
   } catch (e) { toast(String(e),'error'); return false; }
-  finally { sending = false; if (S) updateSend(); }
+  finally { sending.delete(pid); if (S) updateSend(); }
 }
 
 // ---------- timeline ----------
@@ -2870,28 +2954,32 @@ function playhead() {
 // ---------- the A-roll track: filmstrip + waveform ----------
 let strips = {}; // src -> { proxy, meta, img, peaks, rate }
 async function loadStrips() {
-  if (!edit || loadStrips.busy) return;
-  loadStrips.busy = true;
+  // Every video has an A1: these go into the set of the one they were asked for, never the one you're on by then.
+  const mine = strips, pid = projectId;
+  if (!edit || loadStrips.busy === mine) return;
+  loadStrips.busy = mine;
   let missing = false;
   try {
-    for (const [src, s] of Object.entries(edit.sources)) {
-      if (!s.proxy || strips[src]?.proxy === s.proxy) continue;
+    for (const [src, s, at] of Object.entries(edit.sources).map(([src, s]) => [src, s, ['strip.json', 'peaks.json', 'strip.jpg'].map((f) => media(`Edit/proxies/${src}-${f}`, f.endsWith('jpg') ? s.proxy : undefined))])) {
+      if (!s.proxy || mine[src]?.proxy === s.proxy) continue;
       try {
-        const meta = await (await fetch(media(`Edit/proxies/${src}-strip.json`), { cache: 'no-store' })).json();
-        const pk = await (await fetch(media(`Edit/proxies/${src}-peaks.json`), { cache: 'no-store' })).json();
+        const meta = await (await fetch(at[0], { cache: 'no-store' })).json();
+        const pk = await (await fetch(at[1], { cache: 'no-store' })).json();
         if (meta.proxy !== s.proxy || pk.proxy !== s.proxy) throw new Error('old');
         const img = new Image();
-        img.src = media(`Edit/proxies/${src}-strip.jpg`, s.proxy);
+        img.src = at[2];
         await img.decode();
-        strips[src] = { proxy: s.proxy, meta, img, peaks: Uint8Array.from(pk.peaks), rate: pk.rate };
+        if (strips !== mine) return;
+        mine[src] = { proxy: s.proxy, meta, img, peaks: Uint8Array.from(pk.peaks), rate: pk.rate };
       } catch { missing = true; }
     }
-  } finally { loadStrips.busy = false; }
+  } finally { if (loadStrips.busy === mine) loadStrips.busy = null; }
+  if (strips !== mine) return;
   drawAroll();
   if (missing && !loadStrips.asked && !locked() && S?.toolkit?.ok) {
     loadStrips.asked = true;
-    const r = await desk.edit.run(projectId, ['strip'], 'strip');
-    if (r.ok) loadStrips();
+    const r = await desk.edit.run(pid, ['strip'], 'strip');
+    if (r.ok && strips === mine) loadStrips();
   }
 }
 function drawAroll() {
@@ -3165,6 +3253,7 @@ let savedRev = 0;
 let savedContent = null;
 let conflictGeneration = 0;
 let pendingSaves = 0;
+const unsaved = new Map(); // project id -> why its last change isn't on disk
 let saveError = null;     // why the last save didn't land (null: everything you did is on disk)
 const RENDER_FIELDS = ['file', 'preview', 'rendered', 'renderedAt', 'renderKey', 'minDur', 'previewOnly', 'masterRenderKey'];
 // Only merge background scene renders. A finished agent may have also changed cuts or timing.
@@ -3178,6 +3267,8 @@ function contentKey(e) {
   });
   return JSON.stringify(content);
 }
+/** The same, whatever order the fields are in (a save and a read put them in another one). */
+const contentOf = (e) => JSON.stringify(JSON.parse(contentKey(e)), (k, v) => (v && typeof v === 'object' && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => (a < b ? -1 : 1))) : v));
 function save() {
   if (!edit || !projectId) return saving;
   const snapshot = JSON.parse(JSON.stringify(edit));
@@ -3188,6 +3279,7 @@ function save() {
   saving = saving.then(() => generation === conflictGeneration && saveNow(pid, snapshot, targetRemote, generation)).catch((e) => {
     saveError = e?.message || String(e);
     if (projectId === pid && generation === conflictGeneration) toast(`Not saved: ${saveError}`, 'error');
+    unsaved.set(pid, saveError);
   }).finally(() => { pendingSaves--; });
   return saving;
 }
@@ -3199,7 +3291,7 @@ async function saveNow(pid, snapshot, targetRemote, generation) {
   if (!r.ok && r.conflict && !r.edit) {
     // The timeline is gone from disk (a new edit started and archived it): nothing to save onto.
     conflictGeneration++;
-    saveError = null;
+    saveError = null; unsaved.delete(pid);
     toast('The edit was replaced on disk (a new edit started), so your change wasn’t saved.', 'error');
     edit = null; saveEpoch++;
     if (S) S.edit = null;
@@ -3222,7 +3314,7 @@ async function saveNow(pid, snapshot, targetRemote, generation) {
     }
   }
   if (r.ok) {
-    saveError = null; saveEpoch++;
+    saveError = null; saveEpoch++; unsaved.delete(pid);
     savedRev = r.edit.rev; savedContent = contentKey(r.edit);
     if (edit && edit.rev <= r.edit.rev) edit.rev = r.edit.rev;
     if (S) S.edit = r.edit;
@@ -3236,7 +3328,7 @@ async function saveNow(pid, snapshot, targetRemote, generation) {
     if (S) S.edit = r.edit;
     edit = null;
     adopt(r.edit);
-  } else { saveError = r.error || 'unknown error'; toast(`Not saved: ${saveError}`, 'error'); }
+  } else { saveError = r.error || 'unknown error'; unsaved.set(pid, saveError); toast(`Not saved: ${saveError}`, 'error'); }
 }
 
 // ---------- graphics re-render in the background ----------
@@ -3255,10 +3347,11 @@ function queueRerenders() {
   }
 }
 const rendersPending = () => !!(rendering.size || renderQueue.length || renderTimers.size || (edit?.overlays || []).some((o) => TL.needsRender(o)));
+const pumping = new Set(); // project ids whose graphics are being rendered, one after another
 async function pumpRenders() {
-  if (pumpRenders.busy || !renderQueue.length) return;
-  pumpRenders.busy = true;
-  const pid = projectId;
+  if (pumping.has(projectId) || !renderQueue.length) return;
+  const pid = projectId, rendering = ofProject(renderingOf, pid, () => new Set());
+  pumping.add(pid);
   try {
     while (renderQueue.length && projectId === pid && edit) {
       const id = renderQueue.shift();
@@ -3270,7 +3363,7 @@ async function pumpRenders() {
         if (projectId !== pid) break;
         const r = await desk.edit.run(pid, ['graphic', 'render', id, '--preview', '--dur', String(o.dur)], `g:${id}`);
         if (!r.ok) throw Error((r.error || 'Render failed').trim().split('\n').pop());
-        failedRenders.delete(id);
+        if (projectId === pid) failedRenders.delete(id);
       } catch (e) {
         if (projectId === pid) {
           failedRenders.set(id, {key:TL.renderKey(o), message:String(e?.message || e)});
@@ -3279,12 +3372,13 @@ async function pumpRenders() {
       } finally {
         rendering.delete(id);
       }
-      await refresh();
+      if (projectId === pid) await refresh();
     }
   } finally {
     // Always let go: a stuck flag stopped every later render (and an export waited on them for 10 minutes).
-    pumpRenders.busy = false;
+    pumping.delete(pid);
   }
+  if (!edit) return;
   renderTimeline(); renderExport();
   queueRerenders();
 }
@@ -3399,6 +3493,7 @@ let resettingStyle = false;
 async function resetProjectStyle() {
   if (resettingStyle || locked() || !edit) return;
   resettingStyle = true;
+  const pid = projectId;
   const next = JSON.parse(JSON.stringify(edit));
   HS.resetToHouseStyle(next);
   if (!commit(next)) { resettingStyle = false; return; }
@@ -3406,7 +3501,8 @@ async function resetProjectStyle() {
   toast('Reset to house style. Updating previews…');
   try {
     await saving;
-    const r = await desk.edit.run(projectId, ['proxy'], 'proxy');
+    const r = await desk.edit.run(pid, ['proxy'], 'proxy');
+    if (projectId !== pid) return;
     if (r.ok) { await refresh(); toast('Previews updated to house style.'); }
     else toast('House style saved; preview update failed.', 'error');
   } finally {
@@ -3998,7 +4094,7 @@ function renderExport() {
     const line = h('p', 'ev-job-line', exportState.message || 'Exporting…');
     exportLive = { fill, line };
     p.append(bar, line);
-    p.append(button('ev-btn ghost sm', 'Stop', () => { exportState.cancelled = true; desk.edit.cancelRun('export', projectId); }, { ic: 'x' }));
+    p.append(button('ev-btn ghost sm', 'Stop', () => { exportState.cancelled = true; exportState.message = 'Stopping…'; renderExport(); desk.edit.cancelRun('export', projectId); }, { ic: 'x' }));
   } else {
     const row = h('div', 'ev-row');
     row.append(button(`ev-btn${exportState?.file ? '' : ' primary'}`, 'Export video', doExport, { ic: 'export', disabled: locked(), title: locked() ? 'The editor is working on the video' : '' }));
@@ -4063,59 +4159,69 @@ async function saveSubtitles(btn) {
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function doExport() {
-  pause();
-  // Everything below exports the project you pressed Export in; a switch meanwhile stops before the render starts.
+  // Everything below exports the project you pressed Export in. Moving to another video meanwhile doesn't stop it.
   const pid = projectId;
+  if (!pid || (exportState && !exportState.done)) return;
+  pause();
+  const st = { message: 'Saving', progress: 0, folder: S?.folder, remote: !!S?.remote };
   const mine = () => projectId === pid && exportState === st;
-  const st = exportState = { message: 'Saving', progress: 0 };
+  const stop = (error) => { setExport(pid, error ? { done: true, error } : null); if (projectId === pid) renderExport(); };
+  setExport(pid, st);
   renderExport();
   await saving;
-  if (!mine()) return;
   // Graphics you changed render first (they're drawn live here, the export needs the files).
-  if (rendersPending()) {
+  if (mine() && rendersPending()) {
     failedRenders.clear(); // an explicit export retries each failed scene once
-    exportState.message = 'Finishing graphics';
+    st.message = 'Finishing graphics';
     renderExport();
-    for (const t of [...renderTimers.keys()]) { clearTimeout(renderTimers.get(t)); renderTimers.delete(t); if (!renderQueue.includes(t)) renderQueue.push(t); }
-    queueRerenders();
-    for (const t of [...renderTimers.keys()]) { clearTimeout(renderTimers.get(t)); renderTimers.delete(t); if (!renderQueue.includes(t)) renderQueue.push(t); }
+    const now = () => { for (const t of [...renderTimers.keys()]) { clearTimeout(renderTimers.get(t)); renderTimers.delete(t); if (!renderQueue.includes(t)) renderQueue.push(t); } };
+    now(); queueRerenders(); now();
     pumpRenders();
     const t0 = Date.now();
-    while (mine() && rendersPending() && !failedScene() && Date.now() - t0 < 10 * 60 * 1000 && !st.cancelled) { await sleep(400); if (!pumpRenders.busy && renderQueue.length) pumpRenders(); if (!pumpRenders.busy && !renderQueue.length && !renderTimers.size && rendersPending()) { queueRerenders(); for (const t of [...renderTimers.keys()]) { clearTimeout(renderTimers.get(t)); renderTimers.delete(t); renderQueue.push(t); } pumpRenders(); } }
-    if (!mine()) return;
-    if (st.cancelled) { exportState = null; renderExport(); return; }
-    const bad=failedScene();
-    if (bad) {
-      exportState={done:true,error:`${bad.label || bad.id}: ${failedRenders.get(bad.id).message}`};
-      renderExport(); return;
-    }
-    await saving;
-    if (!mine()) return;
+    while (mine() && rendersPending() && !failedScene() && Date.now() - t0 < 10 * 60 * 1000 && !st.cancelled) { await sleep(400); if (!mine()) break; if (!pumping.has(pid) && renderQueue.length) pumpRenders(); if (!pumping.has(pid) && !renderQueue.length && !renderTimers.size && rendersPending()) { queueRerenders(); now(); pumpRenders(); } }
+    const bad = mine() && failedScene();
+    if (bad && !st.cancelled) return stop(`${bad.label || bad.id}: ${failedRenders.get(bad.id).message}`);
+    if (mine()) await saving;
   }
+  if (st.cancelled) return stop();
+  if (mine()) {
+    if (!edit) return stop();
+    const errs = TL.check(edit).errors;
+    if (errs.length) return stop(humanize(errs[0]));
+  }
+  await runExport(pid, st);
+}
+/** Renders a video as it is on disk, on screen or not. The toolkit makes the graphics that are out of date first. */
+async function runExport(pid, st) {
+  if (exportsOf.get(pid) !== st) setExport(pid, st);
+  const fresh = () => { if (projectId === pid && visible) renderExport(); };
   // The export renders what's on disk: a change that didn't save would be missing from it.
-  if (saveError) { exportState = { done: true, error: `Your last change isn’t saved (${saveError}). Make it again, then export.` }; renderExport(); return; }
-  if (!edit) { exportState = null; renderExport(); return; }
-  const errs = TL.check(edit).errors;
-  if (errs.length) { exportState = { done: true, error: humanize(errs[0]) }; renderExport(); return; }
-  exportState.message = 'Starting';
-  renderExport();
+  if (unsaved.has(pid)) { setExport(pid, { done: true, error: `Your last change isn’t saved (${unsaved.get(pid)}). Make it again, then export.` }); fresh(); return; }
+  while (renderingOf.get(pid)?.size && !st.cancelled) await sleep(300);
   let r;
-  try { r = await desk.edit.run(pid, ['render', '--progress', 'json', '--codec', codec], 'export'); }
-  catch (e) { r = { ok: false, error: e?.message || String(e) }; }
-  const file = st.file;
-  if (projectId !== pid) {
-    // Finished after you left: say so, but leave the project you're in alone.
-    if (r.ok) toast('The export of the project you left is done. It’s in that project’s Exports folder.');
+  if (st.cancelled) r = { ok: false, cancelled: true };
+  else {
+    st.message = 'Starting';
+    fresh();
+    try { r = await desk.edit.run(pid, ['render', '--progress', 'json', '--codec', codec], 'export'); }
+    catch (e) { r = { ok: false, error: e?.message || String(e) }; }
+  }
+  const stopped = st.cancelled || r.cancelled;
+  setExport(pid, r.ok ? { done: true, file: st.file } : stopped ? null : { done: true, error: (r.error || 'Export failed').split('\n').filter(Boolean).pop() });
+  if (projectId !== pid || !visible) {
+    // Finished while you were elsewhere: say so, and leave what you're on alone.
+    const name = host.title(pid) || 'A video';
+    if (r.ok) (host.toast || toast)(`${name} is exported.`);
+    else if (!stopped) (host.toast || toast)(`${name} didn’t export: ${exportsOf.get(pid)?.error}`, 'error');
     return;
   }
-  exportState = r.ok ? { done: true, file } : { done: true, error: (r.error || 'Export failed').split('\n').filter(Boolean).pop() };
   await refresh();
   if (r.ok) {
     if (S?.remote) {
       toast(`Exported on ${S.remote.host}. Click it in Recent to download to this Mac.`);
     } else {
       toast('Exported. It’s in the project’s Exports folder.');
-      if (file) desk.edit.revealPath(file);
+      if (st.file) desk.edit.revealPath(st.file);
     }
   }
   renderExport();
@@ -4295,18 +4401,17 @@ desk.edit.onLog((ev) => {
   }
 });
 desk.edit.onRun((ev) => {
-  if (!isMatchingEventSource(ev)) return;
-  const { folder, tag, line } = ev;
-  if (!S || folder !== S.folder || tag !== 'export' || !exportState) return;
-  try {
-    const p = JSON.parse(line);
-    if (p.phase === 'video' && p.total) exportState.progress = 0.08 + 0.87 * (p.done / p.total);
-    else if (p.phase === 'audio') exportState.progress = Math.max(exportState.progress || 0, 0.04);
-    else if (p.phase === 'mux') exportState.progress = 0.97;
-    if (p.phase === 'done' && p.result?.file) exportState.file = p.result.file;
-    if (p.message) exportState.message = p.message;
-    if (current === 'editor') renderExport();
-  } catch {}
+  if (ev.tag !== 'export') return;
+  // By the folder it says it's for: the video you left keeps counting.
+  const [pid, st] = [...exportsOf].find(([, x]) => !x.done && x.folder === ev.folder && Boolean(ev._remote) === !!x.remote) || [];
+  if (!st) return;
+  let p; try { p = JSON.parse(ev.line); } catch { return; }
+  st.progress = exportPart(p, st.progress || 0);
+  if (p.phase === 'done' && p.result?.file) st.file = p.result.file;
+  if (p.waiting > 0) st.message = 'Waiting for another export to finish';
+  else if (p.waiting === 0) st.message = 'Starting';
+  else if (p.message) st.message = p.message;
+  if (pid === projectId && visible && current === 'editor') renderExport();
 });
 
 desk.edit.onMotion?.(async ({id,tpl,props}) => {
@@ -4320,6 +4425,33 @@ desk.edit.onMotion?.(async ({id,tpl,props}) => {
   } catch(e) {message=String(e)}
   await desk.edit.motionResult(id,message);
 });
+// ---------- where you were in each video ----------
+// For as long as the app is open, every video keeps its undo history, playhead, zoom, selection and what you were
+// typing. Coming back is coming back to it as you left it.
+const sessions = new Map(); // project id -> what `remember` took
+let entering = 0;           // the last enter or leave, so an earlier one that was still waiting gives way
+function remember() {
+  if (!projectId || !S) return;
+  sessions.delete(projectId);
+  sessions.set(projectId, {
+    folder: S.folder, content: edit && contentOf(edit), undoStack, redoStack, T, pps, sel, marks, review, forceBrief, briefDraft, resumeDraft,
+    scroll: built && E.scroll ? E.scroll.scrollLeft : 0, note: built && E.noteIn ? E.noteIn.value : '',
+  });
+  // Undo snapshots are whole timelines. The ones you haven't been back to for longest go first.
+  while (sessions.size > 12) sessions.delete(sessions.keys().next().value);
+}
+function recall(was) {
+  ({ T, pps, sel, marks, review, forceBrief, briefDraft, resumeDraft } = was);
+  if (built) E.noteIn.value = was.note;
+}
+/** Undo only means something on the timeline it was made on: not when an agent (or you, elsewhere) changed it. */
+function recallHistory(was) {
+  if (!edit || S?.running || S?.folder !== was.folder) return;
+  if (contentOf(edit) === was.content) { undoStack = was.undoStack; redoStack = was.redoStack; }
+  if (built && !review && E.scroll) E.scroll.scrollLeft = was.scroll;
+  if (built && current === 'editor') renderTransport();
+}
+
 export const editStep = {
   async prepareUpdate() {
     if (visible) pause();
@@ -4332,24 +4464,54 @@ export const editStep = {
     pause();
     try { await desk.edit.gallery(projectId); } catch(e){toast(String(e),'error')}
   },
+  /** `h`: { toast, title(id), go(area, id) } from app.js. */
+  setup(h) { host = { ...host, ...h }; },
+  /** What you changed is on disk (or failed to get there). */
+  settled: () => saving,
+  /** Exports several videos (overview.js). Each has its own progress; the app renders two at a time. */
+  exportMany(list) {
+    for (const { id, folder, remote } of list) {
+      const st = exportsOf.get(id);
+      if (st && !st.done) continue;
+      const next = { message: 'Starting', progress: 0, folder, remote };
+      setExport(id, next);
+      saving.then(() => runExport(id, next));
+    }
+  },
+  stopExport(id) {
+    const st = exportsOf.get(id);
+    if (st) st.cancelled = true;
+    return desk.edit.cancelRun('export', id);
+  },
   async enter(id, { forceReset = false } = {}) {
+    const turn = ++entering;
     const currentRemoteKey = remoteHostKey(lastRemoteStatus);
     const hostChanged = loadedRemoteKey !== currentRemoteKey;
     const needsReset = forceReset || projectId !== id || hostChanged;
     if (needsReset && projectId) {
+      if (built && visible) caps.finish(); // a caption you're still typing belongs to the video you're leaving
       // Saves still queued belong to the previous project/host and build on its savedRev: drain them
       // (or abort if host changed) before resetting state.
       if (hostChanged || forceReset) conflictGeneration++;
       while (pendingSaves) await saving.catch(() => {});
+      if (turn !== entering) return { ok: false }; // you went on to another one meanwhile
+      if (hostChanged || forceReset) sessions.clear(); else remember();
       for (const t of renderTimers.values()) clearTimeout(t);
       renderTimers.clear(); failedRenders.clear(); renderQueue.length = 0;
     }
     if (needsReset) {
       if (hostChanged || forceReset) { releaseMedia(); Host.reset(); lastMediaBase = ''; }
-      flat = null; flatTried = ''; clearTimeout(flatTimer); edit = null; S = null; lastOpenError = null; lastAssetMtimes = ''; undoStack = []; redoStack = []; sel = null; T = 0; briefDraft = null; resumeDraft = ''; forceBrief = false; savedRev = 0; savedContent = null; saveError = null; wordsKey = ''; exportState = null; marks = { in: null, out: null }; library = null; if (built) E.loaded = null;
-      review = true; if (built) { panes.editor.classList.add("review"); E.loaded = null; }
+      flat = null; flatTried = ''; clearTimeout(flatTimer); edit = null; S = null; lastOpenError = null; lastAssetMtimes = ''; undoStack = []; redoStack = []; sel = null; T = 0; briefDraft = null; resumeDraft = ''; forceBrief = false; savedRev = 0; savedContent = null; saveError = null; wordsKey = ''; marks = { in: null, out: null }; library = null; if (built) E.loaded = null;
+      flatAgain = false; pps = null; if (built) E.noteIn.value = ''; notesPopKey = ''; lastMerge = { key: null, at: 0 };
+      review = true; if (built) { panes.editor.classList.add("review"); E.loaded = null; E.exportPop?.classList.remove('on'); }
+      if (hostChanged) for (const [k, st] of exportsOf) if (st.done || st.followed) exportsOf.delete(k);
+      exportState = exportsOf.get(id) || null;
+      rendering = ofProject(renderingOf, id, () => new Set());
     }
+    const was = !needsReset && edit ? contentOf(edit) : null;
     projectId = id;
+    const back = needsReset ? sessions.get(id) : null;
+    if (back) recall(back);
     loadedRemoteKey = currentRemoteKey;
     loadNotes();
     visible = true;
@@ -4360,9 +4522,13 @@ export const editStep = {
     loadedRemoteKey = r.state?.remote?.url || '';
     savedRev = r.state.edit?.rev || 0;
     await load(r.state);
+    if (back) recallHistory(back);
+    // Changed by an agent while you were in another area: what you could undo was on the old timeline.
+    else if (was && edit && contentOf(edit) !== was) { undoStack = []; redoStack = []; }
     return r;
   },
   leave() {
+    entering++;
     if (!visible) return;
     caps.finish();
     pause();
@@ -4377,7 +4543,7 @@ export const editStep = {
   get state() {
     return {
       S, edit, review, view: current, T, sel, playing, rate, lay, ovs, zms, pps: curPps(), words: words.length, notes, marks, mode, snapping,
-      rendering: [...rendering], pending: rendersPending(), live: Host.ready(), strips: Object.keys(strips),
+      undo: undoStack.length, exporting: exportState && { ...exportState }, rendering: [...rendering], pending: rendersPending(), live: Host.ready(), strips: Object.keys(strips),
       engine: wcOn() ? 'webcodecs' : (flatOn() ? 'video-flat' : 'video-ab'),
       engineReady: wcOn(),
     };
@@ -4395,6 +4561,7 @@ export const editStep = {
   key: (key, o = {}) => document.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, ...o })),
   newEdit() { pause(); forceBrief = true; briefDraft = null; render(); },
   seek: (t) => seek(t),
+  undo: () => undo(),
   select: (s) => select(s),
   captions: caps,
   setPps: (v) => setPps(v),

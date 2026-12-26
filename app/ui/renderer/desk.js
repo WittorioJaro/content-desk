@@ -72,6 +72,8 @@
       close: () => invoke('rec_close'),
       send: (cmd) => invoke('rec_send', { cmd }),
       snapshot: () => invoke('rec_snapshot'),
+      /** Moves a finished take, with its files, to another video. */
+      moveTake: (from, to, take) => invoke('rec_move_take', { from, to, take }),
       onState: on('rec:state'),
       onTranscript: on('rec:transcript'),
       onEvent: on('rec:event'),
@@ -89,6 +91,10 @@
       run: (id, args, tag) => invoke('edit_run', { id, args, tag }),
       cancelRun: (tag, id = null) => invoke('edit_run_cancel', { tag, id }),
       downloadExport: (path) => invoke('edit_download_export', { path }),
+      /** The light status of many videos at once (overview.rs). Never makes a folder. */
+      overview: (ids) => invoke('edit_overview', { ids }),
+      /** The line of edits: 'limit' (value: how many at once), 'start' or 'discard' one that never started. */
+      line: (op, id = null, value = null) => invoke('edit_line', { op, id, value }),
       revealPath: (path) => invoke('reveal_path', { path }),
       /** A line in the app log (playback stalls and the like). Never throws. */
       log: (line) => { try { invoke('ui_log', { line: String(line) }).catch(() => {}); } catch {} },

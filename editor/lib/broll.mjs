@@ -10,12 +10,23 @@ import path from 'node:path';
 import { dataRoot, loadSettings } from './config.mjs';
 import { probe, isVideo, isImage } from './media.mjs';
 import { FFMPEG, must, readJSON, writeJSON, hashKey, UserError, round3 } from './util.mjs';
+import { withLock } from './shared-state.mjs';
 
 export const brollDir = () => path.join(dataRoot(), 'editor', 'broll');
 const indexFile = () => path.join(brollDir(), 'index.json');
 
 export function loadIndex() { return readJSON(indexFile(), { version: 1, clips: {} }); }
 export function saveIndex(ix) { writeJSON(indexFile(), ix); }
+
+/** Changes the index as it is on disk now: other projects' agents describe and use clips at the same time. */
+function updateIndex(change) {
+  return withLock(indexFile(), () => {
+    const ix = loadIndex();
+    const r = change(ix);
+    saveIndex(ix);
+    return r;
+  });
+}
 
 function walk(dir, out = []) {
   let entries = [];
@@ -32,7 +43,7 @@ function walk(dir, out = []) {
 async function contactSheet(file, duration, out) {
   // 6 frames across the clip, 2 rows of 3, 1280 wide, with the time of each frame burned into the file name order.
   const n = 6, times = Array.from({ length: n }, (_, i) => Math.max(0, (duration * (i + 0.5)) / n));
-  const tmp = `${out}.parts`;
+  const tmp = `${out}.parts-${process.pid}`;
   fs.mkdirSync(tmp, { recursive: true });
   for (let i = 0; i < n; i++) {
     await must(FFMPEG(), ['-v', 'error', '-y', '-ss', times[i].toFixed(2), '-i', file, '-frames:v', '1', '-vf', 'scale=420:236:force_original_aspect_ratio=decrease,pad=420:236:(ow-iw)/2:(oh-ih)/2:color=black', path.join(tmp, `${i}.jpg`)]);
@@ -48,6 +59,9 @@ export async function scan({ libraries = loadSettings().brollLibrary, log = () =
   const ix = loadIndex();
   fs.mkdirSync(path.join(brollDir(), 'sheets'), { recursive: true });
   let added = 0, changed = 0, done = 0;
+  // What this scan found, merged into whatever the index holds by then (a scan can take minutes).
+  let found = {};
+  const commit = () => { const patch = found; found = {}; return updateIndex((now) => { for (const [id, c] of Object.entries(patch)) now.clips[id] = { ...now.clips[id], ...c }; return now; }); };
   const seen = new Set();
   for (const lib of libraries) {
     if (!fs.existsSync(lib)) { log(`library not reachable: ${lib} (is the Media volume mounted?)`); continue; }
@@ -57,7 +71,7 @@ export async function scan({ libraries = loadSettings().brollLibrary, log = () =
       seen.add(id);
       let st; try { st = fs.statSync(file); } catch { continue; }
       const cur = ix.clips[id];
-      if (cur && cur.size === st.size && Math.round(cur.mtime) === Math.round(st.mtimeMs) && cur.sheet && fs.existsSync(cur.sheet)) { cur.path = file; continue; }
+      if (cur && cur.size === st.size && Math.round(cur.mtime) === Math.round(st.mtimeMs) && cur.sheet && fs.existsSync(cur.sheet)) { if (cur.path !== file) found[id] = { path: file }; continue; }
       if (done >= limit) continue;
       try {
         const pr = await probe(file);
@@ -66,8 +80,8 @@ export async function scan({ libraries = loadSettings().brollLibrary, log = () =
         const duration = pr.image ? 0 : pr.duration;
         const sheetTimes = pr.image ? [] : await contactSheet(file, duration, sheet);
         if (pr.image) await must(FFMPEG(), ['-v', 'error', '-y', '-i', file, '-vf', 'scale=1280:-2', sheet]);
-        ix.clips[id] = {
-          ...(cur || {}), id, path: file, library: lib, rel, name: path.basename(file), size: st.size, mtime: st.mtimeMs,
+        found[id] = {
+          id, path: file, library: lib, rel, name: path.basename(file), size: st.size, mtime: st.mtimeMs,
           kind: pr.image ? 'image' : 'video', duration: round3(duration), width: v?.width, height: v?.height, fps: v ? round3(v.fps) : null,
           orientation: v ? (v.width >= v.height ? 'landscape' : 'portrait') : null, hdr: v?.hdr || null, audio: !!pr.audio,
           sheet, sheetTimes, scannedAt: new Date().toISOString(),
@@ -75,28 +89,29 @@ export async function scan({ libraries = loadSettings().brollLibrary, log = () =
         if (cur) changed++; else added++;
         done++;
         log(`${cur ? 'updated' : 'added'} ${rel} (${Math.round(duration)} s)`);
-        if (done % 5 === 0) saveIndex(ix);
+        if (done % 5 === 0) commit();
       } catch (e) { log(`skipped ${rel}: ${e.message.split('\n')[0]}`); }
     }
   }
+  Object.assign(ix, commit());
   const missing = Object.values(ix.clips).filter((c) => !seen.has(c.id) && libraries.some((l) => c.library === l && fs.existsSync(l)));
-  for (const m of missing) m.missing = true;
-  saveIndex(ix);
+  for (const m of missing) { m.missing = true; found[m.id] = { missing: true }; }
+  if (missing.length) commit();
   return { added, changed, missing: missing.length, total: Object.keys(ix.clips).length, undescribed: Object.values(ix.clips).filter((c) => !c.description && !c.missing).map((c) => ({ id: c.id, name: c.rel, sheet: c.sheet, duration: c.duration })) };
 }
 
 export function describe(id, { text, tags = [], good, avoid } = {}) {
-  const ix = loadIndex();
-  const c = ix.clips[id];
-  if (!c) throw new UserError(`No B-roll clip ${id} (see cdedit broll list)`);
-  if (!text || text.length < 8) throw new UserError('Describe what is in the shot in a sentence: subject, action, setting, light, camera move.');
-  c.description = text.trim();
-  c.tags = [...new Set(tags.map((t) => t.trim().toLowerCase()).filter(Boolean))];
-  if (good) c.good = good; // [[start, end], ...] usable ranges (no shake, no focus hunting)
-  if (avoid) c.avoid = avoid;
-  c.describedAt = new Date().toISOString();
-  saveIndex(ix);
-  return c;
+  return updateIndex((ix) => {
+    const c = ix.clips[id];
+    if (!c) throw new UserError(`No B-roll clip ${id} (see cdedit broll list)`);
+    if (!text || text.length < 8) throw new UserError('Describe what is in the shot in a sentence: subject, action, setting, light, camera move.');
+    c.description = text.trim();
+    c.tags = [...new Set(tags.map((t) => t.trim().toLowerCase()).filter(Boolean))];
+    if (good) c.good = good; // [[start, end], ...] usable ranges (no shake, no focus hunting)
+    if (avoid) c.avoid = avoid;
+    c.describedAt = new Date().toISOString();
+    return c;
+  });
 }
 
 const tokens = (s) => String(s || '').toLowerCase().normalize('NFKD').replace(/[^\p{L}\p{N}\s]/gu, ' ').split(/\s+/).filter((w) => w.length > 1);
@@ -125,12 +140,13 @@ export function search(query, { limit = 8, orientation = 'landscape', minDuratio
 
 /** Remember that a clip was used in a project (so the next video prefers fresh shots). */
 export function markUsed(file, project) {
-  const ix = loadIndex();
-  const c = Object.values(ix.clips).find((k) => k.path === file);
-  if (!c) return;
-  c.usedIn = [...new Set([...(c.usedIn || []), project])];
-  c.uses = c.usedIn.length;
-  saveIndex(ix);
+  if (!Object.values(loadIndex().clips).some((k) => k.path === file)) return;
+  updateIndex((ix) => {
+    const c = Object.values(ix.clips).find((k) => k.path === file);
+    if (!c) return;
+    c.usedIn = [...new Set([...(c.usedIn || []), project])];
+    c.uses = c.usedIn.length;
+  });
 }
 
 export function list() {
