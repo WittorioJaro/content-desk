@@ -101,8 +101,8 @@ export function sampleScene(dir, id) {
  * Renders the examples the window can't draw itself (HTML scenes) into previews/, for the page. `onItem(item)` is
  * called as each is ready.
  */
-export async function exportPreviews(kit, { force = false, onItem = () => {} } = {}) {
-  const dir = path.join(kit.root, 'previews'), index = path.join(dir, 'index.json'), key = kit.theme?.key || '', old = readJSON(index, null);
+export async function exportPreviews(kit, { force = false, onItem = () => {}, dir = path.join(kit.root, 'previews') } = {}) {
+  const index = path.join(dir, 'index.json'), key = kit.theme?.key || '', old = readJSON(index, null);
   if (!force && old?.key === key && old.items.length === FILMED.length && old.items.every((x) => fs.existsSync(path.join(dir, x.video)))) return old.items;
   fs.mkdirSync(dir, { recursive: true });
   const items = [];

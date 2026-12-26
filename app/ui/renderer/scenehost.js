@@ -149,6 +149,8 @@ export function scene(o, folder, media, onLoad, stamp = '', look = brand, pinned
   });
   return null;
 }
+/** The house look's own background, on a canvas `scale` px per logical px. */
+export const houseBackground = (ctx, t, scale) => apiFor(null, 20, 30, scale).background(ctx, t);
 /** Lets go of the Brand page's scenes, all but those of the looks in `keep` (keys). */
 export function forget(keep = []) {
   for (const [key, entry] of scenes) if (entry.pinned && !keep.includes(entry.look?.key || '')) scenes.delete(key);

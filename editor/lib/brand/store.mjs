@@ -84,16 +84,19 @@ export function describe(id, { draft = false, settings = loadSettings() } = {}) 
   const m = special ? {} : meta(dir), root = draft ? path.join(dir, 'draft') : dir;
   const ready = special || fs.existsSync(path.join(root, 'tokens.json'));
   const kit = ready ? (special ? mirrorBrandKit(kitAt(root)) : kitAt(root)) : null, tokens = readJSON(path.join(root, 'tokens.json'), null);
-  const shots = readJSON(path.join(root, 'previews', 'index.json'), null), key = kit?.theme?.key || '';
+  const shotsDir = previewsDir(id, root), shots = readJSON(path.join(shotsDir, 'index.json'), null), key = kit?.theme?.key || '';
   return {
     id, name: id === 'house' ? 'Content Desk' : id === 'kit' ? 'My brand kit' : m.name || id,
     kind: special ? id : 'own', readOnly: special, ready, draft, root, version: m.version || 0, history: m.history || [], prompt: m.prompt || '',
     hasDraft: !special && fs.existsSync(path.join(dir, 'draft', 'tokens.json')), isDefault: defaultBrand(settings) === id,
     key, theme: kit && themeJson(kit), look: themeOf(tokens), logo: logoIn(root),
     loop: special && fs.existsSync(kit.backgroundLoop) ? kit.backgroundLoop : null,
-    previews: shots ? { current: shots.key === key, items: shots.items.map((x) => ({ ...x, video: path.join(root, 'previews', x.video), poster: path.join(root, 'previews', x.poster) })) } : null,
+    previews: shots ? { current: shots.key === key, items: shots.items.map((x) => ({ ...x, video: path.join(shotsDir, x.video), poster: path.join(shotsDir, x.poster) })) } : null,
   };
 }
+
+/** Where a brand's rendered examples are. The looks that are never written to have theirs beside the others. */
+export const previewsDir = (id, root) => (id === 'house' || id === 'kit' ? path.join(brandsDir(), '.previews', id) : path.join(root, 'previews'));
 
 export function listBrands(settings = loadSettings()) {
   let ids = [];

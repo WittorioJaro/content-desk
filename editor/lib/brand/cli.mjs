@@ -2,6 +2,7 @@
 // command means the draft of that brand), and by hand.
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
 import { UserError, readJSON, writeJSON } from '../util.mjs';
 import { DEFAULTS, kitAt, requireBrandKit, loadSettings } from '../config.mjs';
 import * as store from './store.mjs';
@@ -81,20 +82,20 @@ export async function brandCommand({ sub, pos, flags, out, log }) {
       return out(text, r);
     }
     case 'preview': {
-      const id = target(), kit = await kitOf(id);
+      const id = target(), kit = await kitOf(id), dir = store.previewsDir(id, kit.root);
       if (flags.only) {
-        const files = [], dir = path.join(kit.root, 'previews'), tmp = fs.mkdtempSync(path.join(process.env.CDEDIT_WORK || kit.root, '.look-'));
+        const files = [], tmp = fs.mkdtempSync(path.join(process.env.CDEDIT_WORK || os.tmpdir(), 'look-'));
         fs.mkdirSync(dir, { recursive: true });
         try {
           for (const s of String(flags.only).split(',')) { const at = sampleScene(tmp, s), f = path.join(dir, `look-${s}.png`); await sceneStill(at, flags.t != null ? Number(flags.t) : readJSON(path.join(at, 'scene.json')).duration * 0.72, f, { kit, width: 1280 }); files.push(f); }
         } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
         return out(files.join('\n'), files);
       }
-      const f = await brandBoard(kit, path.join(kit.root, 'previews', 'board.jpg'));
+      const f = await brandBoard(kit, path.join(dir, 'board.jpg'));
       return out(f, { file: f });
     }
     case 'export-previews': {
-      const id = target(), items = await exportPreviews(await kitOf(id), { force: !!flags.force, onItem: (x) => log(`rendered ${x.id}`) });
+      const id = target(), items = await exportPreviews(await kitOf(id), { force: !!flags.force, ...(id === 'house' || id === 'kit' ? { dir: store.previewsDir(id) } : {}), onItem: (x) => log(`rendered ${x.id}`) });
       return out(items.map((x) => x.video).join('\n'), store.describe(id, { draft }));
     }
     case 'status': { status(target(99), String(flags.message || '').slice(0, 200)); return out('ok'); }

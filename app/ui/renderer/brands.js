@@ -22,13 +22,14 @@ function loadFace(f, media) {
 const customs = new Map(); // theme key -> Promise of a brand's own background
 function loadCustom(theme, media) {
   if (!theme.custom) return null;
-  if (!customs.has(theme.key)) customs.set(theme.key, (async () => {
-    const r = await fetch(media(theme.custom, theme.key), { cache: 'no-store' });
+  const key = theme.customKey || theme.key; // other colors on the same background, while one is being picked
+  if (!customs.has(key)) customs.set(key, (async () => {
+    const r = await fetch(media(theme.custom, key), { cache: 'no-store' });
     if (!r.ok) throw new Error(`${r.status} for the background`);
     const url = URL.createObjectURL(new Blob([await r.text()], { type: 'text/javascript' }));
     try { return (await import(url)).default; } finally { URL.revokeObjectURL(url); }
-  })().catch((e) => { customs.delete(theme.key); throw e; }));
-  return customs.get(theme.key);
+  })().catch((e) => { customs.delete(key); throw e; }));
+  return customs.get(key);
 }
 
 /**
