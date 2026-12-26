@@ -6,7 +6,12 @@
 // media allowlist): the api and scenes as blob modules, the fonts
 // as FontFaces with the names the export registers ("Rubik 700", "Rubik Italic 600", "Fira Mono 500").
 
+// A video in a brand draws with that brand's "look" (brands.js): the scene's source is restyled as it loads, and
+// everything kept (scenes, apis) is kept per look.
+import { restyleScript, sceneTheme } from '../shared/restyle.mjs';
+
 let core = null;          // the api module
+let brand = null;         // the look scenes are drawn in, null for the house look
 let initP = null;
 let failed = null;
 let gen = 0;
@@ -88,6 +93,8 @@ export function reset() {
     try { document.fonts.delete(loadedFonts.pop()); } catch {}
   }
 }
+/** The look of the video being edited (null: the house look). */
+export function setBrand(look) { brand = look; }
 export const ANIMS = () => core?.ANIMS || ['default'];
 export const holdTime = (d) => core.holdTime(d);
 
@@ -96,39 +103,41 @@ async function loadImage(media, p) {
   return createImageBitmap(await r.blob());
 }
 
-function apiFor(media, duration, fps, scale, extra = {}) {
+function apiFor(media, duration, fps, scale, extra = {}, sc = null) {
   const { face = null, pipRect = null } = extra || {};
-  const k = `${duration}|${fps}|${scale}|${face ? `${face.x},${face.y},${face.h}` : ''}|${pipRect ? `${pipRect.x},${pipRect.y}` : ''}`;
+  const k = `${duration}|${fps}|${scale}|${face ? `${face.x},${face.y},${face.h}` : ''}|${pipRect ? `${pipRect.x},${pipRect.y}` : ''}|${sc?.look ? `${sc.look.key}${sc.theme === sc.look.theme ? '' : '|footage'}` : ''}`;
   if (!apis.has(k)) {
     if (apis.size > 60) apis.clear();
-    apis.set(k, core.makeApiCore({ loadImage: (p) => loadImage(media, p), duration, fps, scale, face, pipRect }));
+    apis.set(k, core.makeApiCore({ loadImage: (p) => loadImage(media, p), duration, fps, scale, face, pipRect, theme: sc?.theme || null, background: sc?.look?.paint || null }));
   }
   return apis.get(k);
 }
 
 export function prune(overlays = [], stampOf = null) {
   const active = new Set(overlays.filter(o => o.scene).map((o) => keyOf(o, stampOf?.(o))));
-  for (const key of scenes.keys()) if (!active.has(key)) scenes.delete(key);
+  for (const [key, entry] of scenes) if (!active.has(key) && !entry.pinned) scenes.delete(key);
 }
-const keyOf = (o, stamp = '') => `${o.scene}|${o.rendered ?? ''}|${o.renderedAt ?? ''}|${o.file ?? ''}|${stamp || ''}`;
+const keyOf = (o, stamp = '', look = brand) => `${look?.key || ''}|${o.scene}|${o.rendered ?? ''}|${o.renderedAt ?? ''}|${o.file ?? ''}|${stamp || ''}`;
 
 /**
  * The scene of an overlay, loading it if needed: { mod, cfg, dir, fields, defaults } or null while loading.
- * `folder` is the project folder (o.scene is relative to it). `onLoad` is called once it's there.
+ * `folder` is the project folder (o.scene is relative to it). `onLoad` is called once it's there. `look`: another
+ * look than the edited video's (the Brand page); such a scene stays until `forget`.
  */
-export function scene(o, folder, media, onLoad, stamp = '') {
+export function scene(o, folder, media, onLoad, stamp = '', look = brand, pinned = false) {
   if (!core || !o.scene) return null;
-  const k = keyOf(o, stamp);
+  const k = keyOf(o, stamp, look);
   const cur = scenes.get(k);
   if (cur) return cur.mod ? cur : null;
-  const entry = { mod: null, boxes: new Map() };
+  const entry = { mod: null, boxes: new Map(), look, theme: null, pinned };
   scenes.set(k, entry);
   (async () => {
     const file = o.scene.startsWith('/') ? o.scene : `${folder}/${o.scene}`;
     const dir = file.replace(/\/[^/]+$/, '');
     const bust = stamp || o.renderedAt || o.rendered || '';
     const [src, cfgText] = await Promise.all([text(media(file, bust)), text(media(`${dir}/scene.json`, bust)).catch(() => '{}')]);
-    const mod = await importText(src);
+    if (look) entry.theme = sceneTheme(look.theme, src);
+    const mod = await importText(look ? restyleScript(src, entry.theme) : src);
     if (typeof mod.default !== 'function') throw new Error(`${o.scene} has no render function`);
     let cfg = {}; try { cfg = JSON.parse(cfgText); } catch {}
     Object.assign(entry, { mod, cfg, dir, fields: mod.fields || mod.meta?.fields || null, defaults: mod.defaults || {} });
@@ -139,6 +148,10 @@ export function scene(o, folder, media, onLoad, stamp = '') {
     setTimeout(() => { if (scenes.get(k) === entry) scenes.delete(k); }, 2000);
   });
   return null;
+}
+/** Lets go of the Brand page's scenes, all but those of the looks in `keep` (keys). */
+export function forget(keep = []) {
+  for (const [key, entry] of scenes) if (entry.pinned && !keep.includes(entry.look?.key || '')) scenes.delete(key);
 }
 export function sceneError(o, stamp = '') { return scenes.get(keyOf(o, stamp))?.error || null; }
 /** Why a scene can't draw its current props (an image that isn't there), or null. */
@@ -155,7 +168,7 @@ function setupFor(sc, o, props, media, fps) {
     sc.setupKey = k;
     sc.setupDone = false;
     sc.setupError = null;
-    sc.setupP = Promise.resolve(sc.mod.setup(apiFor(media, o.dur, fps, 1), props, { dir: sc.dir }))
+    sc.setupP = Promise.resolve(sc.mod.setup(apiFor(media, o.dur, fps, 1, {}, sc), props, { dir: sc.dir }))
       .then(() => { sc.setupDone = true; sc.boxes.clear(); }, (e) => {
         sc.setupError = e;
         setTimeout(() => { if (sc.setupKey === k && !sc.setupDone) sc.setupKey = null; }, 2000);
@@ -178,7 +191,7 @@ export function box(o, sc, media, fps, extra) {
   const cw = 480, ch = 270;
   const cv = new OffscreenCanvas(cw, ch), c = cv.getContext('2d', { willReadFrequently: true });
   c.setTransform(cw / core.W, 0, 0, cw / core.W, 0, 0);
-  try { sc.mod.default(c, core.holdTime(o.dur), apiFor(media, o.dur, fps, cw / core.W, extra), props); } catch (e) { console.warn(e); }
+  try { sc.mod.default(c, core.holdTime(o.dur), apiFor(media, o.dur, fps, cw / core.W, extra, sc), props); } catch (e) { console.warn(e); }
   const b = core.alphaBounds(c, cw, ch);
   if (sc.boxes.size > 30) sc.boxes.clear();
   sc.boxes.set(k, b);
@@ -193,7 +206,7 @@ export function draw(ctx, o, sc, t, scale, media, fps, onReady, extra) {
   const props = propsOf(o, sc);
   const wait = setupFor(sc, o, props, media, fps);
   if (wait) { wait.then(onReady, () => {}); return false; }
-  const api = apiFor(media, o.dur, fps, scale, extra);
+  const api = apiFor(media, o.dur, fps, scale, extra, sc);
   const el = o.transform || o.anim ? { transform: o.transform, anim: o.anim, box: box(o, sc, media, fps, extra) || undefined } : null;
   ctx.save();
   ctx.globalAlpha = 1; ctx.filter = 'none';

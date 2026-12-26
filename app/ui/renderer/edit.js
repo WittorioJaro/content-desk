@@ -14,6 +14,8 @@ import * as HS from '../shared/house-style.mjs';
 import * as CAP from '../shared/captions.mjs';
 import * as Host from './scenehost.js';
 import { interacting, onSettle } from './stable.js';
+import * as Brands from './brands.js';
+import { lighter } from '../shared/theme.mjs';
 import { createPlayer, webCodecsSupported } from './player.js';
 
 const desk = window.desk;
@@ -101,6 +103,44 @@ function derive({ preview = false } = {}) {
   if (!preview) syncEngine();
 }
 
+// ---------- the video's brand ----------
+// `edit.brand` (an id from the Brand page; none: this Mac's kit). Its look draws the live graphics; its key tells which
+// rendered ones are in another brand's colors. Until it's known (undefined) nothing is called stale.
+let look = null, brandKey, brandLoaded = null;
+let brandList = null;       // [{ id, name, isDefault, ready }] for the pickers; null until asked (or on an older host)
+async function syncBrand({ force = false } = {}) {
+  if (!edit || !S?.toolkit?.ok) return;
+  const want = `${S.mediaBase}|${edit.brand || 'kit'}`;
+  if (brandLoaded === want && !force) return;
+  brandLoaded = want;
+  let r = await Brands.run('show', edit.brand || 'kit');
+  // A style that was removed: the export falls back to this Mac's kit, so the window does too.
+  if (!r.ok && !r.unsupported && edit?.brand) r = await Brands.run('show', 'kit');
+  if (brandLoaded !== want || !edit) return;
+  if (!r.ok) { brandLoaded = null; if (!r.unsupported) console.warn('brand', r.error); return; }
+  const next = await Brands.lookOf(r.data.theme, media).catch((e) => { console.warn('brand', e); return null; });
+  if (brandLoaded !== want || !edit) return;
+  if (brandKey === r.data.key && (look?.key || '') === (next?.key || '')) return;
+  look = next; brandKey = r.data.key;
+  Host.setBrand(look);
+  if (!built) return;
+  E.pip.style.borderColor = look ? `color-mix(in srgb, ${lighter(look.theme)} 92%, transparent)` : '';
+  buildOverlayEls(); renderTimeline(); gfxDirty = true; frame(true); renderSide(); renderExport();
+  queueRerenders();
+}
+async function loadBrandList(then) {
+  const r = await Brands.run('list');
+  brandList = r.ok ? r.data.filter((b) => b.ready) : [];
+  then?.();
+}
+/** A menu of brands. `value` null means the default; `onPick(brand)`. */
+function brandSelect(value, onPick) {
+  const s = h('select', 'ev-select');
+  for (const b of brandList || []) { const o = h('option', '', b.name); o.value = b.id; s.append(o); }
+  s.value = value || brandList?.find((b) => b.isDefault)?.id || '';
+  s.addEventListener('change', () => onPick(brandList.find((b) => b.id === s.value)));
+  return s;
+}
 const goTo = (step) => document.querySelector(`#steps .step[data-step="${step}"]`)?.click();
 
 // ---------- loading ----------
@@ -201,6 +241,7 @@ async function load(fresh) {
 function adopt(e) {
   edit = e;
   derive();
+  syncBrand();
   if (sel && !findSel()) sel = null;
   loadWords();
   if (built) {
@@ -344,7 +385,7 @@ function parseBrief(md) {
 function composeBrief(b) {
   const st = STYLES[b.style];
   const yes = (k) => (b[k] ? 'yes' : 'no');
-  return `# Edit brief\n\nStyle: **${b.style}** (${st.blurb})\n\n- Zooms: ${yes('zooms')}\n- Graphics, titles and lower thirds: ${yes('graphics')}\n- B-roll: ${yes('broll')}\n- Screen recordings: ${yes('screens')}\n\n## Instructions\n${b.text.trim() || '(none)'}\n`;
+  return `# Edit brief\n\nStyle: **${b.style}** (${st.blurb})${b.brand ? `\nBrand: **${b.brand.name}** (${b.brand.id})` : ''}\n\n- Zooms: ${yes('zooms')}\n- Graphics, titles and lower thirds: ${yes('graphics')}\n- B-roll: ${yes('broll')}\n- Screen recordings: ${yes('screens')}\n\n## Instructions\n${b.text.trim() || '(none)'}\n`;
 }
 let briefDraft = null;
 let resumeDraft = '';
@@ -719,6 +760,15 @@ function renderBrief() {
     extras.append(t);
   }
   card.append(extras);
+  const brandRow = h('div', 'ev-row ev-brandrow');
+  const paintBrands = () => {
+    if (!(brandList?.length > 1)) return;
+    b.brand = brandList.find((x) => x.id === (b.brand?.id || edit?.brand)) || brandList.find((x) => x.isDefault) || null;
+    brandRow.replaceChildren(h('span', 'ev-hint', 'Brand'), brandSelect(b.brand?.id, (x) => { b.brand = x; }));
+  };
+  paintBrands();
+  loadBrandList(paintBrands);
+  card.append(brandRow);
   const mediaRow = h('div', 'ev-row');
   mediaRow.append(button('ev-btn ghost sm', 'Open project folder', () => showProjectFolder(projectId), { ic: 'folder' }),
     h('span', 'ev-hint', 'Add B-roll and screen recordings here before starting, or paste them below. The editor will check them against the transcript.'));
@@ -2252,7 +2302,7 @@ function drawGfx() {
   liveFullOpaque = nextLiveFullOpaque;
   syncArollVisibility();
   if (capOn && w > 0) {
-    CAP.drawCaptions(ctxs.over, T, cues, { style: CAP.captionSettings(edit).style, scale: w / 1920 });
+    CAP.drawCaptions(ctxs.over, T, cues, { style: CAP.captionSettings(edit).style, scale: w / 1920, theme: look?.theme || null });
     gfxDirty = true;
   }
   placeSelBox();
@@ -2800,7 +2850,7 @@ function renderTimeline() {
     bl.classList.add(`k-${o.kind}`);
     if (o.user) bl.classList.add('mine');
     if (o.anchorCut) bl.classList.add('moved');
-    if (rendering.has(o.id) || TL.needsRender(o)) bl.classList.add('rendering');
+    if (rendering.has(o.id) || TL.needsRender(o, brandKey)) bl.classList.add('rendering');
     bl.title = `${o.label || o.id} · ${KIND_NAME[o.kind] || o.kind} · ${tc(o.start)}–${tc(o.end)}${o.note ? `\n${o.note}` : ''}`;
     if (o.layer === 'over') { bl.style.top = `${3 + laneOf.get(o.id) * laneH}px`; bl.style.height = `${laneH - 4}px`; bl.style.bottom = 'auto'; }
     (o.layer === 'over' ? E.rows.over : E.rows.full).append(bl);
@@ -3121,6 +3171,7 @@ function humanize(msg) {
 function apply(next, { side = true } = {}) {
   edit = next;
   derive();
+  syncBrand();
   loadWords();
   Host.prune(edit.overlays, assetStamp);
   buildOverlayEls();
@@ -3136,7 +3187,7 @@ function restore(snap) {
   const x = JSON.parse(snap);
   for (const o of x.overlays || []) {
     const cur = (edit.overlays || []).find((c) => c.id === o.id);
-    if (cur && o.scene) for (const k of ['file', 'preview', 'rendered', 'renderedAt', 'renderKey', 'previewOnly', 'masterRenderKey']) { if (cur[k] === undefined) delete o[k]; else o[k] = cur[k]; }
+    if (cur && o.scene) for (const k of ['file', 'preview', 'rendered', 'renderedAt', 'renderKey', 'previewOnly', 'masterRenderKey', 'brandKey', 'masterBrandKey']) { if (cur[k] === undefined) delete o[k]; else o[k] = cur[k]; }
   }
   x.rev = edit.rev + 1;
   return x;
@@ -3161,7 +3212,7 @@ let savedContent = null;
 let conflictGeneration = 0;
 let pendingSaves = 0;
 let saveError = null;     // why the last save didn't land (null: everything you did is on disk)
-const RENDER_FIELDS = ['file', 'preview', 'rendered', 'renderedAt', 'renderKey', 'minDur', 'previewOnly', 'masterRenderKey'];
+const RENDER_FIELDS = ['file', 'preview', 'rendered', 'renderedAt', 'renderKey', 'minDur', 'previewOnly', 'masterRenderKey', 'brandKey', 'masterBrandKey'];
 // Only merge background scene renders. A finished agent may have also changed cuts or timing.
 function contentKey(e) {
   const { rev, updatedAt, ...content } = e;
@@ -3239,17 +3290,18 @@ async function saveNow(pid, snapshot, targetRemote, generation) {
 // preview is rendered here (seconds, not a 4K master on every drag): the export makes the masters it needs.
 const renderTimers = new Map();
 const failedRenders = new Map();
-const renderFailed = o => failedRenders.get(o.id)?.key === TL.renderKey(o);
-const failedScene = () => edit?.overlays?.find(o => TL.needsRender(o) && renderFailed(o));
+const failKey = o => TL.renderKey(o) + (brandKey || '');
+const renderFailed = o => failedRenders.get(o.id)?.key === failKey(o);
+const failedScene = () => edit?.overlays?.find(o => TL.needsRender(o, brandKey) && renderFailed(o));
 function queueRerenders() {
   if (!edit || locked()) return;
   for (const o of edit.overlays || []) {
-    if (!TL.needsRender(o) || renderFailed(o) || rendering.has(o.id) || renderQueue.includes(o.id)) continue;
+    if (!TL.needsRender(o, brandKey) || renderFailed(o) || rendering.has(o.id) || renderQueue.includes(o.id)) continue;
     clearTimeout(renderTimers.get(o.id));
     renderTimers.set(o.id, setTimeout(() => { renderTimers.delete(o.id); if (!renderQueue.includes(o.id)) renderQueue.push(o.id); pumpRenders(); }, 1200));
   }
 }
-const rendersPending = () => !!(rendering.size || renderQueue.length || renderTimers.size || (edit?.overlays || []).some((o) => TL.needsRender(o)));
+const rendersPending = () => !!(rendering.size || renderQueue.length || renderTimers.size || (edit?.overlays || []).some((o) => TL.needsRender(o, brandKey)));
 async function pumpRenders() {
   if (pumpRenders.busy || !renderQueue.length) return;
   pumpRenders.busy = true;
@@ -3258,7 +3310,7 @@ async function pumpRenders() {
     while (renderQueue.length && projectId === pid && edit) {
       const id = renderQueue.shift();
       const o = (edit.overlays || []).find((x) => x.id === id);
-      if (!o || !TL.needsRender(o)) continue;
+      if (!o || !TL.needsRender(o, brandKey)) continue;
       rendering.add(id); renderTimeline();
       try {
         await saving;
@@ -3268,7 +3320,7 @@ async function pumpRenders() {
         failedRenders.delete(id);
       } catch (e) {
         if (projectId === pid) {
-          failedRenders.set(id, {key:TL.renderKey(o), message:String(e?.message || e)});
+          failedRenders.set(id, {key:failKey(o), message:String(e?.message || e)});
           toast(`Couldn’t render ${o.label || id}: ${e?.message || e}`, 'error');
         }
       } finally {
@@ -3745,7 +3797,7 @@ function inspector(it) {
   }
   const isZoom = sel.type === 'zoom';
   top.append(h('span', `ev-badge k-${isZoom ? 'zoom' : it.kind}`, isZoom ? 'Zoom' : it.user && it.scene ? 'Your element' : KIND_NAME[it.kind] || it.kind));
-  if (!isZoom && (rendering.has(it.id) || TL.needsRender(it))) top.append(h('span', 'ev-badge busy', rendering.has(it.id) ? 'Rendering…' : 'Changed'));
+  if (!isZoom && (rendering.has(it.id) || TL.needsRender(it, brandKey))) top.append(h('span', 'ev-badge busy', rendering.has(it.id) ? 'Rendering…' : 'Changed'));
   sec.append(top, h('h3', 'ev-title', isZoom ? `${it.style === 'punch' ? 'Punch-in' : 'Push-in'}` : it.label || it.id));
   if (!isZoom && it.anchorCut) sec.append(h('p', 'ev-warn', 'The moment this was placed on was cut, so it moved to the next kept moment.'));
   if (!isZoom && it.scene) sec.append(...elementControls(it));
@@ -3817,7 +3869,7 @@ function slider(min, max, step, value, fmt, onInput) {
 /** The controls of a scene element: its text and style (the scene's fields), size and place, animation. */
 function elementControls(it) {
   const out = [];
-  if (it.scene?.endsWith('.html')) return [h('p','ev-hint', TL.needsRender(it) ? 'Preparing animation…' : 'Rendered motion graphic')];
+  if (it.scene?.endsWith('.html')) return [h('p','ev-hint', TL.needsRender(it, brandKey) ? 'Preparing animation…' : 'Rendered motion graphic')];
   const st = assetStamp(it);
   const sc = Host.ready() ? Host.scene(it, S.folder, media, () => renderSide(), st) : null;
   if (!sc) {
@@ -3944,7 +3996,7 @@ function renderExport() {
     const msg = exportState.message || 'Exporting…';
     if (exportLive.line.textContent !== msg) exportLive.line.textContent = msg;
   }
-  const key = JSON.stringify([!!busy, codec, edit.captions || null, edit.width, edit.height, lay.duration, fps(), effStyle, styleInfo, locked(), rendersPending(), exportState?.error, exportState?.file, (S.exports || []).slice(0, 4)]);
+  const key = JSON.stringify([!!busy, codec, edit.brand || null, brandList?.map((b) => b.id + b.name), edit.captions || null, edit.width, edit.height, lay.duration, fps(), effStyle, styleInfo, locked(), rendersPending(), exportState?.error, exportState?.file, (S.exports || []).slice(0, 4)]);
   if (key === exportKey || held(p)) return;
   exportKey = key;
   exportLive = null;
@@ -3955,6 +4007,12 @@ function renderExport() {
     seg.append(button(codec === k ? 'on' : '', name, () => { codec = k; store.set('editCodec', k); renderExport(); }, { title: tip }));
   }
   p.append(field('Format', seg));
+  if (!brandList) loadBrandList(() => { exportKey = ''; renderExport(); });
+  else if (brandList.length > 1) {
+    const s = brandSelect(edit.brand || (brandList.some((b) => b.id === 'kit') ? 'kit' : 'house'), (b) => { change((e) => { if (b.id === 'kit') delete e.brand; else e.brand = b.id; }); });
+    s.disabled = locked();
+    p.append(field('Brand', s));
+  }
   // Burned-in captions: off unless asked for (the house style keeps them off; they're for short-form cuts).
   const capSeg = h('div', 'ev-seg');
   const capNow = edit.captions?.style || 'off';
@@ -4258,6 +4316,11 @@ desk.edit.onRun((ev) => {
     if (p.message) exportState.message = p.message;
     if (current === 'editor') renderExport();
   } catch {}
+});
+
+desk.brand?.onChanged((ev) => {
+  brandList = null;
+  if (visible && S && isMatchingEventSource(ev)) { exportKey = ''; syncBrand({ force: true }); }
 });
 
 desk.edit.onMotion?.(async ({id,tpl,props}) => {

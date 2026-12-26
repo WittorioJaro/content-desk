@@ -101,6 +101,14 @@
       onRun: on('edit:run'),
       onResync: on('edit:resync'),
     },
+    // Brands (brandjob.rs), on the Mac that edits. See brands.js for the requests.
+    brand: {
+      call: (op, payload = {}) => invoke('brand_call', { op, payload }),
+      onJob: on('brand:job'),
+      onLog: on('brand:log'),
+      onDraft: on('brand:draft'),
+      onChanged: on('brand:changed'),
+    },
     // Files in the project folder (projectfiles.rs), here or on the Mac this one edits on.
     files: {
       list: (id, dir = '') => invoke('files_list', { id, dir }),
