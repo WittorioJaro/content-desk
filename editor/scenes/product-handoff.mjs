@@ -1,5 +1,6 @@
 // Show one app delegating work to another. props: { items: ["OpenBot", "T3 Code"] }
 export const meta = { duration: 6, layer: 'full', label: 'product handoff' };
+export const cues = [{ kind: 'in', at: '.12' }, { kind: 'move', at: '.95' }, { kind: 'pop', at: '1.46' }];
 export const catalog = {
   category: 'process', family: 'app-handoff', motion: 'arrow-reveal',
   tags: ['handoff', 'integration', 'apps', 'delegation', 'threads', 'workflow'],

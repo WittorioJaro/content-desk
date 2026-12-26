@@ -1,6 +1,7 @@
 // Title over the A-roll: one line, ≤ 6 words, one *accent* word. Rises in, holds, eases out at the end.
 // props: { text: "how much it *costs*", align: "left" | "center" | "right", y: 0.78 (0..1 of the frame height), size: 72 }
 export const meta = { duration: 3.5, layer: 'over', label: 'title' };
+export const cues = [{ kind: 'in', at: '.12' }];
 export const fields = [
   { key: 'text', type: 'text', label: 'Text' },
   { key: 'font', type: 'select', label: 'Font', options: [['rubik', 'Rubik'], ['rubik-italic', 'Rubik Italic'], ['mono', 'Fira Mono']] },

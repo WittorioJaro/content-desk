@@ -2,6 +2,7 @@
 // resize. props: { text: "your *words*" (a second line after \n), font: rubik | rubik-italic | mono, weight,
 // size, color: cream | orange | white | ink, align, backdrop: shadow | pill | none }
 export const meta = { duration: 3, layer: 'over', label: 'text' };
+export const cues = [{ kind: 'in', at: '.12' }];
 export const fields = [
   { key: 'text', type: 'text', label: 'Text', multiline: true },
   { key: 'font', type: 'select', label: 'Font', options: [['rubik', 'Rubik'], ['rubik-italic', 'Rubik Italic'], ['mono', 'Fira Mono']] },

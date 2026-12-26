@@ -37,6 +37,7 @@ const SSE_KEEPALIVE: Duration = Duration::from_secs(15);
 
 const ALLOWED_REMOTE_RUN_CMDS: &[&str] = &[
     "flat", "strip", "graphic", "proxy", "assets", "render", "gallery", "archive", "publish",
+    "sound",
 ];
 
 // ---- Config ------------------------------------------------------------------------------------------------
@@ -286,6 +287,15 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 fn allowed_remote_run(args: &[String]) -> bool {
+    // `sound` takes files (import, use): from another Mac only ones inside the project, not any path on this one.
+    if args.first().map(String::as_str) == Some("sound")
+        && args.iter().skip(1).any(|a| {
+            let v = a.strip_prefix("--").and_then(|f| f.split_once('=')).map_or(a.as_str(), |(_, v)| v);
+            v.starts_with('/') || v.starts_with('~') || v.split(['/', '\\']).any(|part| part == "..")
+        })
+    {
+        return false;
+    }
     args.first().map(|s| ALLOWED_REMOTE_RUN_CMDS.contains(&s.as_str())).unwrap_or(false)
 }
 

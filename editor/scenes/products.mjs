@@ -1,5 +1,6 @@
 // Installed app icons or verified logos. props: { items: ["T3 Code", "OpenBot"] } or [{label, detail?, image?}] inside items.
 export const meta = { duration: 6, layer: 'full', label: 'products' };
+export const cues = [{ kind: 'pop', at: '.1+i*.19', each: 'items' }];
 export const catalog = {
   category: 'ui', family: 'logo-cards', motion: 'staggered-cards',
   tags: ['brands', 'logos', 'product', 'subscriptions', 'apps', 'tools'],

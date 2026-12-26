@@ -1,6 +1,7 @@
 // Chapter card (full frame): index number and a ≤ 6 word headline with one *accent* word. For moving to a new
 // part of the video. props: { index: 2, text: "how much it *costs*", icon?: "coin" }
 export const meta = { duration: 3, layer: 'full', label: 'chapter' };
+export const cues = [{ kind: 'in', at: '.12' }];
 export const fields = [
   { key: 'index', type: 'number', label: 'Number', min: 1, max: 99, step: 1 },
   { key: 'text', type: 'text', label: 'Headline' },

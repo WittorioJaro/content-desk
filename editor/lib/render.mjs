@@ -20,7 +20,8 @@ import { createCanvas } from '@napi-rs/canvas';
 import { layout, resolveOverlays, resolveZooms, check, syncPieces, faceFocus, pipCrop, pipLayout, PIP, fullTransitionPlan, overlaySpeed } from '../../app/ui/shared/timeline.mjs';
 import { HOUSE_STYLE, resolveStyle } from '../../app/ui/shared/house-style.mjs';
 import { captionSettings } from '../../app/ui/shared/captions.mjs';
-import { cuesFor, captionTrack } from './captions.mjs';
+import { cuesFor, captionTrack, loadWords } from './captions.mjs';
+import { mixSounds, levelMix, soundsIn } from './sound/mix.mjs';
 
 export function fpsRational(fps) {
   for (const [v, r] of [[23.976, '24000/1001'], [29.97, '30000/1001'], [59.94, '60000/1001']]) if (Math.abs(fps - v) < 0.01) return r;
@@ -510,6 +511,19 @@ export async function renderAudio(ctx, outWav, { log, from = 0, to = null, cache
       fs.renameSync(mixed, outWav);
     } finally {
       fs.rmSync(mixed, { force: true });
+    }
+  }
+  // Music and effects, under all of it. Part of a video is only limited: its loudness is the whole video's.
+  if (soundsIn(edit, lay, ctx.ovs, from, end).length) {
+    log?.('audio: adding music and effects');
+    const mixed = outWav.replace(/\.wav$/, '.sounds.wav'), leveled = outWav.replace(/\.wav$/, '.leveled.wav');
+    try {
+      await mixSounds(ctx.P, edit, { lay, ovs: ctx.ovs, words: loadWords(ctx.P, edit), voice: outWav, out: mixed, from, end });
+      const m = await levelMix(mixed, leveled, { lufs: audio.lufs, truePeak: audio.truePeak, level: !(from > 0 || to != null) });
+      fs.renameSync(leveled, outWav);
+      Object.assign(res, m);
+    } finally {
+      for (const f of [mixed, leveled]) fs.rmSync(f, { force: true });
     }
   }
   return { ...res, duration: to == null ? lay.duration : duration };

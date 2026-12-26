@@ -34,12 +34,15 @@ import { findFace } from '../lib/face.mjs';
 import { readWav16k, alignReference } from '../lib/refalign.mjs';
 import { mergeRanges, scoreCut, scoreMarkdown } from '../lib/cutscore.mjs';
 import { emptyEdit, layout, resolveOverlays, resolveZooms, outToSrc, srcToOut, check, fixSlivers, fixPushZooms, sceneContext, removeItem, syncPieces, splitClip, removeRange, removeClip, trimClip, cutsKey, needsRender, needsMasterRender, renderKey, VERSION, KINDS, OVERLAY_STYLES, PIP_POSITIONS, PIP_SHAPES, CAPTION_STYLES } from '../../app/ui/shared/timeline.mjs';
+import { resolveSounds } from '../../app/ui/shared/sounds.mjs';
+import { soundCommand, applySound, describeSound, SOUND_FLAGS } from '../lib/sound/commands.mjs';
+import { previewSounds, picture as soundPicture } from '../lib/sound/preview.mjs';
 import { HOUSE_STYLE, defaultStyleFields, isStylePath, houseValueForPath, validateStyleValue, inspectHouseStyle, recordStyleOverride, resetToHouseStyle } from '../../app/ui/shared/house-style.mjs';
 
 // ---- args -----------------------------------------------------------------------------------------------
 
 // Flags that never take a value, so `graphic render --preview g1` doesn't swallow the id.
-const SWITCHES = new Set(['all-stale', 'preview', 'quick', 'full', 'force', 'no-changes']);
+const SWITCHES = new Set(['all-stale', 'preview', 'quick', 'full', 'force', 'no-changes', 'no-loop', 'no-duck', 'to-end', 'favorite', 'no-favorite', 'no-link']);
 
 function parseArgs(argv) {
   const pos = [], flags = {};
@@ -98,6 +101,7 @@ async function overlayFiles(P, edit) {
     if (!fs.existsSync(f)) { if (onOfflineDrive(f)) offline.push(`${o.id} (${o.file})`); else files[o.file] = null; return; }
     try { const pr = await probe(f); files[o.file] = { duration: pr.duration, image: pr.image }; } catch { files[o.file] = null; }
   });
+  for (const s of edit.sounds || []) if (s.file && !fs.existsSync(P.abs(s.file))) files[s.file] = null;
   return { files, offline };
 }
 /** How long each overlay's file is (id -> seconds), so snapping its edges never runs past the end of it. */
@@ -109,7 +113,7 @@ function fileLengths(edit, files) {
 const offlineWarning = (offline) => (offline.length ? [`on a drive that isn't connected (fine to edit; connect it to export): ${offline.join(', ')}`] : []);
 /** An id nothing on the timeline uses yet: prefix + the lowest free number. */
 function freeId(edit, prefix) {
-  const ids = new Set([...(edit.overlays || []), ...(edit.zooms || []), ...(edit.clips || [])].map((x) => x.id));
+  const ids = new Set([...(edit.overlays || []), ...(edit.zooms || []), ...(edit.clips || []), ...(edit.sounds || [])].map((x) => x.id));
   let n = 1;
   while (ids.has(`${prefix}${n}`)) n++;
   return `${prefix}${n}`;
@@ -353,7 +357,7 @@ function applySet(edit, entries, f) {
   const reason = typeof f.reason === 'string' ? f.reason.trim() : '';
   const recorded = [];
   for (const [k, v] of entries) {
-    if (/^(clips|overlays|zooms|sources|version|rev|houseStyle|styleOverrides)$/.test(k)) {
+    if (/^(clips|overlays|zooms|sounds|sources|version|rev|houseStyle|styleOverrides)$/.test(k)) {
       throw new UserError(`set doesn't replace ${k} wholesale; use the specific commands`);
     }
     if (isStylePath(k)) {
@@ -398,6 +402,7 @@ const OP_FLAGS = {
   remove: '',
   clip: 'at from to in out',
   set: 'override reason',
+  sound: SOUND_FLAGS,
 };
 /** One batch operation, checked: { op, id, f } with f shaped like the command's flags. */
 function readOp(item) {
@@ -411,6 +416,7 @@ function readOp(item) {
     const k = key.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`);
     if (!known.includes(k)) throw new UserError(`${op} doesn't take "${key}"${known[0] ? ` (it takes ${known.join(', ')})` : ''}`);
     if (v === false && k === 'sync') f.sync = 'false';
+    else if (v === false && op === 'sound' && ['loop', 'duck', 'to-end'].includes(k)) f[k] = 'false';
     else if (v != null && v !== false) f[k] = v;
   }
   if (f.at && typeof f.at === 'object') f.at = `${f.at.src}@${f.at.t}`;
@@ -555,6 +561,28 @@ async function renderMasters(P, edit) {
 
 // ---- commands -------------------------------------------------------------------------------------------
 
+/** What lib/sound/commands.mjs needs from here. */
+const soundTools = {
+  out, log, loadEdit, saveEdit,
+  project: () => requireProject(projectDir()),
+  projectOrNull: () => { try { return requireProject(projectDir()); } catch { return null; } },
+  hasEdit: (P) => fs.existsSync(P.timeline),
+  at: (P, edit) => ({ resolveAt: (f) => resolveAt(P, edit, f) }),
+  /** Saves unless the change broke something that was fine before. */
+  finish(P, edit, ids) {
+    const before = new Set(check(readJSON(P.timeline)).errors), bad = check(edit).errors.filter((e) => !before.has(e) || ids.some((id) => e.includes(`sound ${id}:`)));
+    if (bad.length) throw new UserError(`that would make edit.json invalid, so nothing was changed:\n- ${bad.join('\n- ')}`);
+    saveEdit(P, edit);
+  },
+  notes: (edit, ids) => check(edit).warnings.filter((w) => /sound|effect|music/.test(w) && (ids.some((id) => new RegExp(`(^|[^\\w-])${id}(?![\\w-])`).test(w)) || /effects in the/.test(w))).map((w) => `  ⚠ ${w}`),
+  picture: soundPicture,
+  async preview(P, edit) {
+    const T = flags.at != null || flags.say ? srcToOut(layout(edit), await resolveAt(P, edit, flags)).t : 0;
+    const r = await previewSounds(P, edit, { from: T, dur: flags.dur ? num(flags.dur, 'dur') : 12 });
+    out(r.text, r.data);
+  },
+};
+
 const commands = {
   async help() {
     out(`cdedit: Content Desk's video editing toolkit (workflow: ${path.join(EDITOR_ROOT, '../agents/content-desk-edit/SKILL.md')})
@@ -596,7 +624,7 @@ Placing
   remove ID
   batch --ops JSON                                  several changes in one go (all or nothing; JSON on stdin works too):
            [{"op":"place","id":"g1","at":"A1@12"}, {"op":"zoom","at":"out@40","dur":3,"to":1.15},
-            {"op":"remove","id":"b2"}, {"op":"clip","action":"remove|split|trim",...}, {"op":"set","values":{...}}]
+            {"op":"remove","id":"b2"}, {"op":"sound","action":"add","sound":"pop-soft","on":"g1","offset":0.4}, {"op":"clip","action":"remove|split|trim",...}, {"op":"set","values":{...}}]
            (same names as the commands' flags)
 
 Graphics (brand scenes, rendered with the motion kit)
@@ -610,6 +638,14 @@ Graphics (brand scenes, rendered with the motion kit)
                                                     preview + poster.jpg + beat-aware sheet.jpg + pixel QA, and the
                                                     full-size master (--full; agents get previews by default, and
                                                     the final export makes the masters it needs)
+
+Music and effects (cdedit sound help: all of it; gain is dB against the voice)
+  sound list ["words"] [--kind music|sfx]           the library
+  sound add ID|FILE --at T|--say "words"|--on OVERLAY [--offset S] [--gain dB]    put one on the timeline
+  sound auto [ID ...]                               fitting effects on the graphics' own beats
+  sound show | move | set | remove | attach | detach    what's there, and changing it
+  sound preview [--at T] [--dur S]                  how far under the voice it all is (numbers + picture)
+  sound new | make | import | save                  compose one, bring a file in, keep one for other videos
 
 B-roll library
   broll scan [--limit N]        index new clips (contact sheets); lists the ones still to describe
@@ -882,9 +918,11 @@ Look, check, export
     for (const o of ovs) lines.push(`  ${o.id.padEnd(6)} ${o.kind.padEnd(11)} ${o.layer.padEnd(4)} ${tc(o.start)}–${tc(o.end)} (${o.dur.toFixed(1)}s${o.speed && o.speed !== 1 ? ` @${o.speed}×` : ''})  ${o.label || ''}${o.anchorCut ? '  ⚠ anchor cut' : ''}`);
     lines.push('zooms:');
     for (const z of zs) lines.push(`  ${z.id.padEnd(6)} ${(z.style || 'push').padEnd(5)} ${tc(z.start)}–${tc(z.end)} to ${z.to}`);
+    const snd = resolveSounds(edit, lay, ovs);
+    if (snd.length) lines.push('music and effects:', ...snd.map((s) => `  ${describeSound(edit, s.id)}`));
     const punch = lay.clips.filter((c) => c.zoom > 1).length;
     if (punch) lines.push(`punch-ins on ${punch} clips`);
-    out(lines.join('\n'), { duration: lay.duration, clips: lay.clips.length, overlays: ovs, zooms: zs });
+    out(lines.join('\n'), { duration: lay.duration, clips: lay.clips.length, overlays: ovs, zooms: zs, ...(snd.length ? { sounds: snd } : {}) });
   },
 
   /** Everything about one moment, for a quick change: the clip and words there, what's on screen, room around it. */
@@ -929,8 +967,10 @@ Look, check, export
     if (cover) L.push(`the A-roll is covered here by ${cover.id} (${cover.kind}${cover.style === 'pip' ? ', you in a circle' : ', full screen'}) until ${tc(cover.end)}: a zoom on the A-roll won't show; changes to what's seen mean ${cover.id}`);
     L.push(`zooms within 6 s: ${zoomsHere.length ? zoomsHere.map((z) => `${z.id} ${z.style || 'push'} ${span(z)} to ${z.to}`).join('; ') : 'none'}`);
     L.push(`free on the full layer: ${free.full ? `${tc(free.full.from)}–${tc(free.full.to)}` : 'no (something is there)'}; over layer: ${free.over ? `${tc(free.over.from)}–${tc(free.over.to)}` : 'no'}`);
+    const heard = resolveSounds(edit, lay, ovs).filter((s) => !s.off && s.end > t - 3 && s.start < t + 3);
+    if (heard.length) L.push(`heard: ${heard.map((s) => describeSound(edit, s.id).replace(/ +/g, ' ')).join('; ')}`);
     if (cuts.length) L.push(`cuts nearby: ${cuts.map((x) => tc(x)).join(', ')}`);
-    out(L.join('\n'), { t: r2(t), source, clip: clip && { id: clip.id, start: clip.start, end: clip.end, zoom: clip.zoom || 1 }, before: before.join(' '), after: after.join(' '), onScreen, near, zooms: zoomsHere, free, cuts });
+    out(L.join('\n'), { t: r2(t), source, clip: clip && { id: clip.id, start: clip.start, end: clip.end, zoom: clip.zoom || 1 }, before: before.join(' '), after: after.join(' '), onScreen, near, zooms: zoomsHere, free, cuts, ...(heard.length ? { sounds: heard } : {}) });
   },
 
   async check() {
@@ -1057,6 +1097,11 @@ Look, check, export
     out(`removed ${sub}`);
   },
 
+  /** Music and sound effects: the library, the timeline and making new ones (lib/sound/commands.mjs). */
+  async sound() {
+    await soundCommand(sub, pos.slice(2), flags, soundTools);
+  },
+
   /** Several timeline changes in one go: all of them land, or none. */
   async batch() {
     const P = requireProject(projectDir()), edit = loadEdit(P);
@@ -1068,7 +1113,7 @@ Look, check, export
     const ops = jsonFlag(raw, 'ops');
     if (!Array.isArray(ops) || !ops.length) throw new UserError('--ops must be a JSON array with at least one operation');
     const before = new Set(check(edit).errors);
-    const placed = new Set(), zooms = new Set(), fixed = new Set(), used = [], lines = [];
+    const placed = new Set(), zooms = new Set(), sounds = new Set(), fixed = new Set(), used = [], lines = [];
     let cutsChanged = false;
     for (const [i, item] of ops.entries()) {
       try {
@@ -1091,6 +1136,9 @@ Look, check, export
           const msg = applyClip(edit, item.action, id, f);
           cutsChanged = true;
           lines.push(() => msg);
+        } else if (op === 'sound') {
+          for (const s of await applySound(P, edit, item.action, id, f, soundTools.at(P, edit))) { sounds.add(s); lines.push(() => describeSound(edit, s)); }
+          if (item.action === 'remove') lines.push(() => `removed ${id}`);
         } else {
           const recorded = applySet(edit, Object.entries(item.values), f);
           lines.push(() => `set ${Object.entries(item.values).map(([k, v]) => `${k}=${JSON.stringify(v)}`).join(' ')}${recorded.length ? ' (house-style override recorded)' : ''}`);
@@ -1109,7 +1157,7 @@ Look, check, export
     }
     snapped.push(...fixPushZooms(edit, { only: free(cutsChanged ? (edit.zooms || []).map((z) => z.id) : [...zooms]) }));
     const { errors, warnings } = check(edit);
-    const touched = [...placed, ...zooms];
+    const touched = [...placed, ...zooms, ...sounds];
     const about = (m) => touched.some((id) => new RegExp(`(^|[^\\w-])${id.replace(/[^\w-]/g, '\\$&')}(?![\\w-])`).test(m));
     const bad = errors.filter((e) => !before.has(e) || about(e));
     if (bad.length) throw new UserError(`that would make edit.json invalid, so nothing was changed:\n- ${bad.join('\n- ')}`);

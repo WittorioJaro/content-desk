@@ -2,6 +2,7 @@
 // curved link, and a check pops at the destination. For backups, syncing, deploying, shipping or moving data.
 // props: { fromIcon?: "laptop", toIcon?: "server", fromLabel?: "local", toLabel?: "offsite", count?: 3, arriveAt?: 2.4 }
 export const meta = { duration: 5.2, layer: 'full', label: 'transfer' };
+export const cues = [{ kind: 'move', at: '.8' }, { kind: 'success', at: 'clamp(or(arriveAt,2.4),1.5,max(1.8,D-1.6))' }];
 export const catalog = {
   kind: 'graphic',
   category: 'system',

@@ -16,6 +16,7 @@
 //     zooms:    [ { id: "z1", at: { src, t }, dur: 2.5, to: 1.15, focus: [0.5, 0.42], style: "push" | "punch" } ],
 //     grade:    { look: "warm-cinema", strength: 0.5 },
 //     audio:    { preset: "dji-mic-2", lufs: -14, truePeak: -1 },
+//     sounds?:  [ … ],   (background music and sound effects: see sounds.mjs; absent = none)
 //     captions?: { style: "pop" | "karaoke" },   (burned-in captions from the transcript; absent = off)
 //     notes?:   "what the agent did and why"
 //   }
@@ -33,6 +34,7 @@
 // `masterRenderKey` is what the master in `file` was made from (needsMasterRender).
 
 import { defaultStyleFields, inspectHouseStyle } from './house-style.mjs';
+import { moveSound, setSoundDuration, dropSounds, checkSounds } from './sounds.mjs';
 
 export const VERSION = 1;
 export const KINDS = ['graphic', 'title', 'lower-third', 'broll', 'screen', 'image'];
@@ -263,7 +265,7 @@ const bump = (edit) => { edit.rev = (edit.rev || 0) + 1; return edit; };
 export function moveItem(edit, id, T) {
   const lay = layout(edit);
   const it = (edit.overlays || []).find((o) => o.id === id) || (edit.zooms || []).find((z) => z.id === id);
-  if (!it) return false;
+  if (!it) return moveSound(edit, id, T);
   const s = outToSrc(lay, Math.max(0, T));
   if (!s) return false;
   it.at = { src: s.src, t: s.t };
@@ -274,7 +276,7 @@ export function moveItem(edit, id, T) {
 /** Sets an overlay's (or zoom's) length in output seconds, within what its file allows (accounting for speed). */
 export function setDuration(edit, id, dur, { maxDur } = {}) {
   const it = (edit.overlays || []).find((o) => o.id === id) || (edit.zooms || []).find((z) => z.id === id);
-  if (!it) return false;
+  if (!it) return setSoundDuration(edit, id, dur);
   let d = Math.max(0.3, it.minDur || 0, dur);
   const sp = overlaySpeed(it);
   if (maxDur != null) d = Math.min(d, Math.max(0.3, (maxDur - (it.trim || 0)) / sp));
@@ -283,11 +285,13 @@ export function setDuration(edit, id, dur, { maxDur } = {}) {
   return true;
 }
 
+/** Removes an overlay, zoom or sound. The effects attached to a graphic go with it. */
 export function removeItem(edit, id) {
   const n = (edit.overlays || []).length + (edit.zooms || []).length;
   edit.overlays = (edit.overlays || []).filter((o) => o.id !== id);
   edit.zooms = (edit.zooms || []).filter((z) => z.id !== id);
-  if ((edit.overlays.length + edit.zooms.length) === n) return false;
+  const sounds = dropSounds(edit, id);
+  if ((edit.overlays.length + edit.zooms.length) === n && !sounds) return false;
   bump(edit);
   return true;
 }
@@ -306,7 +310,7 @@ export function trimClip(edit, id, { in: a, out: b } = {}) {
 
 /** A new clip id not used by anything else. */
 function freshClipId(edit) {
-  const used = new Set([...(edit.clips || []), ...(edit.overlays || []), ...(edit.zooms || [])].map((x) => x.id));
+  const used = new Set([...(edit.clips || []), ...(edit.overlays || []), ...(edit.zooms || []), ...(edit.sounds || [])].map((x) => x.id));
   let n = (edit.clips || []).length + 1;
   while (used.has(`c${n}`)) n++;
   return `c${n}`;
@@ -715,7 +719,7 @@ export function check(edit, { files } = {}) {
   const ids = new Set();
   const uniq = (id, what) => {
     if (typeof id !== 'string' || !id) E(`every ${what} needs a string id`);
-    else if (ids.has(id)) E(`duplicate id "${id}": ids must be unique across clips, overlays and zooms`);
+    else if (ids.has(id)) E(`duplicate id "${id}": ids must be unique across clips, overlays, zooms and sounds`);
     ids.add(id);
   };
   const sources = edit.sources || {};
@@ -847,6 +851,7 @@ export function check(edit, { files } = {}) {
       }
     }
   }
+  checkSounds(edit, { E, W, uniq, atOk, files, lay, ovs });
   const style = inspectHouseStyle(edit);
   for (const err of style.invalid) E(`style: ${err}`);
   for (const d of style.unrecorded) {
