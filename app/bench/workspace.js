@@ -54,7 +54,7 @@
     // Areas
     go('edit');
     await until('Edit opens on all videos', () => $$('.ov-card').length === 6 && document.body.classList.contains('all-videos'));
-    is('with the short under its video', $$('.ov-card')[1].classList.contains('child') && $$('.ov-card')[1].innerText.includes('The monday list'), $$('.ov-card')[1].innerText);
+    is('with the short under its video', $$('.ov-card')[1].classList.contains('child') && $$('.ov-card')[1].innerText.includes('The Monday list'), $$('.ov-card')[1].innerText);
     is('without the posted one, or the one that’s only words', !$('#videos-view').innerText.includes('Last month') && !$('#videos-view').innerText.includes('pricing'), 0);
     is('each says where it is', said(1) === 'Ready' && said(3) === 'No edit yet' && said(5) === 'Needs attention', [said(1), said(3), said(5)]);
     await until('pictures', () => $$('.ov-pic img').filter((x) => x.naturalWidth).length === 6, 20);
