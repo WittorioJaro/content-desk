@@ -27,6 +27,7 @@
     is(REMOTE ? 'edits on the other Mac' : 'edits here', !!ed.state.S.remote === REMOTE, ed.state.S.remote);
     press('Timeline');
     await until('the words load', () => ed.state.words > 20);
+    ed.captions.openTab('library'); // development builds share window storage: another check may have left the Captions tab open
     await until('the library is made on first use', () => $$('.ev-snd').length > 30, 40);
     // Cleared under the open panel (the project was opened again while it couldn't redraw): it asks again by itself.
     ed.sounds.reset(); ed.setPps(20); is('a cleared library loads again', !!ed.sounds.library?.busy); ed.setPps(1);
