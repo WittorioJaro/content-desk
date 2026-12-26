@@ -1,6 +1,7 @@
 // Callout beside the speaker: one big number or 1-2 words popping in on the empty side of the frame.
 // props: { value?: 70, prefix?: "", unit?: "views", text?: "*free*", side: "right" | "left", decimals?: 0 }  (text wins over value)
 export const meta = { duration: 3, layer: 'over', label: 'callout' };
+export const cues = [{ kind: 'pop', at: '.12' }];
 export const fields = [
   { key: 'value', type: 'number', label: 'Number' },
   { key: 'unit', type: 'text', label: 'Unit' },

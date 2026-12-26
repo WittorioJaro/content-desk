@@ -4,6 +4,7 @@
 //     editor.json                                       settings below
 //     editor/kit-cache/<hash>/                          copy of a brand kit kept elsewhere (see mirrorBrandKit)
 //     editor/brands/<id>/                               brands made on the Brand page (see brand/store.mjs)
+//     editor/sounds/                                    the sound library (see sound/library.mjs)
 //     broll/index.json, broll/sheets/, broll/proxies/   the B-roll library index (see broll.mjs)
 //
 //   <Project>/                                          the project folder (Content Desk makes it)
@@ -17,6 +18,7 @@
 //       cuts.md           the numbered segments with flags, for deciding bad takes
 //       graphics/<id>/    scene.mjs + render.mov (final) + preview.mov + poster.jpg
 //       screens/<id>/     screen recordings
+//       sounds/           the music and effects this video uses (copies, see sound/library.mjs)
 //       proxies/          small previews of every source, for the app's player
 //       luts/             generated color LUTs
 //       work/             scratch (render chunks); safe to delete
@@ -198,6 +200,7 @@ export function project(dir) {
     cutPlan: path.join(edit, 'cut-plan.json'),
     graphics: path.join(edit, 'graphics'),
     screens: path.join(edit, 'screens'),
+    sounds: path.join(edit, 'sounds'),
     proxies: path.join(edit, 'proxies'),
     luts: path.join(edit, 'luts'),
     work: process.env.CDEDIT_WORK || path.join(edit, 'work'),

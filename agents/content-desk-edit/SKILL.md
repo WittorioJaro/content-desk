@@ -384,6 +384,45 @@ cdedit place s1 --say "here's their pricing page" --dur 5 --style pip --pip-pos 
 - Only change a house-style setting when the brief **explicitly** asks for a different look, exposure/white-balance fix, or mic/loudness preset. `cdedit set` refuses style changes unless you pass `--override --reason "<why>"` (which records the deviation in `edit.json` and surfaces it in the app and `cdedit check`).
 - Check compliance at any time with `cdedit style` (or revert with `cdedit style reset`).
 
+### Music and sound effects
+
+Follow the brief's `Music:` and `Sound effects:` lines. When it doesn't have them: effects on and music off for
+standard, both on for full, both off for raw. Do this after the cut and the graphics are final. The voice carries
+the video: **if someone would notice the sound itself, it's too much.**
+
+**Effects** belong to motion the viewer sees: a card that lands, a number that stops, a full-screen change.
+```bash
+cdedit sound auto                 # every graphic, from the beats its template declares; or: sound auto g1 g4
+cdedit sound show                 # what's there
+cdedit sound list "whoosh" --kind sfx
+cdedit sound add pop-soft --on g3 --offset 0.8      # attached: moves with the graphic, and goes with it
+cdedit sound set s4 --gain -18 ; cdedit sound remove s5
+```
+Start with `auto`, then take out what isn't needed. A custom graphic has no declared beats: add one or two by hand,
+on the frame where something lands (look at its `sheet.jpg`), or declare `cues` in its meta like the templates do.
+- About one effect per graphic, two or three on a long one with steps. Never on a zoom, a plain cut, or on every
+  bullet and word. Vary them: not the same whoosh five times in a row.
+- Attach them (`--on`), so a recut can't leave a pop behind. `--gain` is dB against the voice: -12 to -20.
+
+**Music** sets a mood under talking; it isn't the show.
+```bash
+cdedit sound list --kind music               # mood, bpm, length
+cdedit sound add calm-drift --at out@0       # loops, fades, runs to the end, and dips while someone speaks
+cdedit sound preview --at 40 --dur 30        # how far under the voice it is: numbers and a picture (open it)
+```
+- One bed for a whole video, two at most, changing at a chapter. Pick it for the subject: calm or warm for a story,
+  a light pulse for a walkthrough, tense only when the story is. Leave a serious or emotional passage without any.
+- While someone speaks it sits 18-24 dB under the voice (the defaults do that). Keep ducking on. `preview` warns
+  when it's too loud.
+
+**Something the library doesn't have:** compose it. `cdedit sound new <name> [--kind music]` writes a recipe (a small
+`.mjs` over a synth: `cdedit sound api`), `cdedit sound make Edit/sounds/<name>.mjs` renders it and draws a picture
+of it to check; `--save` keeps it for other videos. Only when the brief wants a particular sound.
+**A file:** `cdedit sound import <file> --source <url> --license "<terms>"`. Never download music or use a song
+whose license you don't know; files the person put in the project are fine.
+
+Leave sounds marked `user` alone. In `batch`: `{"op":"sound","action":"add","sound":"pop-soft","on":"g1","offset":0.4}`.
+
 ## 9. review
 
 ```sh

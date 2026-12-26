@@ -36,7 +36,7 @@ const MAX_HOST_CONNS: usize = 64;
 const SSE_KEEPALIVE: Duration = Duration::from_secs(15);
 
 const ALLOWED_REMOTE_RUN_CMDS: &[&str] = &[
-    "flat", "strip", "graphic", "proxy", "assets", "render", "gallery", "archive", "publish", "captions", "shorts",
+    "flat", "strip", "graphic", "proxy", "assets", "render", "gallery", "archive", "publish", "captions", "shorts", "sound",
 ];
 
 // ---- Config ------------------------------------------------------------------------------------------------
@@ -286,6 +286,15 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 fn allowed_remote_run(args: &[String]) -> bool {
+    // `sound` takes files (import, use): from another Mac only ones inside the project, not any path on this one.
+    if args.first().map(String::as_str) == Some("sound")
+        && args.iter().skip(1).any(|a| {
+            let v = a.strip_prefix("--").and_then(|f| f.split_once('=')).map_or(a.as_str(), |(_, v)| v);
+            v.starts_with('/') || v.starts_with('~') || v.split(['/', '\\']).any(|part| part == "..")
+        })
+    {
+        return false;
+    }
     args.first().map(|s| ALLOWED_REMOTE_RUN_CMDS.contains(&s.as_str())).unwrap_or(false)
 }
 
@@ -1989,5 +1998,16 @@ mod tests {
     fn shorts_can_be_made_from_another_mac() {
         assert!(allowed_remote_run(&["shorts".into(), "add".into()]));
         assert!(!allowed_remote_run(&["init".into()]));
+    }
+    #[test]
+    fn sound_runs_remotely_but_only_on_the_projects_own_files() {
+        let run = |a: &[&str]| allowed_remote_run(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert!(run(&["sound", "list", "--json", "compact"]));
+        assert!(run(&["sound", "import", "Media/My ding.wav"]));
+        assert!(run(&["sound", "edit", "a", "--name=Rain, take 2..."]));
+        for bad in ["/etc/passwd", "~/x.wav", "../other/x.wav", "Media/../../x.wav", "--file=/etc/passwd", "--file=../x"] {
+            assert!(!run(&["sound", "import", bad]), "{bad}");
+        }
+        assert!(!run(&["finish"]));
     }
 }

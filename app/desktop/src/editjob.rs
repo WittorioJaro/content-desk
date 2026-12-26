@@ -867,7 +867,9 @@ impl EditJobs {
 
     pub fn ensure_allowed(&self, folder: &Path) {
         // The project, plus what the editor draws graphics with: the scene templates and api, the brand kit
-        // (background, images) and the brand fonts.
+        // (background, images) and the brand fonts. And the sound library, to listen to it.
+        let sounds = self.data_root.join("editor/sounds");
+        let _ = std::fs::create_dir_all(&sounds); // made on first use, but a root has to exist to be resolved
         let mut roots = vec![
             folder.to_path_buf(),
             self.brand_kit(),
@@ -875,6 +877,7 @@ impl EditJobs {
             self.data_root.join("editor/fonts"),
             self.data_root.join("editor/motion/previews"),
             self.data_root.join("editor/thumbs"),
+            sounds,
         ];
         if let Some(ed) = editor_root() {
             roots.push(ed.join("scenes"));

@@ -2,6 +2,7 @@
 // previous card dims instead of leaving; at the end all light up together.
 // props: { items: [{ label: "my *server*", icon: "server" }, ...], beats?: [seconds per item], recap?: true }
 export const meta = { duration: 8, layer: 'full', label: 'list' };
+export const cues = [{ kind: 'in', at: '.12' }, { kind: 'beat', at: 'or(beats(i),.4+i*(D-2.4)/n)', each: 'items' }];
 
 export default function render(ctx, t, api, p) {
   api.background(ctx, t, { opacity: 0.7 });
