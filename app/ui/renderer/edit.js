@@ -113,7 +113,6 @@ const SU = createSoundUI({
   play: () => play(), pause: () => pause(), seek: (t) => seek(t), removeSel: () => removeSel(), diag: (m) => diag(m),
   run: (args, tag) => desk.edit.run(projectId, args, tag), saved: () => saving,
   openLibrary: () => caps.openTab('library'),
-  refreshLibrary: () => { if (built && visible && !sel) renderSide(); },
   get projectId() { return projectId; }, get edit() { return edit; }, get lay() { return lay; }, get ovs() { return ovs; }, get T() { return T; },
   get pps() { return curPps(); }, get scroll() { return E.scroll; }, get transcripts() { return loadWords.cache || {}; }, get toolkitOk() { return !!S?.toolkit?.ok; },
 });

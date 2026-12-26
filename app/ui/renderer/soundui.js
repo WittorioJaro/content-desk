@@ -58,6 +58,7 @@ export function createSoundUI(x) {
     row.append(cv);
   }
   function renderRow() {
+    revive();
     if (!row) return;
     for (const n of [...row.children]) if (n !== cv) n.remove();
     row.classList.toggle('none', !list.length);
@@ -183,8 +184,10 @@ export function createSoundUI(x) {
     if ((lib && !again) || !x.toolkitOk) return;
     const mine = lib = { busy: true, items: lib?.items || [], dir: lib?.dir };
     run(['list']).then((r) => { if (lib === mine) lib = r; }, (e) => { if (lib === mine) lib = { items: [], error: e.message }; })
-      .then(() => { if (!lib?.busy) x.refreshLibrary(); }); // null: the project was left and opened again meanwhile, so ask again
+      .then(() => { revive(); if (lib && !lib.busy) refresh(); });
   }
+  /** The panel is showing but its list was cleared under it (the project was opened again): ask again. */
+  function revive() { if (!lib && listEl?.isConnected) load(); }
   const update = (item) => { if (lib) { const i = lib.items.findIndex((q) => q.id === item.id); if (i < 0) lib.items.push(item); else lib.items[i] = item; } };
 
   function hush() {

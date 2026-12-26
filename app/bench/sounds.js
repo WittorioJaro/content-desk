@@ -28,6 +28,9 @@
     press('Timeline');
     await until('the words load', () => ed.state.words > 20);
     await until('the library is made on first use', () => $$('.ev-snd').length > 30, 40);
+    // Cleared under the open panel (the project was opened again while it couldn't redraw): it asks again by itself.
+    ed.sounds.reset(); ed.setPps(20); is('a cleared library loads again', !!ed.sounds.library?.busy); ed.setPps(1);
+    await until('the library is back', () => ed.sounds.library?.items?.length > 30 && $$('.ev-snd').length > 30);
     press('Add music or sound effects');
     await shot(1); // the empty row and the library
 
