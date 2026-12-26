@@ -151,6 +151,13 @@
     ed.seek(400); await wait(120);
     is('the list follows', (() => { const L = $('.ev-cap-line.now'), b = $('.ev-cap-list').getBoundingClientRect(), r = L?.getBoundingClientRect(); return r && r.top >= b.top - 1 && r.bottom <= b.bottom + 1; })(), $('.ev-cap-line.now')?.textContent);
 
+    // Leaving by a shortcut (which never moves the focus) keeps a line that's still being typed.
+    lines()[i0].focus();
+    type('typed while leaving');
+    caps.finish();
+    is('leaving keeps the line being typed', caps.list[i0].text === 'typed while leaving' && !$('.ev-cap-list').contains(document.activeElement), caps.list[i0].text);
+    await wait(200);
+
     // Every style, on a caption with a few words said.
     press('Style');
     c = caps.list.find((q) => q.words.length > 2 && q.start > 40);

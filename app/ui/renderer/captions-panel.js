@@ -672,7 +672,12 @@ export function createCaptions(host) {
     /** After anything changed: the row and the list. */
     refresh() { if (isOn()) host.fonts(); drawRow(); patchLines(); },
     /** Leaving (another project, Review): what was typed is kept. */
-    finish() { closeInline(true); },
+    finish() {
+      closeInline(true);
+      // A field in the side panel keeps what's typed when it loses focus; a shortcut takes you away without that.
+      const field = document.activeElement;
+      if (field && field !== document.body && E.side?.contains(field)) field.blur();
+    },
     closeInline,
     /** The selection changed (to a caption, or away from one). */
     selected(show) { rowKey = ''; if (host.sel?.type === 'caption' && show) reveal(); drawRow(); },

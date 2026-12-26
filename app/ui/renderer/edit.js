@@ -123,7 +123,7 @@ const goTo = (area) => host.go(area, projectId);
 // ---------- the video's brand ----------
 // `edit.brand` (an id from the Brand page; none: this Mac's kit). Its look draws the live graphics; its key tells which
 // rendered ones are in another brand's colors. Until it's known (undefined) nothing is called stale.
-let look = null, brandKey, brandLoaded = null;
+let look = null, brandKey, brandLoaded = null, brandSeq = 0;
 const captionTheme = () => (look ? footageTheme(look.theme) : DEFAULT_THEME);
 let brandList = null;       // [{ id, name, isDefault, ready }] for the pickers; null until asked (or on an older host)
 async function syncBrand({ force = false } = {}) {
@@ -131,13 +131,14 @@ async function syncBrand({ force = false } = {}) {
   const want = `${S.mediaBase}|${edit.brand || 'kit'}`;
   if (brandLoaded === want && !force) return;
   brandLoaded = want;
+  const seq = ++brandSeq; // a newer look asked for meanwhile wins
   let r = await Brands.run('show', edit.brand || 'kit');
   // A style that was removed: the export falls back to this Mac's kit, so the window does too.
   if (!r.ok && !r.unsupported && edit?.brand) r = await Brands.run('show', 'kit');
-  if (brandLoaded !== want || !edit) return;
+  if (seq !== brandSeq || brandLoaded !== want || !edit) return;
   if (!r.ok) { brandLoaded = null; if (!r.unsupported) console.warn('brand', r.error); return; }
   const next = await Brands.lookOf(r.data.theme, media).catch((e) => { console.warn('brand', e); return null; });
-  if (brandLoaded !== want || !edit) return;
+  if (seq !== brandSeq || brandLoaded !== want || !edit) return;
   if (brandKey === r.data.key && (look?.key || '') === (next?.key || '')) return;
   look = next; brandKey = r.data.key;
   Host.setBrand(look);
@@ -3745,7 +3746,7 @@ function libraryPanel() {
   loadLibrary();
   if (!library || library.busy) files.append(h('p', 'ev-hint', 'Looking in the project folder…'));
   else {
-    const items = (library.items || []).filter((a) => ['image', 'screen', 'footage'].includes(a.type));
+    const items = (library.items || []).filter((a) => (isVertical(edit) ? ['screen', 'footage'] : ['image', 'screen', 'footage']).includes(a.type));
     if (!items.length) files.append(h('p', 'ev-hint', 'Put logos, screenshots, photos and screen recordings in the project folder and they show up here.'));
     if (items.length) files.append(button('ev-btn sm', 'Include project media', () => {
       addNote('Across the whole edit, run cdedit assets with sync and inspect the project B-roll and screen recordings. Place each relevant file on the matching spoken passage, preserving all cuts. Report unused files and why.', T);
@@ -3932,7 +3933,7 @@ function addMedia(a, prefer = T) {
   let spot;
   if (a.sync) {
     o.sync = { src: a.sync.src, start: a.sync.start, duration: a.duration };
-    o.style = 'pip';
+    if (!isVertical(edit)) o.style = 'pip'; // a short has no room for the circle
     const ps = TL.syncPieces({ start: 0, end: lay.duration, sync: o.sync }, lay);
     if (!ps.length) { toast('The part of the video this was recorded with was cut.', 'error'); return; }
     spot = freeSpot(ps, 'full', prefer, 8);
@@ -3991,7 +3992,7 @@ function inspector(it) {
   sec.append(top, h('h3', 'ev-title', isZoom ? `${it.style === 'punch' ? 'Punch-in' : 'Push-in'}` : it.label || it.id));
   if (!isZoom && it.anchorCut) sec.append(h('p', 'ev-warn', 'The moment this was placed on was cut, so it moved to the next kept moment.'));
   if (!isZoom && it.scene) sec.append(...elementControls(it));
-  if (!isZoom && it.layer === 'full' && !it.scene && it.kind !== 'image') {
+  if (!isZoom && it.layer === 'full' && !it.scene && it.kind !== 'image' && !isVertical(edit)) {
     const seg = h('div', 'ev-seg');
     for (const [k, name, tip] of [['full', 'Full screen', 'Only the recording'], ['pip', 'A-roll on top', 'The recording, with your A-roll camera overlaid on top']]) {
       seg.append(button((it.style || 'full') === k ? 'on' : '', name, () => editOverlay(it.id, (o) => { if (k === 'full') { delete o.style; delete o.pipPos; delete o.pipShape; delete o.pipSize; } else o.style = k; }), { title: tip }));

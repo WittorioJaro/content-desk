@@ -651,6 +651,26 @@ pub(crate) fn now_iso() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
+/// The folders the window may load media from, for a project.
+fn media_roots(data_root: &Path, kit: PathBuf, folder: &Path) -> Vec<PathBuf> {
+    // The project, plus what the editor draws graphics with: the scene templates and api, the brand kit
+    // (background, images) and the brand fonts. And the sound library, to listen to it.
+    let mut roots = vec![folder.to_path_buf(), kit];
+    // A short plays its video's recordings.
+    roots.extend(parent_of_short(folder).map(Path::to_path_buf));
+    for shared in ["brands", "fonts", "kit-cache", "motion/previews", "thumbs", "sounds"] {
+        let dir = data_root.join("editor").join(shared);
+        let _ = std::fs::create_dir_all(&dir); // made on first use, but a root has to exist to be resolved
+        roots.push(dir);
+    }
+    if let Some(ed) = editor_root() {
+        roots.push(ed.join("scenes"));
+        roots.push(ed.join("kit")); // the house look, also when this Mac has a kit of its own
+        roots.push(ed.join("lib/scene"));
+    }
+    roots
+}
+
 /// The project a short was made from (`<Project>/Shorts/<short>`). Its timeline plays that project's recordings.
 fn parent_of_short(folder: &Path) -> Option<&Path> {
     let shorts = folder.parent()?;
@@ -866,20 +886,7 @@ impl EditJobs {
     }
 
     pub fn ensure_allowed(&self, folder: &Path) {
-        // The project, plus what the editor draws graphics with: the scene templates and api, the brand kit
-        // (background, images) and the brand fonts. And the sound library, to listen to it.
-        let mut roots = vec![folder.to_path_buf(), self.brand_kit()];
-        // A short plays its video's recordings.
-        roots.extend(parent_of_short(folder).map(Path::to_path_buf));
-        for shared in ["brands", "fonts", "motion/previews", "thumbs", "sounds"] {
-            let dir = self.data_root.join("editor").join(shared);
-            let _ = std::fs::create_dir_all(&dir); // made on first use, but a root has to exist to be resolved
-            roots.push(dir);
-        }
-        if let Some(ed) = editor_root() {
-            roots.push(ed.join("scenes"));
-            roots.push(ed.join("lib/scene"));
-        }
+        let roots = media_roots(&self.data_root, self.brand_kit(), folder);
         let mut a = mlock(&self.allowed);
         for r in roots {
             let c = std::fs::canonicalize(&r).unwrap_or(r);
@@ -1581,7 +1588,10 @@ impl EditJobs {
                 self.emit("edit:run", json!({ "folder": folder, "tag": "export", "line": json!({ "waiting": n }).to_string() }));
                 match rx.await {
                     Ok(ticket) => ticket,
-                    Err(_) => return json!({ "ok": false, "cancelled": true, "error": "Stopped before it started." }),
+                    Err(_) => {
+                        self.emit("edit:file", json!({ "folder": folder, "name": "exports" })); // the lists said it was waiting
+                        return json!({ "ok": false, "cancelled": true, "error": "Stopped before it started." });
+                    }
                 }
             }
             Entered::Refused(_) => return json!({ "ok": false, "error": "Already running" }),
@@ -1751,21 +1761,7 @@ fn serve_file(path: &Path, range_header: Option<&str>) -> tauri::http::Response<
         .header("Accept-Ranges", "bytes");
     let Ok(mut f) = std::fs::File::open(path) else { return build_resp(b.status(404), Vec::new()) };
     let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-    let ctype = match path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref() {
-        Some("mp4") | Some("m4v") => "video/mp4",
-        Some("mov") => "video/quicktime",
-        Some("jpg") | Some("jpeg") => "image/jpeg",
-        Some("png") => "image/png",
-        Some("webp") => "image/webp",
-        Some("wav") => "audio/wav",
-        Some("caf") => "audio/x-caf",
-        Some("json") => "application/json",
-        Some("js") | Some("mjs") => "text/javascript",
-        Some("ttf") => "font/ttf",
-        Some("otf") => "font/otf",
-        Some("svg") => "image/svg+xml",
-        _ => "application/octet-stream",
-    };
+    let ctype = crate::mediaserver::content_type(path);
     let b = b.header("Content-Type", ctype).header("Cache-Control", "no-cache");
     let range = range_header.and_then(|v| v.strip_prefix("bytes=")).and_then(|v| {
         let (a, z) = v.split_once('-')?;
@@ -2213,6 +2209,18 @@ mod tests {
         assert_eq!(parent_of_short(&short), Some(video.as_path()));
         assert_eq!(parent_of_short(&video), None);
         assert!(takes(&video.join("Notes/one-sheet")).is_empty(), "only a short borrows takes");
+    }
+
+    #[test]
+    fn media_comes_from_the_video_of_a_short_and_from_copied_brand_kits() {
+        let dir = tempfile::tempdir().unwrap();
+        let (data, video) = (dir.path().join("data"), dir.path().join("Desk build"));
+        let roots = media_roots(&data, dir.path().join("my-kit"), &video.join("Shorts/one-sheet"));
+        for r in [video, dir.path().join("my-kit"), data.join("editor/kit-cache"), data.join("editor/brands"), data.join("editor/sounds")] {
+            assert!(roots.contains(&r), "{}", r.display());
+        }
+        assert!(data.join("editor/kit-cache").is_dir(), "made, so it can be resolved");
+        assert!(!roots.contains(&dir.path().to_path_buf()) && !roots.contains(&data));
     }
 
     #[test]

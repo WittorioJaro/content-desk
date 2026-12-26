@@ -405,14 +405,16 @@ impl BrandJobs {
         let (model, effort) = r.provider.selection(&settings, false, r.model.as_deref(), r.effort.as_deref());
         let mut cmd = toolkit_command(&self.data_root, r.provider.executable(), dir)?;
         cmd.env_remove("CDEDIT_PROJECT").env("CDEDIT_BRAND", id).env("CDEDIT_BRAND_PROMPT", prompt);
+        // Fonts are fetched, and kept for all brands.
+        let fonts = self.data_root.join("editor/fonts");
+        let _ = std::fs::create_dir_all(&fonts);
         if r.provider == Provider::Codex {
-            // Its sandbox has no network and can't write outside its folder: fonts are fetched, and kept for all brands.
-            let fonts = self.data_root.join("editor/fonts");
+            // Its sandbox has no network and can't write outside its folder.
             cmd.args(["-c", "sandbox_workspace_write.network_access=true", "-c", &format!("sandbox_workspace_write.writable_roots=[{}]", json!(fonts))]);
         }
         configure_agent(&mut cmd, &AgentRun {
             provider: r.provider, model: &model, effort: Some(effort), resume_id: resume_id.as_deref(), folder: dir, editor, protocol,
-            prompt: &ask, task: &task, data: dir, brand: dir, libs: &[],
+            prompt: &ask, task: &task, data: dir, brand: dir, libs: std::slice::from_ref(&fonts),
         });
 
         let _ = std::fs::remove_file(dir.join("status.json"));
@@ -448,6 +450,7 @@ impl BrandJobs {
         let over = Arc::new(AtomicBool::new(false));
         self.follow(id, dir, over.clone());
 
+        let gone = over.clone();
         let (me, id, dir, provider) = (self.clone(), id.to_string(), dir.to_path_buf(), r.provider);
         std::thread::Builder::new().name("brand-agent".into()).spawn(move || {
             let mut result = Value::Null;
@@ -500,6 +503,7 @@ impl BrandJobs {
             }
         }).map_err(|e| {
             kill_group(pid);
+            gone.store(true, Ordering::SeqCst);
             e.to_string()
         })?;
         Ok(())
