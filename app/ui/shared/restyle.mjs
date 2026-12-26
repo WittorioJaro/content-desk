@@ -75,8 +75,13 @@ const footage = new WeakMap();
  * them) stay light on dark in a light brand too: a bright smudge over a face reads badly, whatever the brand.
  */
 export function sceneTheme(theme, src) {
-  if (isHouse(theme) || luminance(theme.colors.ink) < luminance(theme.colors.cream)) return theme;
+  if (isHouse(theme)) return theme;
   if (!/layer:\s*['"]over['"]/.test(src) || !/createRadialGradient/.test(src) || !/rgba\(11,\s*10,\s*9/.test(src)) return theme;
+  return footageTheme(theme);
+}
+/** A light brand turned over: what draws straight on the picture (and captions, always) is light on dark. */
+export function footageTheme(theme) {
+  if (isHouse(theme) || luminance(theme.colors.ink) < luminance(theme.colors.cream)) return theme;
   if (!footage.has(theme)) {
     const C = theme.colors;
     footage.set(theme, { ...theme, colors: { ...C, ink: C.cream, ink900: C.cream, ink850: mix(C.cream, C.ink, 0.05), ink800: mix(C.cream, C.ink, 0.1), cream: C.ink, orange: legible(C.orange, C.cream), orangeHi: legible(C.orangeHi, C.cream) } });

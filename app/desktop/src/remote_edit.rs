@@ -36,7 +36,7 @@ const MAX_HOST_CONNS: usize = 64;
 const SSE_KEEPALIVE: Duration = Duration::from_secs(15);
 
 const ALLOWED_REMOTE_RUN_CMDS: &[&str] = &[
-    "flat", "strip", "graphic", "proxy", "assets", "render", "gallery", "archive", "publish",
+    "flat", "strip", "graphic", "proxy", "assets", "render", "gallery", "archive", "publish", "captions",
 ];
 
 // ---- Config ------------------------------------------------------------------------------------------------
@@ -1760,6 +1760,8 @@ mod tests {
         assert_eq!(bad_run["ok"], false);
         let ok_run = client.run("proj-1", vec!["assets".into()], "t2".into());
         assert_eq!(ok_run["ok"], true);
+        let captions = client.run("proj-1", vec!["captions".into(), "srt".into()], "t3".into());
+        assert_eq!(captions["ok"], true);
 
         // Optimistic-lock save + conflict handling
         let saved = client.save("proj-1", json!({ "version": 1, "clips": [1] }), 1);

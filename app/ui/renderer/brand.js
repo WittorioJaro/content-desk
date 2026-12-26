@@ -9,6 +9,7 @@ import * as Brands from './brands.js';
 import * as Host from './scenehost.js';
 import * as CAP from '../shared/captions.mjs';
 import { DEFAULT_THEME, contrast, luminance, mix } from '../shared/theme.mjs';
+import { footageTheme } from '../shared/restyle.mjs';
 import { GENERATORS, makeBackground } from '../shared/backgrounds.mjs';
 import { PRESETS } from '../shared/brand-presets.mjs';
 import { SAMPLES, LIVE, FILMED } from '../shared/brand-samples.mjs';
@@ -314,10 +315,10 @@ function renderBoard() {
   // Captions.
   const caps = section('Captions'), words = ['make', 'it', 'once,', 'then', 'let', 'it', 'run'].map((w, i) => ({ w, s: 0.2 + i * 0.36, e: 0.2 + i * 0.36 + 0.34 }));
   const capTile = h('div', 'br-cap');
-  let cues = null;
+  const cues = CAP.captionCues({ fps: 30, sources: { a: { duration: 6 } }, clips: [{ id: 'a', src: 'a', in: 0, out: 6 }], captions: { style: 'pop', size: 1.6 } }, { a: words });
   capTile.append(canvas('', (ctx, t, w, hh) => {
     room(ctx, w, hh);
-    try { cues ||= CAP.captionCues ? CAP.captionCues(words) : [{ s: 0, e: 3.2, words }]; ctx.save(); CAP.drawCaptions(ctx, t, cues, { style: 'pop', scale: w / 1920, theme: look?.theme || null }); ctx.restore(); } catch (e) { console.warn('captions', e); cues = []; }
+    CAP.drawCaptions(ctx, t, cues, { style: 'pop', scale: w / 1920, theme: look ? footageTheme(look.theme) : DEFAULT_THEME });
   }, { max: 1400, length: 3.8 }));
   caps.append(capTile);
 

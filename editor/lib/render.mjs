@@ -23,6 +23,7 @@ import { captionSettings } from '../../app/ui/shared/captions.mjs';
 import { cuesFor, captionTrack } from './captions.mjs';
 import { kitForEdit } from './config.mjs';
 import { ensureFonts } from './scene/runtime.mjs';
+import { footageTheme } from '../../app/ui/shared/restyle.mjs';
 import { alpha, lighter } from '../../app/ui/shared/theme.mjs';
 
 export function fpsRational(fps) {
@@ -126,7 +127,7 @@ export async function context(P, edit, { W = edit.width, H = edit.height, from =
   }
   const pip = pipCache.size ? pipCache.values().next().value : null;
   const cap = captionSettings(edit);
-  const captions = cap ? { style: cap.style, cues: cuesFor(P, edit, lay) } : null;
+  const captions = cap ? { settings: cap, cues: cuesFor(P, edit, lay) } : null;
   return { P, edit, lay, ovs, zs, sources, overlays, W, H, fpsR, fps: fpsValue(fpsR), pip, pipCache, captions, theme, capTrack: null };
 }
 
@@ -548,7 +549,7 @@ export async function render(P, edit, { quality = 'final', codec = 'hevc', out, 
     });
     if (ctx.captions?.cues.length) {
       onProgress({ phase: 'captions', done: 0, total: Fb - Fa, message: 'Drawing the captions' });
-      ctx.capTrack = await captionTrack({ cues: ctx.captions.cues, style: ctx.captions.style, theme: ctx.theme, W, H, fps: ctx.fps, fpsR: ctx.fpsR, F0: Fa, F1: Fb, dir: path.join(work, 'captions'),
+      ctx.capTrack = await captionTrack({ cues: ctx.captions.cues, settings: ctx.captions.settings, theme: ctx.theme ? footageTheme(ctx.theme) : undefined, W, H, fps: ctx.fps, fpsR: ctx.fpsR, F0: Fa, F1: Fb, dir: path.join(work, 'captions'),
         onFrame: (done, all) => onProgress({ phase: 'captions', done, total: all, message: `Drawing the captions ${Math.round((done / all) * 100)}%` }) });
     }
     const step = Math.max(1, Math.round(chunkSeconds * ctx.fps));
@@ -602,7 +603,7 @@ export async function renderFrame(P, edit, T, outPng, { width = 1920 } = {}) {
   const tmp = path.join(scratch, 'frame.mov');
   const capDir = path.join(scratch, 'captions');
   try {
-    if (ctx.captions?.cues.length) ctx.capTrack = await captionTrack({ cues: ctx.captions.cues, style: ctx.captions.style, theme: ctx.theme, W: ctx.W, H: ctx.H, fps: ctx.fps, fpsR: ctx.fpsR, F0: F, F1: F + 1, dir: capDir });
+    if (ctx.captions?.cues.length) ctx.capTrack = await captionTrack({ cues: ctx.captions.cues, settings: ctx.captions.settings, theme: ctx.theme ? footageTheme(ctx.theme) : undefined, W: ctx.W, H: ctx.H, fps: ctx.fps, fpsR: ctx.fpsR, F0: F, F1: F + 1, dir: capDir });
     const args = chunkArgs(ctx, F, F + 1, tmp, 'prores');
     await runFfmpeg(args);
     fs.mkdirSync(path.dirname(outPng), { recursive: true });
