@@ -1537,7 +1537,7 @@ async function togglePosted(id = currentId, mode = currentMode) {
   }
   renderArticles();
 }
-publishStep.setup({ toast, go: (area, id) => openIn(area, id), posted: (id) => isPosted(article(id), 'youtube'), togglePosted: (id) => togglePosted(id, 'youtube'), title: (id) => { const a = article(id); return shortOf(id) ? shortTitle(shortOf(id)) : a?.youtube?.title?.trim() || a?.title?.trim() || ''; } });
+publishStep.setup({ toast, go: (area, id) => openIn(area, id), posted: (id) => isPosted(article(id), 'youtube'), togglePosted: (id) => togglePosted(id, 'youtube'), title: (id) => { const a = article(id); return shortOf(id) ? videos.get(id)?.title || shortTitle(shortOf(id)) : a?.youtube?.title?.trim() || a?.title?.trim() || ''; } });
 
 // ---------- Sync ----------
 function renderSync(s) {
@@ -1711,7 +1711,7 @@ function projectTitle(a = article()) {
 }
 function titleOf(id) {
   const name = projectTitle(article(articleOf(id)));
-  return shortOf(id) ? `${shortTitle(shortOf(id))} (short of ${name})` : name;
+  return shortOf(id) ? `${videos.get(id)?.title || shortTitle(shortOf(id))} (short of ${name})` : name;
 }
 function renderProjectName() {
   const id = step === 'write' || step === 'brand' ? null : currentOf();

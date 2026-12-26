@@ -13,6 +13,8 @@ import * as TL from '../shared/timeline.mjs';
 import * as HS from '../shared/house-style.mjs';
 import * as CAP from '../shared/captions.mjs';
 import { createCaptions, captionStyleName } from './captions-panel.js';
+import { createShorts } from './shorts-panel.js';
+import { isVertical, clipWindow, windowPosition } from '../shared/frame.mjs';
 import { DEFAULT_THEME } from '../shared/theme.mjs';
 import * as Host from './scenehost.js';
 import { interacting, onSettle } from './stable.js';
@@ -1550,7 +1552,7 @@ function buildEditor() {
   E.remoteBadge.hidden = true;
   E.remoteBadge.append(h('i', 'ev-rdot'), h('span', '', 'Remote'));
   E.remoteBadge.addEventListener('click', () => window.__desk?.openOverlay?.('sync'));
-  const r = h('div', 'ev-tr-r'); r.append(E.remoteBadge, E.undoBtn, E.redoBtn, ex);
+  const r = h('div', 'ev-tr-r'); r.append(E.remoteBadge, E.undoBtn, E.redoBtn, shorts.wrap(), ex);
   tr.append(l, noteBar(), r);
   updateRemoteBadge();
   reviewControls();
@@ -1666,11 +1668,14 @@ function renderEditor() {
   }
   ensureLiveHost();
   E.stage.style.setProperty('--ar', `${edit.width} / ${edit.height}`);
+  E.stage.style.setProperty('--arn', String(edit.width / edit.height));
+  E.stage.classList.toggle('vertical', isVertical(edit));
   if (!review) loadStrips();
   renderTimeline();
   renderSide();
   renderTransport();
   renderExport();
+  shorts.loaded();
 }
 
 // ---------- player ----------
@@ -2241,7 +2246,7 @@ function crop(z, [fx, fy]) {
   const l = clamp(fx - 1 / (2 * z), 0, 1 - 1 / z), t = clamp(fy - 1 / (2 * z), 0, 1 - 1 / z);
   return `scale(${z}) translate(${(-l * 100).toFixed(3)}%, ${(-t * 100).toFixed(3)}%)`;
 }
-let lastCropStr = '', lastTcNow = '', lastNoteAt = '';
+let lastWindow = '', lastCropStr = '', lastTcNow = '', lastNoteAt = '';
 let gfxDirty = true;
 let stageLayoutDirty = true, stageW = 0, stageH = 0;
 let tlLayoutDirty = true, tlVw = 0, tlSw = 0, lastPhX = -1;
@@ -2250,6 +2255,9 @@ function frame(videoChanged = true) {
   if (!built || !lay) return;
   const f = TL.framingAt(edit, lay, zms, T);
   const cStr = crop(f.scale, f.focus);
+  // A vertical video shows a window of the recording, the same one the export cuts out.
+  const wStr = isVertical(edit) ? windowPosition(clipWindow(edit, lay.clips.find((c) => T >= c.start && T < c.end) || lay.clips.at(-1))) : '';
+  if (wStr !== lastWindow) { lastWindow = wStr; for (const v of E.aroll.children) v.style.objectPosition = wStr; }
   if (cStr !== lastCropStr) { lastCropStr = cStr; E.aroll.style.transform = cStr; }
   if (!wcOn()) {
     const g = lay.clips[A.clip]?.gain || 0;
@@ -2294,8 +2302,9 @@ function drawGfx() {
     stageLayoutDirty = false;
   }
   // Keep the backing buffer an exact 16:9 multiple so 1080 * (w / 1920) === hh with zero bottom-edge gap.
-  const u = stageW > 0 ? Math.max(1, Math.round((stageW * dpr) / 16)) : 0;
-  const w = u * 16, hh = u * 9;
+  const [sw, sh] = isVertical(edit) ? [9, 16] : [16, 9];
+  const u = stageW > 0 ? Math.max(1, Math.round((stageW * dpr) / sw)) : 0;
+  const w = u * sw, hh = u * sh;
   const ctxs = {};
   for (const [layer, cv] of [['full', E.gfxFull], ['over', E.gfxOver]]) {
     if (cv.width !== w || cv.height !== hh) { cv.width = w; cv.height = hh; }
@@ -2387,6 +2396,7 @@ function renderTransport() {
   E.undoBtn.disabled = !undoStack.length || locked();
   E.redoBtn.disabled = !redoStack.length || locked();
   renderStash();
+  shorts.draw();
 }
 
 // ---------- your elements on the picture: select, move, resize from a corner ----------
@@ -2438,6 +2448,7 @@ function onStageDown(e) {
     if (o) { select({ type: 'overlay', id: o.id }); placeSelBox(); return dragElement(e, o, 'move'); }
   }
   if (cur) { select(null); placeSelBox(); return; }
+  if (shorts.stageDown(e, toggle)) return;
   toggle();
 }
 function dragElement(e, o, handle) {
@@ -2690,6 +2701,7 @@ async function sendRevision() {
   const phContext = context.playhead;
   const phSpoken = contextAround(T);
   if (phSpoken) phContext.push(`Spoken at playhead (±8s, ▸ = playhead): “${phSpoken}”`);
+  if (isVertical(edit)) parts.splice(1, 0, `This is a vertical short, ${edit.width}×${edit.height}: follow the Vertical shorts section of your instructions.`);
   parts.push(phContext.join('\n'), context.timeline);
   const original = (S.job?.brief || S.brief || '').replace(/^\*\*Revision\*\*[\s\S]*?---\nThe original brief:\n\n/, '');
   const brief = `${parts.join('\n\n')}\n\n---\nThe original brief:\n\n${original}`;
@@ -2812,6 +2824,7 @@ function renderTools() {
   E.snapBtn.classList.toggle('on', snapping);
   E.tl.classList.toggle('blade', mode === 'blade');
   const { in: a, out: b } = marks;
+  shorts.draw();
   E.marksInfo.textContent = a != null || b != null ? `In ${a != null ? tc(a) : '–'} · Out ${b != null ? tc(b) : '–'}${a != null && b != null ? ` · ${(b - a).toFixed(1)} s · Backspace removes it` : ''}` : '';
 }
 function fitPps() { return Math.max(0.5, ((E.scroll?.clientWidth || 800) - 24) / Math.max(1, lay?.duration || 1)); }
@@ -2995,7 +3008,7 @@ function drawAroll() {
   c.clearRect(0, 0, vw, hh);
   // Frames take a bit over half the row (bigger when the timeline is taller), the waveform the rest.
   const k = curPps(), x0 = sc.scrollLeft, top = 3, th = clamp(Math.round((hh - 8) * 0.55), 34, 110), wTop = top + th + 2, wH = hh - wTop - 3, mid = wTop + wH / 2;
-  const tw = th * 16 / 9;
+  const tall = isVertical(edit), tw = tall ? th * edit.width / edit.height : th * 16 / 9;
   for (const cl of lay.clips) {
     const a = xOf(cl.start) - x0, b = xOf(cl.end) - x0;
     if (b < 0 || a > vw) continue;
@@ -3006,12 +3019,13 @@ function drawAroll() {
     const st = strips[cl.src];
     if (st) {
       const { step, cols, n, tw: w0, th: h0 } = st.meta;
+      const part = tall ? clipWindow(edit, cl) : { x: 0, y: 0, w: 1, h: 1 };
       // Frames: one every `tw` px, each showing the source moment at its middle.
       const first = a + Math.max(0, Math.floor(-a / tw)) * tw;
       for (let x = first; x < Math.min(b, vw); x += tw) {
         const tSrc = cl.in + (x - a + tw / 2) / k;
         const i = clamp(Math.floor(tSrc / step), 0, n - 1);
-        c.drawImage(st.img, (i % cols) * w0, Math.floor(i / cols) * h0, w0, h0, x, top, tw, th);
+        c.drawImage(st.img, ((i % cols) + part.x) * w0, (Math.floor(i / cols) + part.y) * h0, part.w * w0, part.h * h0, x, top, tw, th);
       }
       // The waveform under it.
       c.fillStyle = 'rgba(120,200,170,.85)';
@@ -3464,6 +3478,18 @@ const caps = createCaptions({
   redrawStage() { gfxDirty = true; if (!playing) frame(false); },
 });
 
+const shorts = createShorts({
+  E, get edit() { return edit; }, get lay() { return lay; }, get T() { return T; }, get S() { return S; }, get sel() { return sel; }, get marks() { return marks; },
+  get projectId() { return projectId; }, get locked() { return locked(); },
+  go: (id) => host.go('edit', id), run: (...a) => desk.edit.run(...a), cancel: (id) => desk.edit.cancel(id),
+  settled: async () => { await saving; return saveError; },
+  agent: () => ({ id: editingAgent()?.id, ready: !!editingAgent()?.installed, model: editingModel(), effort: editingEffort() }),
+  start: (id, brief, a) => desk.edit.start(id, brief, true, a.model, true, a.id, a.effort),
+  picker: () => agentPicker(), load: (st) => load(st), scale: () => TL.framingAt(edit, lay, zms, T).scale,
+  previewFrame(draft) { const keep = edit; edit = draft; derive({ preview: true }); frame(false); edit = keep; derive({ preview: true }); },
+  change, commit, slider, field, seek, play: () => play(), pause, toast,
+});
+
 // ---------- side panel: the library, or the inspector of what's selected ----------
 let sideDirty = false, sideHeld = false;
 const quickSeen = new Set(); // quick-change summaries you dismissed
@@ -3543,7 +3569,7 @@ function renderSide() {
     // Your notes, being done: one line of what it's doing right now, no phases.
     const j = h('section', 'ev-sec job quick');
     const head = h('div', 'ev-job-head');
-    head.append(h('i', 'ev-spin'), h('h4', '', 'Working on your notes'));
+    head.append(h('i', 'ev-spin'), h('h4', '', shorts.looking() ? 'Looking for moments' : 'Working on your notes'));
     E.jobLine = h('p', 'ev-job-line', lastActivity() || S.job?.message || '');
     j.append(head, E.jobLine, button('ev-btn ghost sm', 'Stop', () => desk.edit.cancel(projectId), { ic: 'x' }));
     s.append(j);
@@ -3629,7 +3655,8 @@ function libraryPanel() {
     grid.append(card);
   }
   sec.append(grid);
-  wrap.append(sec);
+  // The templates are drawn for a wide frame: a short would cut their sides off.
+  if (!isVertical(edit)) wrap.append(sec);
   const files = h('section', 'ev-sec');
   files.append(h('h4', '', 'Your files'));
   loadLibrary();
@@ -3856,6 +3883,7 @@ function inspector(it) {
     pic.append(field('Zoom', ...slider(100, 150, 1, Math.round((it.zoom || 1) * 100), (v) => `${v}%`,
       (v) => editClip((c) => { if (v <= 100) delete c.zoom; else c.zoom = v / 100; }, 'czoom'))));
     pic.append(h('p', 'ev-hint', 'Pushes in toward your face for the whole clip.'));
+    if (isVertical(edit)) pic.append(...shorts.framing(it));
     sec.append(pic);
     const snd = h('div', 'ev-group');
     snd.append(h('h5', '', 'Sound'));
@@ -4564,6 +4592,7 @@ export const editStep = {
   undo: () => undo(),
   select: (s) => select(s),
   captions: caps,
+  shorts,
   setPps: (v) => setPps(v),
   undo: () => undo(),
   play: () => play(),
