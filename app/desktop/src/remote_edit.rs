@@ -1909,8 +1909,8 @@ mod tests {
         let styles = client.brand("run", &json!({ "args": ["list"] }), Some("http://127.0.0.1:1/r"));
         assert_eq!((&styles["op"], &styles["got"]["args"][0]), (&json!("run"), &json!("list")));
         assert_eq!(styles["mediaBase"], "http://127.0.0.1:1/r");
-        let old = brand_reply(Err("Not found".into()), "minimac");
-        assert!(old["unsupported"] == true && old["error"].as_str().unwrap().contains("Update Content Desk on minimac"));
+        let old = brand_reply(Err("Not found".into()), "studio");
+        assert!(old["unsupported"] == true && old["error"].as_str().unwrap().contains("Update Content Desk on studio"));
 
         let chk = client.update_check();
         assert_eq!(chk["ok"], true, "{chk}");
@@ -1934,10 +1934,10 @@ mod tests {
         assert_eq!(stranger.update_install("0.4.0")["ok"], false);
 
         // Pre-0.4 host returns 404 / Not found -> friendly guidance.
-        let old = update_reply(Err("Not found".into()), "minimac");
+        let old = update_reply(Err("Not found".into()), "studio");
         assert_eq!(old["ok"], false);
         assert_eq!(old["unsupported"], true);
-        assert!(old["error"].as_str().unwrap().contains("minimac"));
+        assert!(old["error"].as_str().unwrap().contains("studio"));
 
         host.stop();
     }

@@ -476,7 +476,11 @@ function renderAgent() {
   m.addEventListener('change', save); e.addEventListener('change', save);
   E.agent.append(m, e);
 }
-function grow() { E.ta.style.height = 'auto'; E.ta.style.height = `${Math.min(160, E.ta.scrollHeight)}px`; }
+function grow() {
+  E.ta.style.height = 'auto';
+  // Hidden while a job runs, it measures 0: left on auto, it has its one line when it comes back.
+  if (E.ta.scrollHeight) E.ta.style.height = `${Math.min(160, E.ta.scrollHeight)}px`;
+}
 function renderDock() {
   if (!E.dock) return;
   const here = running && running === selected, other = running && !here;
