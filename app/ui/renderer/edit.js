@@ -112,6 +112,7 @@ const SU = createSoundUI({
   desk, store, media, tc, toast, change: (...a) => change(...a), select: (...a) => select(...a), field, slider, block, libPress, locked,
   play: () => play(), pause: () => pause(), seek: (t) => seek(t), removeSel: () => removeSel(), diag: (m) => diag(m),
   run: (args, tag) => desk.edit.run(projectId, args, tag), saved: () => saving,
+  openLibrary: () => caps.openTab('library'),
   refreshLibrary: () => { if (built && visible && !sel) renderSide(); },
   get projectId() { return projectId; }, get edit() { return edit; }, get lay() { return lay; }, get ovs() { return ovs; }, get T() { return T; },
   get pps() { return curPps(); }, get scroll() { return E.scroll; }, get transcripts() { return loadWords.cache || {}; }, get toolkitOk() { return !!S?.toolkit?.ok; },
@@ -1584,6 +1585,7 @@ function renderEditor() {
     E.loaded = S.folder;
     setReview(review);
     mediaReleased = false;
+    SU.derive();
     E.va.removeAttribute('src'); E.vb.removeAttribute('src');
     E.va.dataset.src = E.vb.dataset.src = '';
     A = { el: E.va, clip: -1 }; B = { el: E.vb, clip: -1 };
@@ -1593,6 +1595,7 @@ function renderEditor() {
     seek(T);
   } else if (mediaReleased) {
     mediaReleased = false;
+    SU.derive();
     buildOverlayEls();
     syncEngine();
     seek(T);
@@ -4422,7 +4425,8 @@ export const editStep = {
   addElement: (tpl, o) => addElement(tpl, o),
   editOverlay: (id, fn) => editOverlay(id, fn),
   elemRect: (id) => { const o = ovs.find((x) => x.id === id); return o ? elemRect(o) : null; },
-  addSound: (id, o) => SU.add(SU.library.items.find((i) => i.id === id), o),
+  sounds: SU,
+  editSound: (id, fn) => SU.editSound(id, fn),
   toggleExport: (on) => toggleExport(on),
   exportNow: () => doExport(),
   toggleKeys: (on) => toggleKeys(on),

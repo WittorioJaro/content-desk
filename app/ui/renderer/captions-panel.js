@@ -667,7 +667,7 @@ export function createCaptions(host) {
     get cues() { return inline?.where === 'stage' ? [] : model().cues; }, // typing on the picture: the box is the caption
     get list() { return model().list; },
     get on() { return isOn(); },
-    get tab() { return tab; },
+    get tab() { return tab; }, openTab: setTab,
     drawOptions, find, at, drawRow, rowDown, rowDouble, reveal, stageDown, stageDouble, shortcut, addHere, split, merge, hide, nudge, setTime,
     openPanel, tabs, panel, inspector, tick, turnOn, edit,
     /** After anything changed: the row and the list. */

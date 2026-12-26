@@ -54,6 +54,12 @@ Everything goes through **`cdedit`** (on the PATH, project folder = working dire
    - **Captions:** `cdedit captions on|off [--style pop|boxed|punch|build|karaoke|clean]`; a word heard wrong:
      `cdedit captions fix "heard"="Right"` (everywhere); one caption: `cdedit captions set <time> --text "…"`, or
      `hide`, `split`, `merge <time>`. After turning them on, read `cdedit captions list` once for names and terms.
+   - **Sound effects:** `cdedit sound auto <graphic ids>` puts fitting ones on the graphics' beats; one by hand:
+     `cdedit sound list "<words>"`, then `cdedit sound add <sound> --on <overlay> --offset <s>` (or `--at …`). Few and
+     quiet: one per graphic is usually enough.
+   - **Music:** `cdedit sound list --kind music`, then `cdedit sound add <sound> --at out@0` (loops, ends with the
+     video, dips under speech). Louder, quieter, gone: `cdedit sound show`, `sound set <id> --gain -18` (dB against
+     the voice), `sound remove <id>`.
    - **Cut something out:** `cdedit clip remove --from 2:10 --to 2:14` (output times) or `cdedit clip trim <id>`.
      Never `cut apply`: they cut by hand too, and their cuts stay.
    If the A-roll is covered there (a full-screen B-roll or screen recording, or them in a

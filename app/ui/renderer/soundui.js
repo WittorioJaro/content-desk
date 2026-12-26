@@ -62,7 +62,7 @@ export function createSoundUI(x) {
     for (const n of [...row.children]) if (n !== cv) n.remove();
     row.classList.toggle('empty', !list.length);
     if (!list.length) {
-      const b = button('tl-snd-add', 'Add music or sound effects', () => { x.select(null); showLibrary(); }, { disabled: x.locked() });
+      const b = button('tl-cap-add tl-snd-add', 'Add music or sound effects', () => showLibrary(), { disabled: x.locked() });
       b.addEventListener('pointerdown', (e) => e.stopPropagation());
       row.append(b);
       drawWave();
@@ -183,7 +183,7 @@ export function createSoundUI(x) {
     if ((lib && !again) || !x.toolkitOk) return;
     const mine = lib = { busy: true, items: lib?.items || [], dir: lib?.dir };
     run(['list']).then((r) => { if (lib === mine) lib = r; }, (e) => { if (lib === mine) lib = { items: [], error: e.message }; })
-      .then(() => { if (lib && !lib.busy) x.refreshLibrary(); });
+      .then(() => { if (!lib?.busy) x.refreshLibrary(); // null: the project was left and opened again meanwhile, so ask again });
   }
   const update = (item) => { if (lib) { const i = lib.items.findIndex((q) => q.id === item.id); if (i < 0) lib.items.push(item); else lib.items[i] = item; } };
 
@@ -364,7 +364,7 @@ export function createSoundUI(x) {
     return sec;
   }
   let listTop = 0;
-  function showLibrary() { requestAnimationFrame(() => section?.scrollIntoView?.({ block: 'start', behavior: 'smooth' })); }
+  function showLibrary() { x.openLibrary(); requestAnimationFrame(() => section?.scrollIntoView?.({ block: 'start', behavior: 'smooth' })); }
 
   // ---------- the inspector ----------
   function inspector(s, sec, top) {
@@ -405,7 +405,7 @@ export function createSoundUI(x) {
     sec.append(p);
     const row1 = h('div', 'ev-row');
     row1.append(button('ev-btn ghost sm', 'Play it', () => { x.seek(Math.max(0, s.start - 1)); x.play(); }, { ic: 'play' }),
-      button('ev-btn ghost sm', 'Replace', () => { replacing = s.id; kind = s.kind; query = ''; x.select(null); showLibrary(); }, { disabled: x.locked(), title: 'Pick another sound for this spot' }),
+      button('ev-btn ghost sm', 'Replace', () => { replacing = s.id; kind = s.kind; query = ''; showLibrary(); }, { disabled: x.locked(), title: 'Pick another sound for this spot' }),
       button('ev-btn ghost sm', 'Duplicate', () => duplicate(s.id), { disabled: x.locked() }));
     if (!s.sound) {
       const save = button('ev-btn ghost sm', 'Save to library', async () => {
@@ -426,10 +426,12 @@ export function createSoundUI(x) {
   }
 
   return {
-    player, derive, rowHeight, buildHead, buildRow, renderRow, drawWave, drag, trimTo, duplicate, add, bringIn, libraryPanel, inspector, hush,
+    player, derive, editSound, rowHeight, buildHead, buildRow, renderRow, drawWave, drag, trimTo, duplicate, add, bringIn, libraryPanel, inspector, hush,
     get list() { return list; },
     get spans() { return spans; },
     get library() { return lib; },
+    /** For tests: how loud a sound should be at output time T. */
+    gainOf(id, T) { const s = list.find((q) => q.id === id), p = SND.soundPieces(s).find((q) => T >= q.start && T < q.end); return p ? SND.gainAt(s, p, spans, T) : 0; },
     /** Another project or Mac: nothing keeps sounding or showing. */
     reset() { hush(); player.release(); lib = null; replacing = null; open = null; list = []; spans = []; },
     reload() { if (lib && !lib.busy) load(true); },
