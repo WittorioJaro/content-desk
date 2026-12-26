@@ -139,6 +139,8 @@ A typical raw take loses 25-40%.
 
 ## 4. plan
 
+A video can have its own brand (`cdedit brief` names it and prints its folder); `cdedit` already draws every template in it. Never write a color or font name into a scene: use `api.C`, `api.font`, `var(--orange)` and the like (`orange` means the brand's accent, whatever its hue).
+
 Read the brand kit’s `README.md` and any available design guides before designing graphics. The path is in `cdedit brief`. Its rule beats everything:
 **show it, don't write it.**
 

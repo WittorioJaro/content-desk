@@ -17,6 +17,7 @@
 import { layout, resolveOverlays, TEXT_KINDS } from './timeline.mjs';
 import { CAPTION_STYLES, CAPTION_LIMITS, CUE_LOOK } from './caption-rules.mjs';
 import { DEFAULT_THEME, alpha as withAlpha } from './theme.mjs';
+import { faceName } from './restyle.mjs';
 
 export { CAPTION_STYLES };
 /** Each style: how many words and characters a caption takes, its type and its widest line (logical px). */
@@ -378,7 +379,7 @@ export function captionKey(cues, T) {
 // ---- drawing -----------------------------------------------------------------------------------------------
 
 /** The one place a caption's font is named: families are registered per weight, as "Rubik 800". */
-export const captionFont = (theme, role, size, weight) => `${Math.round(size * 100) / 100}px "${theme.fonts[role]} ${weight}"`;
+export const captionFont = (theme, role, size, weight) => `${Math.round(size * 100) / 100}px "${faceName(theme, role, weight) || `${theme.fonts[role]} ${weight}`}"`;
 
 function roundRect(ctx, x, y, w, h, r) {
   ctx.beginPath();

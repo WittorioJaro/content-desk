@@ -30,7 +30,8 @@
 // { in, out, inDur, outDur } (entrance/exit picked from ANIMS), `user: true` (made in the editor: may overlap
 // other elements on the "over" layer). `renderKey` is what the preview on disk was made from (needsRender).
 // Export-size masters are made at export: `previewOnly: true` means only the preview is current, and
-// `masterRenderKey` is what the master in `file` was made from (needsMasterRender).
+// `masterRenderKey` is what the master in `file` was made from (needsMasterRender). `brandKey` / `masterBrandKey`: the
+// brand each was drawn in (absent: the house look). `edit.brand` is the video's brand, an id from the Brand page.
 
 import { defaultStyleFields, inspectHouseStyle } from './house-style.mjs';
 import { captionErrors } from './caption-rules.mjs';
@@ -58,17 +59,23 @@ export { CAPTION_STYLES } from './caption-rules.mjs';
 export function renderKey(o) {
   return JSON.stringify([r3(o.dur), o.props || null, o.transform || null, o.anim || null]);
 }
-/** A scene overlay whose preview on disk is missing or out of date (length, props, position or animation). */
-export function needsRender(o) {
+/**
+ * A scene overlay whose preview on disk is missing or out of date (length, props, position or animation, or drawn in
+ * another brand). `brandKey` is the key of the project's brand ('' is the house look, which old renders were made in);
+ * left out, the brand isn't looked at.
+ */
+export function needsRender(o, brandKey) {
   if (!o.scene) return false;
   if (!(o.preview || o.file) || o.rendered == null) return true;
+  if (typeof brandKey === 'string' && (o.brandKey || '') !== brandKey) return true;
   if (o.renderKey != null) return o.renderKey !== renderKey(o);
   return Math.abs(o.rendered - o.dur) > 0.02 || !!(o.props || o.transform || o.anim);
 }
 /** A scene overlay without a current export-size master. Only the final export needs one: `cdedit render` makes it. */
-export function needsMasterRender(o) {
+export function needsMasterRender(o, brandKey) {
   if (!o?.scene) return false;
   if (o.previewOnly === true || !o.file || /(?:^|\/)preview\.(?:mp4|mov)$/.test(o.file)) return true;
+  if (typeof brandKey === 'string' && (o.masterBrandKey || '') !== brandKey) return true;
   return o.masterRenderKey != null ? o.masterRenderKey !== renderKey(o) : needsRender(o);
 }
 const EPS = 0.04; // ~one frame
@@ -726,6 +733,7 @@ export function check(edit, { files } = {}) {
     if (!(s.duration > 0)) E(`source ${k} has no duration`);
   }
   if (!(edit.clips || []).length) E('no clips: the A-roll is empty (run `cdedit cut apply`)');
+  if (edit.brand != null && !(typeof edit.brand === 'string' && /^[a-z0-9][a-z0-9-]{0,47}$/.test(edit.brand))) E('brand must be the id of a brand (cdedit brand list)');
   for (const m of captionErrors(edit)) E(m);
   for (const c of edit.clips || []) {
     uniq(c.id, 'clip');

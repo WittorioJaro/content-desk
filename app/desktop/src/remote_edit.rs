@@ -325,6 +325,10 @@ pub trait RemoteEditBackend: Send + Sync + 'static {
     fn line(&self, _op: &str, _id: Option<&str>, _value: Option<usize>) -> Value {
         json!({ "ok": false, "unsupported": true })
     }
+    /// One request of the Brand page (`BrandJobs::call`).
+    fn brand(&self, _op: &str, _payload: &Value) -> Value {
+        json!({ "ok": false, "error": "Styles are not supported by this host." })
+    }
     fn update_check(&self) -> Value {
         json!({ "ok": false, "error": "Remote updates are not supported by this host." })
     }
@@ -660,7 +664,7 @@ fn handle_host_conn(
         }
 
         // Edit, Files, and Update RPC endpoints
-        if method == "POST" && (path_only.starts_with("/v1/edit/") || path_only == "/v1/files/list" || path_only.starts_with("/v1/update/")) {
+        if method == "POST" && (path_only.starts_with("/v1/edit/") || path_only == "/v1/files/list" || path_only.starts_with("/v1/update/") || path_only.starts_with("/v1/brand/")) {
             let payload: Value = if body.is_empty() {
                 json!({})
             } else {
@@ -727,6 +731,10 @@ fn handle_host_conn(
                 "/v1/edit/cancel-run" => {
                     let tag = payload["tag"].as_str().unwrap_or("");
                     json!({ "ok": true, "cancelled": backend.cancel_run(opt_id, tag) })
+                }
+                op if op.starts_with("/v1/brand/") => {
+                    let _ = writer.set_write_timeout(Some(Duration::from_secs(60)));
+                    backend.brand(&op["/v1/brand/".len()..], &payload)
                 }
                 "/v1/update/check" => {
                     let _ = writer.set_write_timeout(Some(Duration::from_secs(150)));
@@ -1003,6 +1011,15 @@ impl RemoteClient {
         files_reply(self.post(&self.rpc_agent, "/v1/files/list", &json!({ "id": id, "dir": dir })), &self.host_label())
     }
 
+    pub fn brand(&self, op: &str, payload: &Value, local_media_base: Option<&str>) -> Value {
+        let mut r = brand_reply(self.post(&self.run_agent, &format!("/v1/brand/{op}"), payload), &self.host_label());
+        if let (Some(o), Some(base)) = (r.as_object_mut(), local_media_base) {
+            o.insert("mediaBase".into(), json!(base));
+            o.insert("host".into(), json!(self.host_label()));
+        }
+        r
+    }
+
     pub fn update_check(&self) -> Value {
         update_reply(self.post(&self.run_agent, "/v1/update/check", &json!({})), &self.host_label())
     }
@@ -1100,6 +1117,17 @@ fn files_reply(r: Result<Value, String>, host: &str) -> Value {
         Ok(v) => v,
         Err(e) if matches!(e.as_str(), "Unknown endpoint" | "Not found") => {
             json!({ "ok": false, "error": format!("Update Content Desk on {host} to use its files from here.") })
+        }
+        Err(e) => json!({ "ok": false, "error": e }),
+    }
+}
+
+/// A host from before 0.5 has no brands: its videos are in the built-in look or its own kit, as before.
+fn brand_reply(r: Result<Value, String>, host: &str) -> Value {
+    match r {
+        Ok(v) => v,
+        Err(e) if matches!(e.as_str(), "Unknown endpoint" | "Not found") => {
+            json!({ "ok": false, "unsupported": true, "error": format!("Update Content Desk on {host} to use styles from here.") })
         }
         Err(e) => json!({ "ok": false, "error": e }),
     }
@@ -1659,6 +1687,9 @@ mod tests {
         fn cancel_run(&self, _id: Option<&str>, _tag: &str) -> bool { true }
         fn allowed_roots(&self) -> Arc<Mutex<Vec<PathBuf>>> { self.allowed.clone() }
         fn subscribe(&self) -> broadcast::Receiver<(String, Value)> { self.events.subscribe() }
+        fn brand(&self, op: &str, payload: &Value) -> Value {
+            json!({ "ok": true, "op": op, "got": payload })
+        }
         fn update_check(&self) -> Value {
             json!({ "ok": true, "host": self.host_name(), "current": "0.3.0", "available": "0.4.0" })
         }
@@ -1910,6 +1941,12 @@ mod tests {
         let url = format!("http://127.0.0.1:{}", host.port());
         let client = RemoteClient::new(url.clone(), token);
 
+        let styles = client.brand("run", &json!({ "args": ["list"] }), Some("http://127.0.0.1:1/r"));
+        assert_eq!((&styles["op"], &styles["got"]["args"][0]), (&json!("run"), &json!("list")));
+        assert_eq!(styles["mediaBase"], "http://127.0.0.1:1/r");
+        let old = brand_reply(Err("Not found".into()), "studio");
+        assert!(old["unsupported"] == true && old["error"].as_str().unwrap().contains("Update Content Desk on studio"));
+
         let chk = client.update_check();
         assert_eq!(chk["ok"], true, "{chk}");
         assert_eq!(chk["host"], "test-mini");
@@ -1927,6 +1964,7 @@ mod tests {
         assert_eq!(inst["restarting"], true);
 
         let stranger = RemoteClient::new(url, "wrong".into());
+        assert_eq!(stranger.brand("run", &json!({}), None)["ok"], false);
         assert_eq!(stranger.update_check()["ok"], false);
         assert_eq!(stranger.update_install("0.4.0")["ok"], false);
 
@@ -1939,10 +1977,10 @@ mod tests {
         assert_eq!(newer_reply(Err("timed out".into()), "studio")["unsupported"], Value::Null, "only a missing endpoint means old");
 
         // Pre-0.4 host returns 404 / Not found -> friendly guidance.
-        let old = update_reply(Err("Not found".into()), "minimac");
+        let old = update_reply(Err("Not found".into()), "studio");
         assert_eq!(old["ok"], false);
         assert_eq!(old["unsupported"], true);
-        assert!(old["error"].as_str().unwrap().contains("minimac"));
+        assert!(old["error"].as_str().unwrap().contains("studio"));
 
         host.stop();
     }

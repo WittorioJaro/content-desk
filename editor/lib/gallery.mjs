@@ -3,10 +3,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { loadMotionIndex, materializeMotionGraphic, motionDir, parseTemplateFile } from './motion-library.mjs';
-import { dataRoot, loadSettings, requireBrandKit } from './config.mjs';
+import { dataRoot, kitForEdit, project } from './config.mjs';
 import { renderScene } from './scene/render.mjs';
 import { brandItems } from './brands.mjs';
-import { UserError } from './util.mjs';
+import { UserError, readJSON } from './util.mjs';
 
 export const savedScenes = () => path.join(dataRoot(), 'editor', 'motion', 'saved');
 const samples = {
@@ -18,8 +18,13 @@ const samples = {
   title:{text:'The cost of *context*'}, chapter:{index:3,text:'A quieter *workflow*'},
   number:{value:128,unit:'GB'}, callout:{value:24,unit:'hours'},
 };
-function entry(t) {
-  const key = createHash('sha256').update('gallery-2'+t.hash+JSON.stringify(samples[t.id])).digest('hex').slice(0,20);
+/** The gallery shows the brand of the project it was opened from. */
+function galleryKit() {
+  const dir = process.env.CDEDIT_PROJECT, file = dir && project(dir).timeline;
+  return kitForEdit(file && fs.existsSync(file) ? readJSON(file, null) : null);
+}
+function entry(t, kit = galleryKit()) {
+  const key = createHash('sha256').update('gallery-2'+t.hash+JSON.stringify(samples[t.id])+(kit.theme?.key || '')).digest('hex').slice(0,20);
   const dir = path.join(motionDir(), 'previews', key);
   const ready = ['ready','preview.mp4','poster.jpg'].every(f => fs.existsSync(path.join(dir,f)));
   return { id:t.id, label:t.label, category:t.category, layer:t.layer, duration:t.duration, tags:t.tags,
@@ -27,7 +32,8 @@ function entry(t) {
     poster:path.join(dir,'poster.jpg'), video:path.join(dir,'preview.mp4') };
 }
 export function galleryList() {
-  return Object.values(loadMotionIndex().templates).map(entry);
+  const kit = galleryKit();
+  return Object.values(loadMotionIndex().templates).map((t) => entry(t, kit));
 }
 export async function preview(id) {
   const index = loadMotionIndex(), t = index.templates[id];
@@ -46,7 +52,7 @@ export async function preview(id) {
     }
     const made = materializeMotionGraphic({ graphics:tmp }, 'sample', id, { index, props });
     for (const f of fs.readdirSync(tmp)) if(f!=='sample') fs.renameSync(path.join(tmp,f),path.join(made.dir,f));
-    const kit = requireBrandKit(loadSettings());
+    const kit = galleryKit();
     await renderScene(made.dir, {kit, width:768,height:432,previewWidth:768,fps:24,layer:'full',quick:true,gallery:true});
     for(const f of ['preview.mp4','poster.jpg']) fs.renameSync(path.join(made.dir,f),path.join(tmp,f));
     fs.rmSync(made.dir,{recursive:true});

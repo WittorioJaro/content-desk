@@ -9,10 +9,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
-import { pathToFileURL } from 'node:url';
 import { createCanvas } from '@napi-rs/canvas';
 import { FFMPEG, readJSON, writeJSON, UserError } from '../util.mjs';
-import { ensureFonts, makeApi, drawElement, alphaBounds, holdTime, W, H } from './runtime.mjs';
+import { ensureFonts, makeApi, importScene, drawElement, alphaBounds, holdTime, W, H } from './runtime.mjs';
+import { backgroundOf } from '../brand/theme.mjs';
+import { sceneTheme } from '../../../app/ui/shared/restyle.mjs';
 import { sheetTimestamps, inspectFrame, evaluateSceneQA, frameDiff } from './qa.mjs';
 import { renderHtmlScene, htmlStill, launchHtmlBrowser } from './html.mjs';
 
@@ -102,13 +103,15 @@ export function finishRender(dir, o, { cfg, duration, layer, fps, size, frames, 
   };
 }
 
-export async function loadScene(dir) {
+export async function loadScene(dir, kit = null) {
   const file = path.join(dir, 'scene.mjs');
   if (!fs.existsSync(file)) throw new UserError(`No scene.mjs in ${dir}`);
-  const mod = await import(pathToFileURL(file).href + `?v=${fs.statSync(file).mtimeMs}`);
+  const mod = await importScene(file, kit);
+  if (kit?.theme) kit.theme.paint = await backgroundOf(kit.theme);
+  const theme = kit?.theme ? sceneTheme(kit.theme, fs.readFileSync(file, 'utf8')) : null;
   if (typeof mod.default !== 'function') throw new UserError(`${file} must export a default render(ctx, t, api, props) function`);
   const cfg = readJSON(path.join(dir, 'scene.json'), {});
-  return { mod, cfg };
+  return { mod, cfg, theme };
 }
 
 /**
@@ -120,7 +123,7 @@ export async function loadScene(dir) {
  */
 export async function renderScene(dir, o) {
   if (fs.existsSync(path.join(dir, 'scene.html'))) return renderHtmlScene(dir, o);
-  const { mod, cfg } = await loadScene(dir);
+  const { mod, cfg, theme } = await loadScene(dir, o.kit);
   const duration = Number(o.duration ?? cfg.duration ?? mod.meta?.duration ?? 5);
   const layer = o.layer ?? cfg.layer ?? mod.meta?.layer ?? 'full';
   const fps = o.fps || 30;
@@ -129,10 +132,10 @@ export async function renderScene(dir, o) {
   ensureFonts(o.kit);
   const size = renderSize(o), { outW, outH } = size;
   const scale = outW / W, toMaster = size.masterScale / scale;
-  const api = makeApi({ kit: o.kit, duration, fps, scale, face: o.face || null, pipRect: o.pipRect || null });
+  const api = makeApi({ kit: o.kit, theme, duration, fps, scale, face: o.face || null, pipRect: o.pipRect || null });
   const props = o.props || cfg.props || {};
   if (mod.setup) await mod.setup(api, props, { dir });
-  const el = await elementFor(mod, o.element, props, { kit: o.kit, duration, fps, face: o.face || null, pipRect: o.pipRect || null });
+  const el = await elementFor(mod, o.element, props, { kit: o.kit, theme, duration, fps, face: o.face || null, pipRect: o.pipRect || null });
   const canvas = createCanvas(outW, outH);
   const ctx = canvas.getContext('2d');
   // Track raster drawImage upscale ratios so blurry low-res crops are caught deterministically.
@@ -257,10 +260,10 @@ export async function renderScenesBatch(jobs, { concurrency = 4, settle = false 
 }
 
 /** The editor's changes as drawElement wants them, with the element's bounds (for pop / wipe). null: none. */
-async function elementFor(mod, element, props, { kit, duration, fps, face = null, pipRect = null }) {
+async function elementFor(mod, element, props, { kit, theme, duration, fps, face = null, pipRect = null }) {
   if (!element || (!element.transform && !element.anim)) return null;
   const cw = 480, ch = 270, cv = createCanvas(cw, ch), c = cv.getContext('2d');
-  const small = makeApi({ kit, duration, fps, scale: cw / W, face, pipRect });
+  const small = makeApi({ kit, theme, duration, fps, scale: cw / W, face, pipRect });
   c.setTransform(cw / W, 0, 0, cw / W, 0, 0);
   mod.default(c, holdTime(duration), small, props);
   return { ...element, box: alphaBounds(c, cw, ch) || undefined };
@@ -311,15 +314,15 @@ export async function writeStills(dir, stills, { over, outW, outH, stillTimes = 
 /** One still of a scene at time t (PNG), for quick looks while writing it. */
 export async function sceneStill(dir, t, out, o) {
   if (fs.existsSync(path.join(dir, 'scene.html'))) return htmlStill(dir, t, out, o);
-  const { mod, cfg } = await loadScene(dir);
+  const { mod, cfg, theme } = await loadScene(dir, o.kit);
   const duration = Number(o.duration ?? cfg.duration ?? mod.meta?.duration ?? 5);
   const layer = o.layer ?? cfg.layer ?? mod.meta?.layer ?? 'full';
   ensureFonts(o.kit);
   const outW = o.width || 1920, outH = Math.round(outW * 9 / 16);
-  const api = makeApi({ kit: o.kit, duration, fps: o.fps || 30, scale: outW / W, face: o.face || null, pipRect: o.pipRect || null });
+  const api = makeApi({ kit: o.kit, theme, duration, fps: o.fps || 30, scale: outW / W, face: o.face || null, pipRect: o.pipRect || null });
   const props = o.props || cfg.props || {};
   if (mod.setup) await mod.setup(api, props, { dir });
-  const el = await elementFor(mod, o.element, props, { kit: o.kit, duration, fps: o.fps || 30, face: o.face || null, pipRect: o.pipRect || null });
+  const el = await elementFor(mod, o.element, props, { kit: o.kit, theme, duration, fps: o.fps || 30, face: o.face || null, pipRect: o.pipRect || null });
   const cv = createCanvas(outW, outH), ctx = cv.getContext('2d');
   if (layer === 'over') {
     if (o.backdropPng && fs.existsSync(o.backdropPng)) {

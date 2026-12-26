@@ -125,7 +125,7 @@ pub enum Provider {
 }
 
 impl Provider {
-    fn executable(self) -> &'static str {
+    pub(crate) fn executable(self) -> &'static str {
         match self {
             Self::Claude => "claude",
             Self::Codex => "codex",
@@ -180,7 +180,7 @@ impl Provider {
 
     /// The model and effort a job runs with: what the person picked, never swapped for another. Settings and
     /// defaults only fill in what they left out.
-    fn selection(self, settings: &Value, quick: bool, model: Option<&str>, effort: Option<&str>) -> (String, &'static str) {
+    pub(crate) fn selection(self, settings: &Value, quick: bool, model: Option<&str>, effort: Option<&str>) -> (String, &'static str) {
         let raw = model.filter(|name| !name.trim().is_empty()).unwrap_or_else(|| self.model(settings, quick));
         let model = self.canonical_model(raw);
         let effort = self.resolve_effort(&model, effort).unwrap_or_else(|| self.default_effort(&model));
@@ -247,7 +247,7 @@ impl Provider {
         out
     }
 
-    fn session<'a>(self, session: &'a Value, folder: &Path) -> Option<&'a str> {
+    pub(crate) fn session<'a>(self, session: &'a Value, folder: &Path) -> Option<&'a str> {
         let owner = session.get("provider").cloned().unwrap_or(json!(Self::Claude));
         if owner != json!(self) || session["folder"] != json!(folder) { return None; }
         session["sessionId"].as_str().filter(|id| !id.is_empty() && !id.starts_with('-'))
@@ -426,6 +426,7 @@ pub(crate) fn configure_agent(cmd: &mut Command, r: &AgentRun) {
             if let Some(root) = editor.parent() {
                 cmd.arg("--add-dir").arg(root.join("app/ui/shared"));
                 cmd.arg("--add-dir").arg(root.join("agents/content-desk-edit"));
+                cmd.arg("--add-dir").arg(root.join("agents/content-desk-brand"));
             }
             if brand.is_dir() { cmd.arg("--add-dir").arg(brand); }
             for library in libs.iter().filter(|dir| dir.is_dir()) {
@@ -439,7 +440,7 @@ pub(crate) fn configure_agent(cmd: &mut Command, r: &AgentRun) {
     }
 }
 
-fn normalize(provider: Provider, event: Value) -> Value {
+pub(crate) fn normalize(provider: Provider, event: Value) -> Value {
     let init = |id: &Value| json!({"type":"system", "subtype":"init", "session_id":id});
     match provider {
         Provider::Claude => event,
@@ -534,7 +535,7 @@ fn find_in(path: &str, exe: &str) -> Option<PathBuf> {
     }
 }
 
-fn read_json(p: &Path) -> Value {
+pub(crate) fn read_json(p: &Path) -> Value {
     std::fs::read_to_string(p).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null)
 }
 
@@ -560,7 +561,7 @@ fn remember_turn(e: &Path, revision: bool) -> Result<(), String> {
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-fn write_atomic(p: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_atomic(p: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(d) = p.parent() {
         std::fs::create_dir_all(d)?;
     }
@@ -646,7 +647,7 @@ fn unarchive_edit(edit_dir: &Path, archived: &Path) {
     }
 }
 
-fn now_iso() -> String {
+pub(crate) fn now_iso() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
@@ -663,12 +664,12 @@ fn takes(folder: &Path) -> Vec<String> {
     v
 }
 
-fn kill_group(pid: u32) {
+pub(crate) fn kill_group(pid: u32) {
     // The agent and everything it started (node, ffmpeg) share its process group.
     let _ = Command::new("/bin/kill").args(["-TERM", &format!("-{pid}")]).status();
 }
 
-fn spawn_editor(cmd: &mut Command, edit: &Path) -> std::io::Result<(std::process::Child, tempfile::TempDir)> {
+pub(crate) fn spawn_editor(cmd: &mut Command, edit: &Path) -> std::io::Result<(std::process::Child, tempfile::TempDir)> {
     let work = edit.join("work");
     std::fs::create_dir_all(&work)?;
     // A force-quit can bypass TempDir::drop. Only collect jobs with a dead provider process.
@@ -751,6 +752,38 @@ fn moves_media(args: &[String]) -> bool {
     args.first().map(String::as_str) == Some("archive") && args.get(1).is_some_and(|a| matches!(a.as_str(), "send" | "offload" | "restore" | "posted"))
 }
 
+/// The `cdedit` command on the agent's PATH (a two-line script into the checkout's toolkit).
+fn shim(data_root: &Path, editor: &Path) -> Result<PathBuf, String> {
+    let dir = data_root.join("editor/bin");
+    let file = dir.join("cdedit");
+    let body = format!("#!/bin/sh\nexec node \"{}\" \"$@\"\n", editor.join("bin/cdedit.mjs").display());
+    if std::fs::read_to_string(&file).ok().as_deref() != Some(body.as_str()) {
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        std::fs::write(&file, &body).map_err(|e| e.to_string())?;
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755));
+    }
+    Ok(dir)
+}
+
+/// A program of the toolkit (node, an agent's CLI) set up to run in `folder`, in its own process group.
+pub(crate) fn toolkit_command(data_root: &Path, program: &str, folder: &Path) -> Result<Command, String> {
+    let editor = editor_root().ok_or("The editing toolkit isn’t available.")?;
+    let shim = shim(data_root, &editor)?;
+    let path = tool_path(&shim);
+    let exe = find_in(&path, program).ok_or_else(|| format!("{program} isn’t installed (looked in {path})"))?;
+    let mut cmd = Command::new(exe);
+    cmd.current_dir(folder)
+        .env("PATH", path)
+        .env("CDEDIT_PROJECT", folder)
+        .env("CONTENT_DESK_HOME", data_root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+    Ok(cmd)
+}
+
 impl EditJobs {
     pub fn new(app: AppHandle, data_root: PathBuf) -> Arc<EditJobs> {
         let allowed = Arc::new(Mutex::new(Vec::new()));
@@ -780,7 +813,7 @@ impl EditJobs {
         })
     }
 
-    fn emit(&self, event: &str, payload: Value) {
+    pub(crate) fn emit(&self, event: &str, payload: Value) {
         let _ = self.app.emit(event, payload.clone());
         let _ = self.events.send((event.to_string(), payload));
     }
@@ -823,6 +856,7 @@ impl EditJobs {
         let mut roots = vec![
             folder.to_path_buf(),
             self.brand_kit(),
+            self.data_root.join("editor/brands"),
             self.data_root.join("editor/fonts"),
             self.data_root.join("editor/motion/previews"),
             self.data_root.join("editor/thumbs"),
@@ -919,20 +953,6 @@ impl EditJobs {
         Value::Null
     }
 
-    /// The `cdedit` command on the agent's PATH (a two-line script into the checkout's toolkit).
-    fn shim(&self, editor: &Path) -> Result<PathBuf, String> {
-        let dir = self.data_root.join("editor/bin");
-        let file = dir.join("cdedit");
-        let body = format!("#!/bin/sh\nexec node \"{}\" \"$@\"\n", editor.join("bin/cdedit.mjs").display());
-        if std::fs::read_to_string(&file).ok().as_deref() != Some(body.as_str()) {
-            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-            std::fs::write(&file, &body).map_err(|e| e.to_string())?;
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755));
-        }
-        Ok(dir)
-    }
-
     /// What's missing to run edit jobs on this Mac, if anything.
     pub fn toolkit(&self) -> Value {
         let Some(editor) = editor_root() else {
@@ -969,20 +989,7 @@ impl EditJobs {
     }
 
     fn command(&self, program: &str, folder: &Path) -> Result<Command, String> {
-        let editor = editor_root().ok_or("The editing toolkit isn’t available.")?;
-        let shim = self.shim(&editor)?;
-        let path = tool_path(&shim);
-        let exe = find_in(&path, program).ok_or_else(|| format!("{program} isn’t installed (looked in {path})"))?;
-        let mut cmd = Command::new(exe);
-        cmd.current_dir(folder)
-            .env("PATH", path)
-            .env("CDEDIT_PROJECT", folder)
-            .env("CONTENT_DESK_HOME", &self.data_root)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0);
-        Ok(cmd)
+        toolkit_command(&self.data_root, program, folder)
     }
 
     // ---- state for the window ------------------------------------------------------------------------------
@@ -1312,7 +1319,7 @@ impl EditJobs {
         let instructions = std::fs::read_to_string(&protocol).map_err(|err| format!("{}: {err}", protocol.display()))?;
         let e = folder.join("Edit");
 
-        let brand = self.brand_kit();
+        let brand = crate::brandjob::project_brand(&self.data_root, &editor, folder).unwrap_or_else(|| self.brand_kit());
         let libs: Vec<PathBuf> = match settings.get("brollLibrary") {
             Some(Value::Array(a)) => a.iter().filter_map(|v| v.as_str()).map(PathBuf::from).collect(),
             Some(Value::String(s)) => vec![PathBuf::from(s)],

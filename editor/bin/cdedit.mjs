@@ -8,7 +8,9 @@ import path from 'node:path';
 import { loadMotionIndex, loadMotionUsage, planMotionSequence, materializeMotionGraphic, searchMotionLibrary } from '../lib/motion-library.mjs';
 import { galleryList, preview, publishDesign } from '../lib/gallery.mjs';
 import { motionIssues, motionPlacements } from '../lib/motion-edit.mjs';
-import { requireProject, loadSettings, saveSettings, requireBrandKit, brandKit, EDITOR_ROOT } from '../lib/config.mjs';
+import { requireProject, loadSettings, saveSettings, requireBrandKit, brandKit, kitForEdit, isBrandId, EDITOR_ROOT } from '../lib/config.mjs';
+import { brandCommand, BRAND_HELP } from '../lib/brand/cli.mjs';
+import { defaultBrand, describe as describeBrand } from '../lib/brand/store.mjs';
 import { trackEdit, saveEdit } from '../lib/timeline-store.mjs';
 import { UserError, readJSON, writeJSON, writeText, tc, parseTime, round3, which, FFMPEG, must } from '../lib/util.mjs';
 import { claimSourceIds } from '../lib/source-ids.mjs';
@@ -40,7 +42,7 @@ import { HOUSE_STYLE, defaultStyleFields, isStylePath, houseValueForPath, valida
 // ---- args -----------------------------------------------------------------------------------------------
 
 // Flags that never take a value, so `graphic render --preview g1` doesn't swallow the id.
-const SWITCHES = new Set(['all-stale', 'preview', 'quick', 'full', 'force', 'no-changes', 'no-upper']);
+const SWITCHES = new Set(['draft', 'fresh', 'all-stale', 'preview', 'quick', 'full', 'force', 'no-changes', 'no-upper']);
 
 function parseArgs(argv) {
   const pos = [], flags = {};
@@ -66,6 +68,13 @@ function editStyle(P) {
   const brief = fs.existsSync(P.brief) ? fs.readFileSync(P.brief, 'utf8') : '';
   if (brief.startsWith('**Revision**')) return;
   return /^Style:\s*\*\*(standard|full|raw)\*\*/im.exec(brief)?.[1].toLowerCase();
+}
+
+/** The brand the brief names (`Brand: **Signal** (signal)`), when it's one that exists. */
+function briefBrand(P) {
+  const id = fs.existsSync(P.brief) ? /^Brand:\s.*\(([a-z0-9-]+)\)\s*$/im.exec(fs.readFileSync(P.brief, 'utf8'))?.[1] : null;
+  if (!id || !isBrandId(id)) return null;
+  try { return describeBrand(id).ready ? id : null; } catch { return null; }
 }
 
 function checkMotion(P, edit, report) {
@@ -459,8 +468,8 @@ async function renderScenes(jobs) {
  * `force(id)`: keep the render even if QA finds errors. `publish`: offer reusable designs to the Motion Gallery.
  */
 async function renderGraphics(P, ids, { previewOnly = false, dur, force = () => false, publish = false } = {}) {
-  const kit = requireBrandKit(loadSettings());
   const edit = fs.existsSync(P.timeline) ? readJSON(P.timeline) : null;
+  const kit = kitForEdit(edit), brandKey = kit.theme?.key || '';
   // Check every graphic before writing or rendering any of them.
   const plans = ids.map((id) => {
     const dir = path.join(P.graphics, id), on = graphicOnTimeline(P, edit, id), { placed } = on;
@@ -531,6 +540,8 @@ async function renderGraphics(P, ids, { previewOnly = false, dur, force = () => 
       o.renderKey = madeFrom;
       if (!previewOnly) o.masterRenderKey = madeFrom;
     }
+    if (brandKey) o.brandKey = brandKey; else delete o.brandKey;
+    if (!previewOnly) { if (brandKey) o.masterBrandKey = brandKey; else delete o.masterBrandKey; }
     changed = true;
   }
   if (changed) saveEdit(P, fresh);
@@ -541,15 +552,18 @@ async function renderGraphics(P, ids, { previewOnly = false, dur, force = () => 
   return infos;
 }
 
+/** What the project's brand draws like, for telling which graphics were made in another one. */
+const brandKeyOf = (edit) => kitForEdit(edit).theme?.key || '';
+
 /** Makes the export-size masters the timeline still needs. Returns the timeline to export. */
 async function renderMasters(P, edit) {
-  const due = (e) => (e.overlays || []).filter((o) => o.scene && (needsMasterRender(o) || !fs.existsSync(P.abs(o.file))));
+  const due = (e) => (e.overlays || []).filter((o) => o.scene && (needsMasterRender(o, brandKeyOf(e)) || !fs.existsSync(P.abs(o.file))));
   const todo = due(edit);
   if (!todo.length) return edit;
   const message = `Rendering ${todo.length} graphic${todo.length > 1 ? 's' : ''} at full size: ${todo.map((o) => o.id).join(', ')}`;
   if (flags.progress === 'json') console.log(JSON.stringify({ phase: 'graphics', message })); else log(message);
   // What's previewed already passed QA (or was kept on purpose): don't fail the export over it.
-  const seen = new Set(todo.filter((o) => !needsRender(o)).map((o) => o.id));
+  const seen = new Set(todo.filter((o) => !needsRender(o, brandKeyOf(edit))).map((o) => o.id));
   await renderGraphics(P, todo.map((o) => o.id), { force: (id) => seen.has(id) });
   const fresh = loadEdit(P), left = due(fresh);
   if (left.length) throw new UserError(`changed while rendering: ${left.map((o) => o.id).join(', ')}. Export again.`);
@@ -655,6 +669,7 @@ Look, check, export
   publish get | save --data JSON | draft [--agent A]  titles, thumbnails, description and timestamps (Publish/)
   finish --summary "..." [--no-changes]             check + previews + hand over to the app (--no-changes: only an
                                                    answer, the timeline wasn't touched)
+  ${BRAND_HELP.split('\n').join('\n  ')}
   settings [--brand-kit DIR] [--broll DIR]          per-Mac settings
   doctor                                            check the tools are installed`);
   },
@@ -674,6 +689,8 @@ Look, check, export
     rows.push(['browser (screen recordings)', chrome]);
     out(rows.map(([k, v]) => `${v ? '✓' : '✗'} ${k}${v ? `: ${v}` : ''}`).join('\n'), Object.fromEntries(rows));
   },
+
+  async brand() { await brandCommand({ sub, pos, flags, out, log }); },
 
   async settings() {
     const patch = {};
@@ -715,6 +732,10 @@ Look, check, export
     if (!existing) {
       edit.fps = first.fps; edit.width = first.width; edit.height = first.height;
       Object.assign(edit, defaultStyleFields());
+      // The brand picked for this video in the brief, else the one set for new videos. Without either (or with this
+      // Mac's own kit) nothing is written down, as before.
+      const picked = briefBrand(P) || defaultBrand();
+      if (picked !== 'kit' && (picked !== 'house' || path.resolve(loadSettings().brandKit) !== path.resolve(brandKit(loadSettings(), 'house').root))) edit.brand = picked;
     }
     claimSourceIds(P, edit.sources);
     if (flags.title) edit.title = String(flags.title);
@@ -744,8 +765,9 @@ Look, check, export
   async brief() {
     const P = requireProject(projectDir());
     const s = loadSettings();
+    const kit = brandKit(s, fs.existsSync(P.timeline) ? readJSON(P.timeline).brand : briefBrand(P) || defaultBrand());
     const text = fs.existsSync(P.brief) ? fs.readFileSync(P.brief, 'utf8') : '(no brief: edit with the defaults)';
-    out(`${text}\n\n---\nDefaults on this Mac: ${JSON.stringify(s.defaults)}\nBrand kit: ${s.brandKit}\nB-roll library: ${s.brollLibrary.join(', ')}`, { brief: text, settings: s });
+    out(`${text}\n\n---\nDefaults on this Mac: ${JSON.stringify(s.defaults)}\nBrand kit: ${kit.root}\nB-roll library: ${s.brollLibrary.join(', ')}`, { brief: text, settings: s });
   },
 
   async assets() {
@@ -1132,7 +1154,7 @@ Look, check, export
     saveEdit(P, edit);
     for (const file of used) broll.markUsed(file, P.title);
     const done = lines.map((line) => line());
-    const stale = edit.overlays.filter((o) => placed.has(o.id) && needsRender(o)).map((o) => o.id);
+    const stale = edit.overlays.filter((o) => placed.has(o.id) && needsRender(o, brandKeyOf(edit))).map((o) => o.id);
     const notes = warnings.filter(about), lay = layout(edit);
     out([
       `✓ ${ops.length} operation${ops.length > 1 ? 's' : ''} (${lay.clips.length} clips, ${tc(lay.duration)})`,
@@ -1176,7 +1198,7 @@ Look, check, export
       const previewOnly = !flags.full && !!(flags.preview || flags.quick || process.env.CDEDIT_AGENT);
       const ids = [...new Set(pos.slice(2))];
       if (flags['all-stale']) {
-        for (const o of loadEdit(P).overlays || []) if ((flags.full ? needsMasterRender : needsRender)(o) && !ids.includes(o.id)) ids.push(o.id);
+        for (const o of loadEdit(P).overlays || []) if ((flags.full ? needsMasterRender : needsRender)(o, brandKeyOf(loadEdit(P))) && !ids.includes(o.id)) ids.push(o.id);
         if (!ids.length) return out('nothing to render: every graphic is up to date', []);
       }
       if (!ids.length || ids.some((x) => !/^[A-Za-z][\w-]{0,31}$/.test(x))) throw new UserError('usage: cdedit graphic render <id> [<id> ...] [--all-stale] [--preview|--full] [--dur S] [--force]');
@@ -1188,8 +1210,8 @@ Look, check, export
     }
     if (!id || !/^[A-Za-z][\w-]{0,31}$/.test(id)) throw new UserError(`usage: cdedit graphic ${sub || 'new|render|still'} <id>`);
     const dir = path.join(P.graphics, id);
-    const kit = requireBrandKit(loadSettings());
     const edit = fs.existsSync(P.timeline) ? readJSON(P.timeline) : null;
+    const kit = kitForEdit(edit);
     if (sub === 'new') {
       const props = jsonFlag(flags.props, 'props') || {};
       let tpl = flags.template;
@@ -1366,7 +1388,7 @@ Look, check, export
       return out(`scanned ${id}: ${res.regions.length} sensitive region${res.regions.length === 1 ? '' : 's'} detected -> ${path.join(dir, 'blur.json')}`, res);
     }
     if (sub === 'frame') {
-      const kit = requireBrandKit(loadSettings());
+      const kit = kitForEdit(edit);
       const blurBoxes = flags['blur-boxes'] ? jsonFlag(flags['blur-boxes'], 'blur-boxes') : null;
       const r = await frameRecording(dir, kit, {
         W: edit?.width || 3840,
@@ -1451,7 +1473,7 @@ Look, check, export
     let edit = loadEdit(P);
     const codec = flags.codec || loadSettings().defaults.exportCodec || 'hevc';
     if (flags.draft) {
-      const stale = (edit.overlays || []).filter(needsRender).map((o) => o.id);
+      const stale = (edit.overlays || []).filter((o) => needsRender(o, brandKeyOf(edit))).map((o) => o.id);
       if (stale.length) throw new UserError(`not rendered yet, or changed since: ${stale.join(', ')}. Run: cdedit graphic render ${stale.join(' ')}`);
     } else edit = await renderMasters(P, edit);
     let last = 0;
@@ -1551,7 +1573,7 @@ Look, check, export
     r.warnings.push(...continuityChecks(edit));
     checkMotion(P, edit, r);
     r.warnings.push(...offlineWarning(offline));
-    const stale = (edit.overlays || []).filter(needsRender);
+    const stale = (edit.overlays || []).filter((o) => needsRender(o, brandKeyOf(edit)));
     if (stale.length) throw new UserError(`not finished, graphics changed since their preview: cdedit graphic render ${stale.map((o) => o.id).join(' ')}`);
     if (r.errors.length) throw new UserError(`not finished, edit.json has errors:\n- ${r.errors.join('\n- ')}`);
     jobUpdate(P.job, { phase: 'finish', message: 'Making previews' });

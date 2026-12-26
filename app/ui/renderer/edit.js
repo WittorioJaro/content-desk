@@ -13,10 +13,12 @@ import * as TL from '../shared/timeline.mjs';
 import * as HS from '../shared/house-style.mjs';
 import * as CAP from '../shared/captions.mjs';
 import { createCaptions, captionStyleName } from './captions-panel.js';
-import { DEFAULT_THEME } from '../shared/theme.mjs';
+import { DEFAULT_THEME, lighter } from '../shared/theme.mjs';
+import { footageTheme } from '../shared/restyle.mjs';
 import * as Host from './scenehost.js';
 import { interacting, onSettle } from './stable.js';
 import { exportPart, nth } from './videos.js';
+import * as Brands from './brands.js';
 import { createPlayer, webCodecsSupported } from './player.js';
 
 const desk = window.desk;
@@ -113,6 +115,45 @@ function derive({ preview = false } = {}) {
 // What the window does for this step: say something wherever you are, name a video, open one in another area.
 let host = { toast: null, title: () => '', go() {} };
 const goTo = (area) => host.go(area, projectId);
+// ---------- the video's brand ----------
+// `edit.brand` (an id from the Brand page; none: this Mac's kit). Its look draws the live graphics; its key tells which
+// rendered ones are in another brand's colors. Until it's known (undefined) nothing is called stale.
+let look = null, brandKey, brandLoaded = null;
+const captionTheme = () => (look ? footageTheme(look.theme) : DEFAULT_THEME);
+let brandList = null;       // [{ id, name, isDefault, ready }] for the pickers; null until asked (or on an older host)
+async function syncBrand({ force = false } = {}) {
+  if (!edit || !S?.toolkit?.ok) return;
+  const want = `${S.mediaBase}|${edit.brand || 'kit'}`;
+  if (brandLoaded === want && !force) return;
+  brandLoaded = want;
+  let r = await Brands.run('show', edit.brand || 'kit');
+  // A style that was removed: the export falls back to this Mac's kit, so the window does too.
+  if (!r.ok && !r.unsupported && edit?.brand) r = await Brands.run('show', 'kit');
+  if (brandLoaded !== want || !edit) return;
+  if (!r.ok) { brandLoaded = null; if (!r.unsupported) console.warn('brand', r.error); return; }
+  const next = await Brands.lookOf(r.data.theme, media).catch((e) => { console.warn('brand', e); return null; });
+  if (brandLoaded !== want || !edit) return;
+  if (brandKey === r.data.key && (look?.key || '') === (next?.key || '')) return;
+  look = next; brandKey = r.data.key;
+  Host.setBrand(look);
+  if (!built) return;
+  E.pip.style.borderColor = look ? `color-mix(in srgb, ${lighter(look.theme)} 92%, transparent)` : '';
+  buildOverlayEls(); renderTimeline(); gfxDirty = true; frame(true); renderSide(); renderExport();
+  queueRerenders();
+}
+async function loadBrandList(then) {
+  const r = await Brands.run('list');
+  brandList = r.ok ? r.data.filter((b) => b.ready) : [];
+  then?.();
+}
+/** A menu of brands. `value` null means the default; `onPick(brand)`. */
+function brandSelect(value, onPick) {
+  const s = h('select', 'ev-select');
+  for (const b of brandList || []) { const o = h('option', '', b.name); o.value = b.id; s.append(o); }
+  s.value = value || brandList?.find((b) => b.isDefault)?.id || '';
+  s.addEventListener('change', () => onPick(brandList.find((b) => b.id === s.value)));
+  return s;
+}
 
 // ---------- loading ----------
 let lastAssetMtimes = '';
@@ -223,6 +264,7 @@ function followExport(fresh) {
 function adopt(e) {
   edit = e;
   derive();
+  syncBrand();
   if (sel && !findSel()) sel = null;
   loadWords();
   if (built) {
@@ -370,7 +412,7 @@ function parseBrief(md) {
 function composeBrief(b) {
   const st = STYLES[b.style];
   const yes = (k) => (b[k] ? 'yes' : 'no');
-  return `# Edit brief\n\nStyle: **${b.style}** (${st.blurb})\n\n- Zooms: ${yes('zooms')}\n- Graphics, titles and lower thirds: ${yes('graphics')}\n- B-roll: ${yes('broll')}\n- Screen recordings: ${yes('screens')}\n- Captions: ${yes('captions')}\n\n## Instructions\n${b.text.trim() || '(none)'}\n`;
+  return `# Edit brief\n\nStyle: **${b.style}** (${st.blurb})${b.brand ? `\nBrand: **${b.brand.name}** (${b.brand.id})` : ''}\n\n- Zooms: ${yes('zooms')}\n- Graphics, titles and lower thirds: ${yes('graphics')}\n- B-roll: ${yes('broll')}\n- Screen recordings: ${yes('screens')}\n- Captions: ${yes('captions')}\n\n## Instructions\n${b.text.trim() || '(none)'}\n`;
 }
 let briefDraft = null;
 let resumeDraft = '';
@@ -725,8 +767,8 @@ const savedBrief = () => {
   return { style: saved.style || 'standard', zooms: saved.zooms ?? true, graphics: saved.graphics ?? true, broll: saved.broll ?? true, screens: saved.screens ?? true, captions: saved.captions ?? false, text: '' };
 };
 const keepBrief = (b) => store.set('editBrief', { style: b.style, zooms: b.zooms, graphics: b.graphics, broll: b.broll, screens: b.screens, captions: b.captions });
-/** The choices of a brief: a style, and what goes on top. They change `b` in place. */
-function briefChoices(b) {
+/** The choices of a brief: a style, and what goes on top. They change `b` in place. `own`: the brand the video has. */
+function briefChoices(b, own = null) {
   const styles = h('div', 'ev-styles');
   for (const [k, st] of Object.entries(STYLES)) {
     const c = h('button', `ev-style${b.style === k ? ' on' : ''}`);
@@ -741,12 +783,20 @@ function briefChoices(b) {
     t.addEventListener('click', () => { b[k] = !b[k]; paint(); });
     extras.append(t);
   }
+  const brandRow = h('div', 'ev-row ev-brandrow');
+  const paintBrands = () => {
+    if (!(brandList?.length > 1)) return;
+    b.brand = brandList.find((x) => x.id === (b.brand?.id || own)) || brandList.find((x) => x.isDefault) || null;
+    brandRow.replaceChildren(h('span', 'ev-hint', 'Brand'), brandSelect(b.brand?.id, (x) => { b.brand = x; }));
+  };
+  paintBrands();
+  loadBrandList(paintBrands);
   // Your own picks update the buttons in place (a rebuild waits while the text box has focus).
   function paint() {
     [...styles.children].forEach((c, i) => c.classList.toggle('on', Object.keys(STYLES)[i] === b.style));
     [...extras.children].forEach((t, i) => { const on = !!b[EXTRAS[i][0]]; if (t.classList.contains('on') !== on) { t.classList.toggle('on', on); t.firstChild.replaceWith(icon(on ? 'check' : 'x')); } });
   }
-  return [styles, extras];
+  return [styles, extras, brandRow];
 }
 /** One brief for several videos (overview.js): the same choices, words and agent for each. */
 export function sharedBrief(toolkit) {
@@ -777,7 +827,7 @@ function renderBrief() {
   p.innerHTML = '';
   const card = h('div', 'ev-card wide ev-drop');
   card.append(h('span', 'ev-kicker', `${S.takes.length} take${S.takes.length === 1 ? '' : 's'}`), h('h2', '', hasClips() ? 'Edit again' : 'How should it be edited?'));
-  card.append(...briefChoices(b));
+  card.append(...briefChoices(b, edit?.brand));
   const mediaRow = h('div', 'ev-row');
   mediaRow.append(button('ev-btn ghost sm', 'Open project folder', () => showProjectFolder(projectId), { ic: 'folder' }),
     h('span', 'ev-hint', 'Add B-roll and screen recordings here before starting, or paste them below. The editor will check them against the transcript.'));
@@ -2331,7 +2381,7 @@ function drawGfx() {
   syncArollVisibility();
   if (capOn && w > 0) {
     const o = caps.drawOptions();
-    CAP.drawCaptions(ctxs.over, T, cues, { ...o, theme: DEFAULT_THEME, scale: w / o.frame.w });
+    CAP.drawCaptions(ctxs.over, T, cues, { ...o, theme: captionTheme(), scale: w / o.frame.w });
     gfxDirty = true;
   }
   placeSelBox();
@@ -2886,7 +2936,7 @@ function renderTimeline() {
     bl.classList.add(`k-${o.kind}`);
     if (o.user) bl.classList.add('mine');
     if (o.anchorCut) bl.classList.add('moved');
-    if (rendering.has(o.id) || TL.needsRender(o)) bl.classList.add('rendering');
+    if (rendering.has(o.id) || TL.needsRender(o, brandKey)) bl.classList.add('rendering');
     bl.title = `${o.label || o.id} · ${KIND_NAME[o.kind] || o.kind} · ${tc(o.start)}–${tc(o.end)}${o.note ? `\n${o.note}` : ''}`;
     if (o.layer === 'over') { bl.style.top = `${3 + laneOf.get(o.id) * laneH}px`; bl.style.height = `${laneH - 4}px`; bl.style.bottom = 'auto'; }
     (o.layer === 'over' ? E.rows.over : E.rows.full).append(bl);
@@ -3214,6 +3264,7 @@ function humanize(msg) {
 function apply(next, { side = true } = {}) {
   edit = next;
   derive();
+  syncBrand();
   loadWords();
   Host.prune(edit.overlays, assetStamp);
   buildOverlayEls();
@@ -3229,7 +3280,7 @@ function restore(snap) {
   const x = JSON.parse(snap);
   for (const o of x.overlays || []) {
     const cur = (edit.overlays || []).find((c) => c.id === o.id);
-    if (cur && o.scene) for (const k of ['file', 'preview', 'rendered', 'renderedAt', 'renderKey', 'previewOnly', 'masterRenderKey']) { if (cur[k] === undefined) delete o[k]; else o[k] = cur[k]; }
+    if (cur && o.scene) for (const k of ['file', 'preview', 'rendered', 'renderedAt', 'renderKey', 'previewOnly', 'masterRenderKey', 'brandKey', 'masterBrandKey']) { if (cur[k] === undefined) delete o[k]; else o[k] = cur[k]; }
   }
   x.rev = edit.rev + 1;
   return x;
@@ -3255,7 +3306,7 @@ let conflictGeneration = 0;
 let pendingSaves = 0;
 const unsaved = new Map(); // project id -> why its last change isn't on disk
 let saveError = null;     // why the last save didn't land (null: everything you did is on disk)
-const RENDER_FIELDS = ['file', 'preview', 'rendered', 'renderedAt', 'renderKey', 'minDur', 'previewOnly', 'masterRenderKey'];
+const RENDER_FIELDS = ['file', 'preview', 'rendered', 'renderedAt', 'renderKey', 'minDur', 'previewOnly', 'masterRenderKey', 'brandKey', 'masterBrandKey'];
 // Only merge background scene renders. A finished agent may have also changed cuts or timing.
 function contentKey(e) {
   const { rev, updatedAt, ...content } = e;
@@ -3336,18 +3387,19 @@ async function saveNow(pid, snapshot, targetRemote, generation) {
 // preview is rendered here (seconds, not a 4K master on every drag): the export makes the masters it needs.
 const renderTimers = new Map();
 const failedRenders = new Map();
-const renderFailed = o => failedRenders.get(o.id)?.key === TL.renderKey(o);
-const failedScene = () => edit?.overlays?.find(o => TL.needsRender(o) && renderFailed(o));
+const failKey = o => TL.renderKey(o) + (brandKey || '');
+const renderFailed = o => failedRenders.get(o.id)?.key === failKey(o);
+const failedScene = () => edit?.overlays?.find(o => TL.needsRender(o, brandKey) && renderFailed(o));
 function queueRerenders() {
   if (!edit || locked()) return;
   for (const o of edit.overlays || []) {
-    if (!TL.needsRender(o) || renderFailed(o) || rendering.has(o.id) || renderQueue.includes(o.id)) continue;
+    if (!TL.needsRender(o, brandKey) || renderFailed(o) || rendering.has(o.id) || renderQueue.includes(o.id)) continue;
     clearTimeout(renderTimers.get(o.id));
     renderTimers.set(o.id, setTimeout(() => { renderTimers.delete(o.id); if (!renderQueue.includes(o.id)) renderQueue.push(o.id); pumpRenders(); }, 1200));
   }
 }
-const rendersPending = () => !!(rendering.size || renderQueue.length || renderTimers.size || (edit?.overlays || []).some((o) => TL.needsRender(o)));
 const pumping = new Set(); // project ids whose graphics are being rendered, one after another
+const rendersPending = () => !!(rendering.size || renderQueue.length || renderTimers.size || (edit?.overlays || []).some((o) => TL.needsRender(o, brandKey)));
 async function pumpRenders() {
   if (pumping.has(projectId) || !renderQueue.length) return;
   const pid = projectId, rendering = ofProject(renderingOf, pid, () => new Set());
@@ -3356,7 +3408,7 @@ async function pumpRenders() {
     while (renderQueue.length && projectId === pid && edit) {
       const id = renderQueue.shift();
       const o = (edit.overlays || []).find((x) => x.id === id);
-      if (!o || !TL.needsRender(o)) continue;
+      if (!o || !TL.needsRender(o, brandKey)) continue;
       rendering.add(id); renderTimeline();
       try {
         await saving;
@@ -3366,7 +3418,7 @@ async function pumpRenders() {
         if (projectId === pid) failedRenders.delete(id);
       } catch (e) {
         if (projectId === pid) {
-          failedRenders.set(id, {key:TL.renderKey(o), message:String(e?.message || e)});
+          failedRenders.set(id, {key:failKey(o), message:String(e?.message || e)});
           toast(`Couldn’t render ${o.label || id}: ${e?.message || e}`, 'error');
         }
       } finally {
@@ -3444,7 +3496,7 @@ function duplicateSel() {
 
 /** The caption fonts are made with the first graphic: on a Mac that has none yet, captions ask for them. */
 async function captionFonts() {
-  if (captionFonts.asked === loadedRemoteKey || !Host.ready() || [...document.fonts].some((f) => /^"?Rubik 800/.test(f.family))) return;
+  if (look || captionFonts.asked === loadedRemoteKey || !Host.ready() || [...document.fonts].some((f) => /^"?Rubik 800/.test(f.family))) return;
   captionFonts.asked = loadedRemoteKey;
   const pid = projectId, r = await desk.edit.run(pid, ['captions', 'fonts'], 'fonts');
   if (!r.ok || projectId !== pid || !visible) return;
@@ -3454,7 +3506,7 @@ async function captionFonts() {
 
 // ---------- captions: the row, typing in place, the panel (captions-panel.js) ----------
 const caps = createCaptions({
-  E, theme: DEFAULT_THEME,
+  E, get theme() { return captionTheme(); },
   get edit() { return edit; }, get lay() { return lay; }, get T() { return T; }, get words() { return loadWords.cache; },
   get sel() { return sel; }, set sel(v) { sel = v; },
   get locked() { return locked(); }, get playing() { return playing; }, get review() { return review; }, get mode() { return mode; }, get snapping() { return snapping; },
@@ -3873,7 +3925,7 @@ function inspector(it) {
   }
   const isZoom = sel.type === 'zoom';
   top.append(h('span', `ev-badge k-${isZoom ? 'zoom' : it.kind}`, isZoom ? 'Zoom' : it.user && it.scene ? 'Your element' : KIND_NAME[it.kind] || it.kind));
-  if (!isZoom && (rendering.has(it.id) || TL.needsRender(it))) top.append(h('span', 'ev-badge busy', rendering.has(it.id) ? 'Rendering…' : 'Changed'));
+  if (!isZoom && (rendering.has(it.id) || TL.needsRender(it, brandKey))) top.append(h('span', 'ev-badge busy', rendering.has(it.id) ? 'Rendering…' : 'Changed'));
   sec.append(top, h('h3', 'ev-title', isZoom ? `${it.style === 'punch' ? 'Punch-in' : 'Push-in'}` : it.label || it.id));
   if (!isZoom && it.anchorCut) sec.append(h('p', 'ev-warn', 'The moment this was placed on was cut, so it moved to the next kept moment.'));
   if (!isZoom && it.scene) sec.append(...elementControls(it));
@@ -3945,7 +3997,7 @@ function slider(min, max, step, value, fmt, onInput) {
 /** The controls of a scene element: its text and style (the scene's fields), size and place, animation. */
 function elementControls(it) {
   const out = [];
-  if (it.scene?.endsWith('.html')) return [h('p','ev-hint', TL.needsRender(it) ? 'Preparing animation…' : 'Rendered motion graphic')];
+  if (it.scene?.endsWith('.html')) return [h('p','ev-hint', TL.needsRender(it, brandKey) ? 'Preparing animation…' : 'Rendered motion graphic')];
   const st = assetStamp(it);
   const sc = Host.ready() ? Host.scene(it, S.folder, media, () => renderSide(), st) : null;
   if (!sc) {
@@ -4072,7 +4124,7 @@ function renderExport() {
     const msg = exportState.message || 'Exporting…';
     if (exportLive.line.textContent !== msg) exportLive.line.textContent = msg;
   }
-  const key = JSON.stringify([!!busy, codec, edit.captions || null, edit.width, edit.height, lay.duration, fps(), effStyle, styleInfo, locked(), rendersPending(), exportState?.error, exportState?.file, (S.exports || []).slice(0, 4)]);
+  const key = JSON.stringify([!!busy, codec, edit.brand || null, brandList?.map((b) => b.id + b.name), edit.captions || null, edit.width, edit.height, lay.duration, fps(), effStyle, styleInfo, locked(), rendersPending(), exportState?.error, exportState?.file, (S.exports || []).slice(0, 4)]);
   if (key === exportKey || held(p)) return;
   exportKey = key;
   exportLive = null;
@@ -4083,6 +4135,12 @@ function renderExport() {
     seg.append(button(codec === k ? 'on' : '', name, () => { codec = k; store.set('editCodec', k); renderExport(); }, { title: tip }));
   }
   p.append(field('Format', seg));
+  if (!brandList) loadBrandList(() => { exportKey = ''; renderExport(); });
+  else if (brandList.length > 1) {
+    const s = brandSelect(edit.brand || (brandList.some((b) => b.id === 'kit') ? 'kit' : 'house'), (b) => { change((e) => { if (b.id === 'kit') delete e.brand; else e.brand = b.id; }); });
+    s.disabled = locked();
+    p.append(field('Brand', s));
+  }
   // Captions are made on the timeline; here you only see whether they'll be in the video.
   p.append(field('Captions', button('ev-link', caps.on ? `On · ${captionStyleName(edit.captions.style)}` : 'Off', () => { toggleExport(false); setReview(false); caps.openPanel(); }, { title: 'Open the Captions panel' })));
   p.append(h('p', 'ev-hint', `${edit.width}×${edit.height} · ${Math.round(fps() * 100) / 100} fps · ${tc(lay.duration, false)} · voice at ${effStyle.audio.lufs} LUFS`));
@@ -4414,6 +4472,11 @@ desk.edit.onRun((ev) => {
   if (pid === projectId && visible && current === 'editor') renderExport();
 });
 
+desk.brand?.onChanged((ev) => {
+  brandList = null;
+  if (visible && S && isMatchingEventSource(ev)) { exportKey = ''; syncBrand({ force: true }); }
+});
+
 desk.edit.onMotion?.(async ({id,tpl,props}) => {
   let message='Open this project in Edit and load its timeline first.';
   try {
@@ -4501,7 +4564,7 @@ export const editStep = {
     }
     if (needsReset) {
       if (hostChanged || forceReset) { releaseMedia(); Host.reset(); lastMediaBase = ''; }
-      flat = null; flatTried = ''; clearTimeout(flatTimer); edit = null; S = null; lastOpenError = null; lastAssetMtimes = ''; undoStack = []; redoStack = []; sel = null; T = 0; briefDraft = null; resumeDraft = ''; forceBrief = false; savedRev = 0; savedContent = null; saveError = null; wordsKey = ''; marks = { in: null, out: null }; library = null; if (built) E.loaded = null;
+      flat = null; flatTried = ''; clearTimeout(flatTimer); edit = null; S = null; lastOpenError = null; lastAssetMtimes = ''; undoStack = []; redoStack = []; sel = null; T = 0; briefDraft = null; resumeDraft = ''; forceBrief = false; savedRev = 0; savedContent = null; saveError = null; wordsKey = ''; brandKey = undefined; brandLoaded = null; marks = { in: null, out: null }; library = null; if (built) E.loaded = null;
       flatAgain = false; pps = null; if (built) E.noteIn.value = ''; notesPopKey = ''; lastMerge = { key: null, at: 0 };
       review = true; if (built) { panes.editor.classList.add("review"); E.loaded = null; E.exportPop?.classList.remove('on'); }
       if (hostChanged) for (const [k, st] of exportsOf) if (st.done || st.followed) exportsOf.delete(k);
