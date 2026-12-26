@@ -28,8 +28,8 @@
       await until('the video that waited says so', () => said(6) === 'Not started');
       is('the one that ran says it was stopped, or interrupted', ['Stopped', 'Interrupted', 'Needs attention', 'Ready'].includes(said(4)), said(4));
       is('nothing started by itself', !Object.keys(NAMES).some((n) => v.get(id(n))?.running), railText());
-      d.overview.enter();
-      if (!$('#videos-view .ov-card')) $('.rl-all').click();
+      await d.openIn('edit', null);
+      await until('all videos', () => $('.ov-card') && v.info.limit === 1);
       await shot(1);
       await d.openIn('edit', id(6));
       await until('its page says what happened', () => $('.ev-queued'));
@@ -57,7 +57,7 @@
     is('with the short under its video', $$('.ov-card')[1].classList.contains('child') && $$('.ov-card')[1].innerText.includes('The monday list'), $$('.ov-card')[1].innerText);
     is('without the posted one, or the one that’s only words', !$('#videos-view').innerText.includes('Last month') && !$('#videos-view').innerText.includes('pricing'), 0);
     is('each says where it is', said(1) === 'Ready' && said(3) === 'No edit yet' && said(5) === 'Needs attention', [said(1), said(3), said(5)]);
-    await until('pictures', () => $$('.ov-pic img').length === 6, 20);
+    await until('pictures', () => $$('.ov-pic img').filter((x) => x.naturalWidth).length === 6, 20);
     await shot(1);
 
     // One brief, four edits, three at once.
@@ -88,7 +88,7 @@
     await wait(300);
     const mine = { overlays: ed.state.edit.overlays.length, T: ed.state.T, sel: ed.state.sel?.id, review: ed.state.review };
     await shot(5);
-    for (const n of [1, 3, 4, 5, 3, 1]) { await pick(n); await wait(250); is(`${n} shows only its own`, onlyMine(n) && ed.state.notes.length === 0 && !ed.state.edit?.overlays?.length, [ed.state.S.folder, ed.state.notes, ed.state.S.log]); }
+    for (const n of [1, 3, 4, 5, 3, 1]) { await pick(n); await wait(250); is(`${n} shows only its own`, onlyMine(n) && $('.ev-note input').value === '' && ed.state.notes.length === 0 && !ed.state.edit?.overlays?.length, [ed.state.S.folder, ed.state.notes, ed.state.S.log]); }
     await shot(6);
     d.stepVideo(1);
     await until('⌃Tab goes to the next in the list', () => !ed.state.S?.folder.endsWith(NAMES[1]) && ed.state.S);
@@ -128,6 +128,7 @@
     clearInterval(watch);
     is('two at a time, the third waited', most === 2 && lined, [most, lined]);
     for (const n of [1, 2, 3]) { const s = (await desk.edit.state(id(n))).state; is(`${n} exported once`, s.exports.length === 1 && s.exports[0].path.startsWith(s.folder), s.exports); }
+    is('a note typed on 2 isn’t in 3', $('.ev-note input').value === '', $('.ev-note input').value);
     ed.toggleExport(true);
     await shot(9);
     ed.toggleExport(false);

@@ -10,7 +10,7 @@ let host = null;
 let area = null, adding = false;
 
 const roomy = () => innerWidth >= 1360;
-const open = () => adding || store.get(`rail:${area}`, area === 'write' || area === 'publish' ? innerWidth >= 1000 : roomy());
+const open = () => adding || store.get(`rail:${area}`, area === 'write' ? innerWidth >= 1000 : roomy());
 /** Two letters that tell videos apart in the folded strip. */
 export function initials(title) {
   const w = String(title || '').split(/[^\p{L}\p{N}]+/u).filter(Boolean);

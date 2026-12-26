@@ -146,6 +146,8 @@ static THUMBS: LazyLock<Mutex<Option<PathBuf>>> = LazyLock::new(Default::default
 static WANTED: LazyLock<Mutex<(Vec<(PathBuf, f64, PathBuf)>, HashSet<PathBuf>)>> = LazyLock::new(Default::default);
 
 pub fn keep_thumbs_in(dir: PathBuf) {
+    // There from the start: what the media server may serve is worked out from real paths.
+    let _ = std::fs::create_dir_all(&dir);
     *mlock(&THUMBS) = Some(dir);
 }
 

@@ -1642,8 +1642,6 @@ function renderEditor() {
   if (!E.loaded || E.loaded !== S.folder) {
     E.loaded = S.folder;
     E.message.value = store.get('editDraft:' + projectId, '');
-    E.noteIn.value = noteDraft;
-    noteDraft = '';
     renderAttached();
     setReview(review);
     mediaReleased = false;
@@ -4383,7 +4381,6 @@ desk.edit.onMotion?.(async ({id,tpl,props}) => {
 // typing. Coming back is coming back to it as you left it.
 const sessions = new Map(); // project id -> what `remember` took
 let entering = 0;           // the last enter or leave, so an earlier one that was still waiting gives way
-let noteDraft = '';         // a note you were typing in the box, for the video being opened
 function remember() {
   if (!projectId || !S) return;
   sessions.delete(projectId);
@@ -4396,7 +4393,7 @@ function remember() {
 }
 function recall(was) {
   ({ T, pps, sel, marks, review, forceBrief, briefDraft, resumeDraft } = was);
-  noteDraft = was.note;
+  if (built) E.noteIn.value = was.note;
 }
 /** Undo only means something on the timeline it was made on: not when an agent (or you, elsewhere) changed it. */
 function recallHistory(was) {
@@ -4455,7 +4452,7 @@ export const editStep = {
     if (needsReset) {
       if (hostChanged || forceReset) { releaseMedia(); Host.reset(); lastMediaBase = ''; }
       flat = null; flatTried = ''; clearTimeout(flatTimer); edit = null; S = null; lastOpenError = null; lastAssetMtimes = ''; undoStack = []; redoStack = []; sel = null; T = 0; briefDraft = null; resumeDraft = ''; forceBrief = false; savedRev = 0; savedContent = null; saveError = null; wordsKey = ''; marks = { in: null, out: null }; library = null; if (built) E.loaded = null;
-      flatAgain = false; pps = null; noteDraft = ''; notesPopKey = ''; lastMerge = { key: null, at: 0 };
+      flatAgain = false; pps = null; if (built) E.noteIn.value = ''; notesPopKey = ''; lastMerge = { key: null, at: 0 };
       review = true; if (built) { panes.editor.classList.add("review"); E.loaded = null; E.exportPop?.classList.remove('on'); }
       if (hostChanged) for (const [k, st] of exportsOf) if (st.done || st.followed) exportsOf.delete(k);
       exportState = exportsOf.get(id) || null;
