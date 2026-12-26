@@ -21,6 +21,7 @@
     await shot(1);
     preset.click();
     await until('one is added and opens', () => B.state.shown?.id === 'press' && B.state.look && !B.state.busy, 25);
+    is('in its own typeface', [...document.fonts].some((f) => f.family.includes('Fraunces') && f.status === 'loaded'), [...document.fonts].map((f) => f.family));
     await wait(1200);
     await shot(4);
     const ta = $('#brand-view textarea');

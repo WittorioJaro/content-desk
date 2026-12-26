@@ -14,7 +14,7 @@ app="${CONTENT_DESK_APP:-$PWD/app/target/debug/content-desk}"
 export WD_WK_FEATURES="${WD_WK_FEATURES:-HiddenPageDOMTimerThrottlingEnabled=0,HiddenPageDOMTimerThrottlingAutoIncreases=0,PageVisibilityBasedProcessSuppressionEnabled=0,HiddenPageCSSAnimationSuspensionEnabled=0}"
 out="$PWD/build/brand-check/$(date +%H%M%S)-$size"
 mkdir -p "$out"
-work=$(mktemp -d "${TMPDIR:-/tmp}/desk-brand-XXXXXX")
+work=$(mktemp -d "${TMPDIR:-/tmp}/desk-brand-XXXXXX"); work=$(cd "$work" && pwd -P) # the media server compares real paths
 node app/bench/setup-workspace.mjs "$work" >/dev/null
 export WD_E2E=1 WD_TEST_PASTEBOARD="desk-test-$$" CONTENT_DESK_RECORDER="$work/home/editor/bin/recorder"
 CONTENT_DESK_HOME="$work/home" WD_BENCH="$out/result.json" WD_BENCH_JS="$PWD/app/bench/brand.js" WD_BENCH_SIZE="$size" perl -e 'alarm 75; exec @ARGV' caffeinate -disu "$app" 2> "$out/app.log" || true
