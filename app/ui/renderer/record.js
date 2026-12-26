@@ -60,6 +60,7 @@ function h(tag, cls, text) {
 function svg(path, cls = '') { const s = h('span', `ic ${cls}`); s.innerHTML = `<svg viewBox="0 0 24 24">${path}</svg>`; return s; }
 const ICON = {
   folder: '<path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2.2h7a2 2 0 0 1 2 2v7.8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/>',
+  move: '<path d="M4.5 12h13M13 7l5 5-5 5"/>',
   resync: '<path d="M4.5 12a7.5 7.5 0 0 1 13-5.1M19.5 12a7.5 7.5 0 0 1-13 5.1"/><path d="M17.5 3.5v3.6h-3.6M6.5 20.5v-3.6h3.6"/>',
   text: '<path d="M5 7h14M5 12h10M5 17h12"/>',
   refresh: '<path d="M19 12a7 7 0 1 1-2.05-4.95"/><path d="M19 4.5v3.2h-3.2"/>',
@@ -996,7 +997,7 @@ function renderTakes() {
   // Download progress is updated in place below, not part of the key (it used to rebuild the list 200 times
   // per download, swallowing clicks on every button in it).
   // Same for a take's progress line (a Cinematic render or a sync reports every percent).
-  const k = JSON.stringify([takes.map((t) => ({ ...t, detail: !!t.detail })), dl?.name, files, folder, TR?.takeID, connected()]);
+  const k = JSON.stringify([takes.map((t) => ({ ...t, detail: !!t.detail })), dl?.name, files, folder, host.title(projectId), TR?.takeID, connected()]);
   const pane = el.paneTakes;
   // Don't rebuild under an open confirmation.
   if (!pane.querySelector('.confirming')) rebuild('takes', k, pane, () => buildTakes(takes, dl, files));
@@ -1010,6 +1011,41 @@ function renderTakes() {
     if (p && t.detail && p.textContent !== t.detail) p.textContent = t.detail;
   }
 }
+/** A take recorded for the wrong video: pick the right one, and its files go there. */
+function moveTake(t) {
+  const b = h('label', 'rv-btn small rv-move');
+  const pick = h('select');
+  pick.setAttribute('aria-label', 'Move this take to another video');
+  b.title = 'Move this take to another video';
+  b.append(svg(ICON.move), h('span', '', 'Move'), pick);
+  const from = projectId;
+  // Filled when you open it: the list of videos changes more often than the list of takes.
+  const fill = () => {
+    pick.replaceChildren();
+    const first = h('option', '', 'Move to…');
+    first.disabled = first.selected = true;
+    pick.append(first);
+    for (const v of host.others()) { const o = h('option', '', v.title); o.value = v.id; pick.append(o); }
+  };
+  fill();
+  pick.addEventListener('mousedown', fill);
+  pick.addEventListener('change', async () => {
+    const to = pick.value;
+    pick.disabled = true;
+    pick.blur();
+    let r;
+    try { r = await rec.moveTake(from, to, t.id); } catch (e) { r = { ok: false, error: String(e) }; }
+    pick.disabled = false;
+    fill();
+    if (!r.ok) { host.toast(r.error, 'error'); return; }
+    host.toast(`The take is in ${host.title(to)} now.`);
+    host.moved();
+    sig.takes = '';
+    schedule();
+  });
+  return b;
+}
+let host = { others: () => [], title: () => '', toast() {}, moved() {} };
 const takeDetails = new Map();
 let takesProgress = null;
 function buildTakes(takes, dl, files) {
@@ -1018,13 +1054,16 @@ function buildTakes(takes, dl, files) {
   takeDetails.clear();
 
   const head = h('div', 'rv-sec-head');
-  head.append(h('h4', '', 'Takes in this project'));
+  head.append(h('h4', '', 'Takes for'));
   const reveal = h('button', 'rv-icbtn');
   reveal.title = 'Show the project folder in Finder';
   reveal.append(svg(ICON.folder));
   reveal.addEventListener('click', () => projectId && desk.revealProject(projectId));
   head.append(reveal);
   pane.append(head);
+  const name = h('p', 'rv-for', host.title(projectId) || 'This video');
+  name.title = name.textContent;
+  pane.append(name);
   if (folder) { const p = h('p', 'rv-path', `\u200E${folder.replace(/^\/Users\/[^/]+/, '~')}/Recordings\u200E`); p.title = `${folder}/Recordings`; pane.append(p); }
   if (!takes.length) pane.append(h('p', 'rv-empty', 'Press record (⌘R). Each take gets its own folder in the project, with the synced video, its transcript and all the originals.'));
   const list = h('ul', 'rv-takes');
@@ -1058,6 +1097,7 @@ function buildTakes(takes, dl, files) {
         tr.addEventListener('click', () => { cmd('showTranscript', { id: t.id }); tab = 'transcript'; store.set('recTab', tab); render(); renderTranscript(true); });
         row.append(tr);
       }
+      if (t.inProject) row.append(moveTake(t));
       li.append(row);
     }
     list.append(li);
@@ -1517,6 +1557,8 @@ document.addEventListener('keydown', (e) => {
 }, true);
 
 export const record = {
+  /** `h`: { others(), title(id), toast, moved() } from app.js. */
+  setup(h) { host = { ...host, ...h }; },
   /** Show the Record step for a project (makes its folder, starts the recorder). */
   async enter(id) {
     projectId = id;

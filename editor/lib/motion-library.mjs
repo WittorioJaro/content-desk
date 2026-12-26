@@ -12,6 +12,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { dataRoot, EDITOR_ROOT, loadSettings } from './config.mjs';
 import { readJSON, writeJSON, UserError } from './util.mjs';
+import { withLock } from './shared-state.mjs';
 import { MOTION_CATEGORIES, BUILTIN_CATALOG, parseTemplateFile, validateTemplateRecord, resolveKind } from './motion-catalog.mjs';
 import { DEFAULT_VARIETY_POLICY, MotionVarietyTracker, auditMotionVariety, stableHash, stableUnit } from './motion-variety.mjs';
 
@@ -179,20 +180,22 @@ export function loadMotionUsage({ dataDir } = {}) {
 /** Records that a template was used in a project so future projects rotate deterministically across the library. */
 export function recordMotionUsage(templateId, { project = 'unknown', graphicId = null, at = new Date().toISOString(), dataDir } = {}) {
   if (!templateId) return null;
-  const usage = loadMotionUsage({ dataDir });
-  const cur = usage.templates[templateId] || { uses: 0, projects: [], lastProject: null, lastUsedAt: null };
-  const projName = String(project || 'unknown');
-  const projects = [...new Set([...(cur.projects || []), projName])];
-  usage.templates[templateId] = {
-    uses: (cur.uses || 0) + 1,
-    projects,
-    lastProject: projName,
-    lastGraphicId: graphicId || cur.lastGraphicId || null,
-    lastUsedAt: at,
-  };
-  usage.lastProject = projName;
-  writeJSON(usageFile(dataDir), usage);
-  return usage.templates[templateId];
+  return withLock(usageFile(dataDir), () => {
+    const usage = loadMotionUsage({ dataDir });
+    const cur = usage.templates[templateId] || { uses: 0, projects: [], lastProject: null, lastUsedAt: null };
+    const projName = String(project || 'unknown');
+    const projects = [...new Set([...(cur.projects || []), projName])];
+    usage.templates[templateId] = {
+      uses: (cur.uses || 0) + 1,
+      projects,
+      lastProject: projName,
+      lastGraphicId: graphicId || cur.lastGraphicId || null,
+      lastUsedAt: at,
+    };
+    usage.lastProject = projName;
+    writeJSON(usageFile(dataDir), usage);
+    return usage.templates[templateId];
+  });
 }
 
 export function resetMotionUsage({ dataDir } = {}) {

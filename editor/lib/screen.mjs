@@ -15,6 +15,7 @@ import { spawn } from 'node:child_process';
 import { createCanvas } from '@napi-rs/canvas';
 import { EDITOR_ROOT, dataRoot } from './config.mjs';
 import { FFMPEG, must, run, readJSON, writeJSON, hashKey, which, round3, UserError } from './util.mjs';
+import { alone, makeWhole } from './shared-state.mjs';
 import { probe } from './media.mjs';
 
 const SCREENREC_SRC = path.join(EDITOR_ROOT, 'native', 'screenrec.swift');
@@ -33,7 +34,7 @@ async function nativeRecorder() {
   const bin = path.join(dataRoot(), 'editor', 'bin', `cdscreenrec-${key}`);
   if (fs.existsSync(bin)) return bin;
   fs.mkdirSync(path.dirname(bin), { recursive: true });
-  const r = await run('swiftc', ['-O', '-parse-as-library', SCREENREC_SRC, '-o', bin]);
+  const r = await makeWhole(bin, (tmp) => run('swiftc', ['-O', '-parse-as-library', SCREENREC_SRC, '-o', tmp]));
   return r.code === 0 && fs.existsSync(bin) ? bin : null;
 }
 
@@ -789,7 +790,13 @@ export async function recordWeb(dir, { actions, width = 1920, height = 1080, sca
  * recording 120 Hz cursor/click telemetry to `cursor.json` for Screen-Studio-style cursor smoothing & auto-zoom.
  * Falls back to `/usr/sbin/screencapture` only if swiftc is unavailable.
  */
-export async function recordNative(dir, { app, windowId, display, seconds = 8, fps = 60, actions = null, script, showCursor = false, trimPauses = true, autoBlur = true, blurText = [], log = () => {} }) {
+export function recordNative(dir, o) {
+  // Brings an app to the front and clicks in it: two agents doing that at once would film each other's work.
+  return alone(path.join(dataRoot(), 'editor', 'screen.lock'), () => recordNativeAlone(dir, o),
+    { onWait: () => o.log?.('screen: another video is recording the screen, waiting for it') });
+}
+
+async function recordNativeAlone(dir, { app, windowId, display, seconds = 8, fps = 60, actions = null, script, showCursor = false, trimPauses = true, autoBlur = true, blurText = [], log = () => {} }) {
   fs.mkdirSync(dir, { recursive: true });
   const raw = path.join(dir, 'native.mov'), out = path.join(dir, 'recording.mp4');
   const cursorFile = path.join(dir, 'cursor.json');

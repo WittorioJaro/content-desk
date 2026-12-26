@@ -167,6 +167,21 @@ impl Recorder {
         self.send(json!({ "c": "project", "path": folder }));
     }
 
+    /// This take is being recorded, copied or synced (as far as the recorder last said).
+    pub fn take_busy(&self, id: &str) -> bool {
+        let state = self.cached();
+        let take = state["state"]["takes"].as_array().and_then(|t| t.iter().find(|t| t["id"] == id).cloned());
+        take.is_some_and(|t| !matches!(t["status"].as_str(), Some("done" | "failed")))
+    }
+
+    /// Takes moved on disk: the recorder reads the open project's again.
+    pub fn reload_takes(self: &Arc<Self>) {
+        if let Some(p) = self.project() {
+            self.send(json!({ "c": "project", "path": null }));
+            self.send(json!({ "c": "project", "path": p }));
+        }
+    }
+
     pub fn project(&self) -> Option<PathBuf> {
         mlock(&self.project).clone()
     }

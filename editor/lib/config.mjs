@@ -26,6 +26,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { readJSON, writeJSON, UserError } from './util.mjs';
+import { withLock } from './shared-state.mjs';
 import { HOUSE_STYLE } from '../../app/ui/shared/house-style.mjs';
 
 export const EDITOR_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -73,9 +74,7 @@ export function loadSettings() {
 }
 
 export function saveSettings(patch) {
-  const cur = readJSON(settingsFile(), {});
-  const next = { ...cur, ...patch };
-  writeJSON(settingsFile(), next);
+  withLock(settingsFile(), () => writeJSON(settingsFile(), { ...readJSON(settingsFile(), {}), ...patch }));
   return loadSettings();
 }
 
@@ -148,6 +147,8 @@ export function project(dir) {
   let root = path.resolve(dir);
   // Accept the Edit folder or a file inside the project too.
   for (let p = root; p !== path.dirname(p); p = path.dirname(p)) {
+    // A short is a project of its own inside its video's folder, also before it has an edit: never the video itself.
+    if (path.basename(path.dirname(p)) === 'Shorts' && fs.existsSync(path.join(p, '..', '..', 'Edit'))) { root = p; break; }
     if (path.basename(p) === 'Edit' && fs.existsSync(path.join(p, '..', 'Recordings'))) { root = path.dirname(p); break; }
     if (fs.existsSync(path.join(p, 'Edit', 'edit.json')) || fs.existsSync(path.join(p, 'Recordings'))) { root = p; break; }
   }

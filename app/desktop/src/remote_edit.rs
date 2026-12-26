@@ -317,6 +317,14 @@ pub trait RemoteEditBackend: Send + Sync + 'static {
     fn add_file(&self, id: &str, dir: &str, name: &str, src: &mut dyn Read, len: u64) -> Value;
     fn allowed_roots(&self) -> Arc<Mutex<Vec<PathBuf>>>;
     fn subscribe(&self) -> broadcast::Receiver<(String, Value)>;
+    /// The light status of many projects (overview.rs).
+    fn overview(&self, _ids: &[String]) -> Value {
+        json!({ "ok": false, "unsupported": true })
+    }
+    /// The line of edits: its limit, and starting or forgetting one that is left waiting.
+    fn line(&self, _op: &str, _id: Option<&str>, _value: Option<usize>) -> Value {
+        json!({ "ok": false, "unsupported": true })
+    }
     fn update_check(&self) -> Value {
         json!({ "ok": false, "error": "Remote updates are not supported by this host." })
     }
@@ -695,6 +703,11 @@ fn handle_host_conn(
                     let effort = payload["effort"].as_str().map(String::from);
                     backend.resume(id, message, model, effort)
                 }
+                "/v1/edit/overview" => {
+                    let ids: Vec<String> = payload["ids"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
+                    backend.overview(&ids)
+                }
+                "/v1/edit/line" => backend.line(payload["op"].as_str().unwrap_or(""), opt_id, payload["value"].as_u64().map(|n| n as usize)),
                 "/v1/edit/cancel" => json!({ "ok": true, "cancelled": backend.cancel(opt_id) }),
                 "/v1/edit/run" => {
                     let args: Vec<String> = payload["args"]
@@ -954,6 +967,17 @@ impl RemoteClient {
         }
     }
 
+    pub fn overview(&self, ids: &[String], local_media_base: Option<&str>) -> Value {
+        let mut v = newer_reply(self.post(&self.rpc_agent, "/v1/edit/overview", &json!({ "ids": ids })), &self.host_label());
+        v["mediaBase"] = json!(local_media_base);
+        v["host"] = json!(self.host_label());
+        v
+    }
+
+    pub fn line(&self, op: &str, id: Option<&str>, value: Option<usize>) -> Value {
+        newer_reply(self.post(&self.rpc_agent, "/v1/edit/line", &json!({ "op": op, "id": id, "value": value })), &self.host_label())
+    }
+
     pub fn cancel(&self, id: Option<&str>) -> bool {
         self.post(&self.rpc_agent, "/v1/edit/cancel", &json!({ "id": id }))
             .ok()
@@ -1076,6 +1100,17 @@ fn files_reply(r: Result<Value, String>, host: &str) -> Value {
         Ok(v) => v,
         Err(e) if matches!(e.as_str(), "Unknown endpoint" | "Not found") => {
             json!({ "ok": false, "error": format!("Update Content Desk on {host} to use its files from here.") })
+        }
+        Err(e) => json!({ "ok": false, "error": e }),
+    }
+}
+
+/// A host from before 0.5 edits one video at a time and can't say what the others are doing.
+fn newer_reply(r: Result<Value, String>, host: &str) -> Value {
+    match r {
+        Ok(v) => v,
+        Err(e) if matches!(e.as_str(), "Unknown endpoint" | "Not found") => {
+            json!({ "ok": false, "unsupported": true, "error": format!("Update Content Desk on {host} to edit several videos at once.") })
         }
         Err(e) => json!({ "ok": false, "error": e }),
     }
@@ -1892,6 +1927,14 @@ mod tests {
         let stranger = RemoteClient::new(url, "wrong".into());
         assert_eq!(stranger.update_check()["ok"], false);
         assert_eq!(stranger.update_install("0.4.0")["ok"], false);
+
+        // Several videos at once came with 0.5: the window hears "unsupported", and works without live status.
+        let ids = vec!["A".to_string(), "A/shorts/tip".to_string()];
+        assert_eq!(client.overview(&ids, Some("http://127.0.0.1:1/r"))["mediaBase"], "http://127.0.0.1:1/r");
+        assert_eq!(client.line("limit", None, Some(2))["unsupported"], true, "a backend without it");
+        let old = newer_reply(Err("Unknown endpoint".into()), "minimac");
+        assert_eq!((old["ok"].clone(), old["unsupported"].clone()), (json!(false), json!(true)));
+        assert_eq!(newer_reply(Err("timed out".into()), "minimac")["unsupported"], Value::Null, "only a missing endpoint means old");
 
         // Pre-0.4 host returns 404 / Not found -> friendly guidance.
         let old = update_reply(Err("Not found".into()), "minimac");

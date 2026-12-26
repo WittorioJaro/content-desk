@@ -1,14 +1,16 @@
 //! The Edit step's engine. The editing itself is done by an agent with the content-desk-edit skill
 //! driving the `cdedit` toolkit (editor/ in the repo, Node). This module:
 //!
-//! - starts, follows and cancels that agent job for a project (one at a time), relaying what it does to the
-//!   window (`edit:log`) and keeping `Edit/job.json` honest when it exits;
+//! - starts, follows and cancels that agent job for a project (one per project, a few projects at once, the rest
+//!   in line: jobqueue.rs), relaying what it does to the window (`edit:log`) and keeping `Edit/job.json` honest
+//!   when it exits;
 //! - runs single `cdedit` commands for the window (re-render a graphic, export), streaming their output
 //!   (`edit:run`);
 //! - reads and saves `Edit/edit.json` for the window's small adjustments, refusing stale writes (`rev`);
 //! - watches the Edit folder so the window follows the agent's changes (`edit:file`);
 //! - serves the project's previews to the window's `<video>` elements (`cdmedia://`, with HTTP ranges).
 
+use crate::jobqueue::{Entered, Queue, Refusal, Turn};
 use crate::mediaserver::{MediaServer, RemoteUpstream};
 use crate::mlock;
 use serde_json::{json, Value};
@@ -26,7 +28,14 @@ use tokio::sync::broadcast;
 pub struct EditJobs {
     app: AppHandle,
     data_root: PathBuf,
-    job: Mutex<Option<Job>>,
+    /// Which projects have an agent, and which wait for one.
+    line: Mutex<Queue<PathBuf, Ask>>,
+    /// The agents that are running, by project.
+    jobs: Mutex<HashMap<PathBuf, Job>>,
+    /// Exports: a render uses the whole Mac, so only a few run at once.
+    export_line: Mutex<Queue<PathBuf, tokio::sync::oneshot::Sender<u64>>>,
+    /// The last line each export printed (its progress).
+    exporting: Mutex<HashMap<PathBuf, Value>>,
     runs: Mutex<HashMap<(PathBuf, String), u32>>,
     watchers: Mutex<HashMap<PathBuf, notify::RecommendedWatcher>>,
     /// Project folders the window may read media from (opened in the Edit step this session).
@@ -37,9 +46,54 @@ pub struct EditJobs {
 }
 
 struct Job {
-    folder: PathBuf,
-    pid: u32,
+    ticket: u64,
+    /// None while it's being started.
+    pid: Option<u32>,
     cancelled: Arc<AtomicBool>,
+}
+
+/// What an edit was asked to do: kept in `Edit/queued.json` while it waits, so nothing about the project changes
+/// (its timeline, brief, conversation) until the edit really starts, and so it can be started again after a quit.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Ask {
+    /// Continue the interrupted session (`Edit/session.json`) with this message; else start with `brief`.
+    pub interrupted: bool,
+    pub message: Option<String>,
+    pub brief: String,
+    pub resume: bool,
+    pub quick: bool,
+    pub model: Option<String>,
+    pub provider: Provider,
+    pub effort: Option<String>,
+}
+
+pub const PARALLEL_EDITS: usize = 3;
+pub const MAX_PARALLEL_EDITS: usize = 8;
+const PARALLEL_EXPORTS: usize = 2;
+const QUEUED: &str = "queued.json";
+
+fn parallel_edits(settings: &Value) -> usize {
+    settings["parallelEdits"].as_u64().map_or(PARALLEL_EDITS, |n| (n as usize).clamp(1, MAX_PARALLEL_EDITS))
+}
+
+/// Remembers an edit that hasn't started. `error`: why it couldn't, when its turn came.
+fn write_queued(folder: &Path, ask: &Ask, error: Option<&str>) -> Result<(), String> {
+    let mut v = serde_json::to_value(ask).map_err(|e| e.to_string())?;
+    v["at"] = json!(now_iso());
+    v["error"] = json!(error);
+    write_atomic(&folder.join("Edit").join(QUEUED), &serde_json::to_vec_pretty(&v).unwrap()).map_err(|e| e.to_string())
+}
+
+/// The edit that waits (or was left waiting) for this project: `state` is `queued` with its `position`, or
+/// `notStarted` once nothing is going to start it by itself.
+fn read_queued(folder: &Path, position: Option<usize>) -> Value {
+    let mut v = read_json(&folder.join("Edit").join(QUEUED));
+    if let Some(o) = v.as_object_mut() {
+        o.insert("state".into(), json!(if position.is_some() { "queued" } else { "notStarted" }));
+        o.insert("position".into(), json!(position));
+    }
+    v
 }
 
 // ---- where things are ---------------------------------------------------------------------------------------
@@ -679,7 +733,7 @@ fn watch_key(edit_dir: &Path, path: &Path) -> Option<String> {
     let rel = path.strip_prefix(edit_dir).ok()?;
     let comps: Vec<&str> = rel.components().filter_map(|c| c.as_os_str().to_str()).collect();
     match comps.as_slice() {
-        [name] if matches!(*name, "edit.json" | "job.json" | "brief.md" | "session.json" | "conversation.json") => {
+        [name] if matches!(*name, "edit.json" | "job.json" | "brief.md" | "session.json" | "conversation.json" | "queued.json") => {
             Some((*name).to_string())
         }
         ["graphics", id, file]
@@ -707,11 +761,16 @@ impl EditJobs {
                 None
             }
         };
-        let (events, _) = broadcast::channel(512);
+        crate::overview::keep_thumbs_in(data_root.join("editor/thumbs"));
+        let (events, _) = broadcast::channel(2048);
+        let limit = parallel_edits(&read_json(&data_root.join("editor.json")));
         Arc::new(EditJobs {
             app,
             data_root,
-            job: Mutex::new(None),
+            line: Mutex::new(Queue::new(limit)),
+            jobs: Mutex::new(HashMap::new()),
+            export_line: Mutex::new(Queue::new(PARALLEL_EXPORTS)),
+            exporting: Mutex::new(HashMap::new()),
             runs: Mutex::new(HashMap::new()),
             watchers: Mutex::new(HashMap::new()),
             allowed,
@@ -766,6 +825,7 @@ impl EditJobs {
             self.brand_kit(),
             self.data_root.join("editor/fonts"),
             self.data_root.join("editor/motion/previews"),
+            self.data_root.join("editor/thumbs"),
         ];
         if let Some(ed) = editor_root() {
             roots.push(ed.join("scenes"));
@@ -780,12 +840,83 @@ impl EditJobs {
         }
     }
 
-    pub fn running(&self) -> Option<PathBuf> {
-        mlock(&self.job).as_ref().map(|j| j.folder.clone())
+    /// An agent is editing this project.
+    pub fn is_running(&self, folder: &Path) -> bool {
+        mlock(&self.line).is_running(&folder.to_path_buf())
+    }
+
+    pub fn any_running(&self) -> bool {
+        !mlock(&self.jobs).is_empty()
     }
 
     pub fn busy(&self) -> bool {
-        mlock(&self.job).is_some() || !mlock(&self.runs).is_empty()
+        !mlock(&self.line).is_empty() || !mlock(&self.export_line).is_empty() || !mlock(&self.runs).is_empty()
+    }
+
+    /// Something works in this folder, or is about to (also in a short inside it): don't move or rename it.
+    pub fn in_use(&self, folder: &Path) -> bool {
+        mlock(&self.line).keys().any(|f| f.starts_with(folder))
+            || mlock(&self.export_line).keys().any(|f| f.starts_with(folder))
+            || mlock(&self.runs).keys().any(|(f, _)| f.starts_with(folder))
+    }
+
+    pub fn limit(&self) -> usize {
+        parallel_edits(&read_json(&self.data_root.join("editor.json")))
+    }
+
+    /// How many projects are edited at once. More start right away; fewer apply as the running ones end.
+    pub fn set_limit(self: &Arc<Self>, n: usize) -> Result<usize, String> {
+        let n = n.clamp(1, MAX_PARALLEL_EDITS);
+        let file = self.data_root.join("editor.json");
+        let mut settings = match std::fs::read(&file) {
+            Ok(b) => serde_json::from_slice::<Value>(&b).map_err(|e| format!("editor.json can’t be read: {e}"))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({}),
+            Err(e) => return Err(e.to_string()),
+        };
+        settings["parallelEdits"] = json!(n);
+        write_atomic(&file, &serde_json::to_vec_pretty(&settings).unwrap()).map_err(|e| e.to_string())?;
+        let next = mlock(&self.line).set_limit(n);
+        self.start_next(next);
+        Ok(n)
+    }
+
+    /// Makes the pictures the last overview missed, and says so when there are new ones.
+    pub fn make_thumbs(self: &Arc<Self>) {
+        let me = self.clone();
+        std::thread::spawn(move || {
+            let Some(ffmpeg) = find_in(&tool_path(&me.data_root.join("editor/bin")), "ffmpeg") else { return };
+            if crate::overview::make_thumbs(&ffmpeg) {
+                me.emit("edit:file", json!({ "folder": null, "name": "thumbs" }));
+            }
+        });
+    }
+
+    /// Tells the window something in the project changed that isn't watched.
+    pub fn changed(&self, folder: &Path, name: &str) {
+        self.emit("edit:file", json!({ "folder": folder, "name": name }));
+    }
+
+    /// What this project's edit and export are doing now, for the list of videos.
+    pub fn live(&self, folder: &Path) -> crate::overview::Live {
+        let key = folder.to_path_buf();
+        let (running, position) = {
+            let q = mlock(&self.line);
+            (q.is_running(&key), q.position(&key))
+        };
+        crate::overview::Live { running, queued: read_queued(folder, position), exporting: self.export_state(folder) }
+    }
+
+    /// `{ waiting, last }` while the project is being exported or waits for it, else null.
+    fn export_state(&self, folder: &Path) -> Value {
+        let key = folder.to_path_buf();
+        let q = mlock(&self.export_line);
+        if let Some(n) = q.position(&key) {
+            return json!({ "waiting": n });
+        }
+        if q.is_running(&key) {
+            return json!({ "waiting": 0, "last": mlock(&self.exporting).get(folder) });
+        }
+        Value::Null
     }
 
     /// The `cdedit` command on the agent's PATH (a two-line script into the checkout's toolkit).
@@ -882,6 +1013,7 @@ impl EditJobs {
             .collect();
         let edit_val = read_json(&e.join("edit.json"));
         let mtimes = asset_mtimes(folder, &edit_val);
+        let live = self.live(folder);
         json!({
             "folder": folder,
             "takes": takes(folder),
@@ -892,8 +1024,11 @@ impl EditJobs {
             "session": read_json(&e.join("session.json")),
             "conversation": read_json(&e.join("conversation.json")),
             "log": log,
-            "running": self.running().as_deref() == Some(folder),
-            "busyElsewhere": self.running().map_or(false, |f| f != folder),
+            "running": live.running,
+            "queued": live.queued,
+            "exporting": live.exporting,
+            // Other projects no longer keep this one from being edited. Older windows still read it.
+            "busyElsewhere": false,
             "exports": exports(folder),
             "archived": read_json(&folder.join(".desk-archive.json")),
             "toolkit": self.toolkit(),
@@ -934,12 +1069,14 @@ impl EditJobs {
                 });
             }
         });
+        // Projects being edited stay watched: their progress shows in the lists.
+        let working: Vec<PathBuf> = mlock(&self.jobs).keys().map(|f| f.join("Edit")).map(|e| std::fs::canonicalize(&e).unwrap_or(e)).collect();
         if let Ok(mut w) = w {
             if w.watch(dir, RecursiveMode::Recursive).is_ok() {
                 let mut map = mlock(&self.watchers);
                 // Keep watcher count bounded if many projects are opened over a long session.
                 if map.len() >= 16 {
-                    if let Some(evict) = map.keys().next().cloned() {
+                    if let Some(evict) = map.keys().find(|k| !working.contains(k)).cloned() {
                         map.remove(&evict);
                     }
                 }
@@ -966,10 +1103,110 @@ impl EditJobs {
     /// Starts the editing agent on a project with this brief. `resume`: continue the last session (revisions).
     /// `quick`: the person's notes from the editor, done in a fresh, small session with the quick-change protocol
     /// (QUICK.md): only what's asked, no phases, no re-reading the whole project.
+    ///
+    /// When enough projects are being edited already it waits in line, and starts by itself.
     pub fn start(self: &Arc<Self>, folder: &Path, brief: &str, resume: bool, quick: bool, model: Option<String>, provider: Provider, effort: Option<String>) -> Result<(), String> {
-        let resume = resume || quick;
+        self.ask(folder, Ask { brief: brief.into(), resume: resume || quick, quick, model, provider, effort, ..Ask::default() })
+    }
+
+    /// Resumes an interrupted editing session (see `begin_resume`), or waits in line to.
+    pub fn resume(self: &Arc<Self>, folder: &Path, message: Option<String>, model: Option<String>, effort: Option<String>) -> Result<(), String> {
+        self.ask(folder, Ask { interrupted: true, message, model, effort, ..Ask::default() })
+    }
+
+    /// Starts (or lines up) the edit that was left waiting when the app quit or that you took out of the line.
+    pub fn start_queued(self: &Arc<Self>, folder: &Path) -> Result<(), String> {
+        let ask = serde_json::from_value(read_json(&folder.join("Edit").join(QUEUED))).map_err(|_| "Nothing is waiting to start for this video.".to_string())?;
+        self.ask(folder, ask)
+    }
+
+    /// Forgets an edit that hasn't started. The project is as it was before you asked for it.
+    pub fn discard_queued(&self, folder: &Path) -> bool {
+        let q = mlock(&self.line);
+        let idle = q.position(&folder.to_path_buf()).is_none();
+        if idle {
+            let _ = std::fs::remove_file(folder.join("Edit").join(QUEUED));
+        }
+        drop(q);
+        self.emit("edit:job", json!({ "folder": folder, "running": self.is_running(folder) }));
+        idle
+    }
+
+    fn ask(self: &Arc<Self>, folder: &Path, ask: Ask) -> Result<(), String> {
+        self.preflight(folder, &ask)?;
+        let entered = {
+            let mut q = mlock(&self.line);
+            let entered = q.enter(folder.to_path_buf(), ask.clone());
+            // Written while the line is held: its turn can't come before the note about it is there.
+            if let Entered::Waiting(_) = entered {
+                if let Err(e) = write_queued(folder, &ask, None) {
+                    q.withdraw(&folder.to_path_buf());
+                    return Err(e);
+                }
+            }
+            entered
+        };
+        match entered {
+            Entered::Start(ticket, ask) => self.begin(folder, ticket, &ask),
+            Entered::Waiting(_) => {
+                self.emit("edit:job", json!({ "folder": folder, "running": false, "state": "queued" }));
+                Ok(())
+            }
+            Entered::Refused(why) => Err(match why {
+                Refusal::Running => "An edit is already running for this project.",
+                Refusal::Waiting => "This project is already waiting to be edited.",
+                Refusal::Closed => "Content Desk is quitting.",
+            }.into()),
+        }
+    }
+
+    /// Starts an edit that has a place. Gives the place back if it doesn't get as far as a running agent.
+    fn begin(self: &Arc<Self>, folder: &Path, ticket: u64, ask: &Ask) -> Result<(), String> {
+        mlock(&self.jobs).insert(folder.to_path_buf(), Job { ticket, pid: None, cancelled: Arc::new(AtomicBool::new(false)) });
+        let r = if ask.interrupted { self.begin_resume(folder, ticket, ask) } else { self.begin_start(folder, ticket, ask) };
+        if let Err(e) = &r {
+            // It may have got as far as saying it runs.
+            if read_json(&folder.join("Edit/job.json"))["state"] == "running" {
+                self.finished(folder, ticket, None, None, false, std::slice::from_ref(e));
+            } else {
+                self.release(folder, ticket);
+            }
+        }
+        r
+    }
+
+    fn release(self: &Arc<Self>, folder: &Path, ticket: u64) {
+        {
+            let mut jobs = mlock(&self.jobs);
+            if jobs.get(folder).is_some_and(|j| j.ticket == ticket) {
+                jobs.remove(folder);
+            }
+        }
+        let next = mlock(&self.line).finish(ticket);
+        self.start_next(next);
+    }
+
+    /// Starts the edits whose turn it is, off this thread (it may be the one of the edit that just ended).
+    fn start_next(self: &Arc<Self>, next: Vec<Turn<PathBuf, Ask>>) {
+        for (folder, ticket, ask) in next {
+            let me = self.clone();
+            std::thread::spawn(move || {
+                // Things may have changed while it waited (takes moved away, files being archived).
+                let r = match me.preflight(&folder, &ask) {
+                    Ok(()) => me.begin(&folder, ticket, &ask),
+                    Err(e) => { me.release(&folder, ticket); Err(e) }
+                };
+                if let Err(e) = r {
+                    let _ = write_queued(&folder, &ask, Some(&e));
+                    me.emit("edit:job", json!({ "folder": folder, "running": false, "state": "failed" }));
+                }
+            });
+        }
+    }
+
+    fn begin_start(self: &Arc<Self>, folder: &Path, ticket: u64, ask: &Ask) -> Result<(), String> {
+        let Ask { brief, resume, quick, model, provider, effort, .. } = ask.clone();
         let mode = if quick { RunMode::Quick } else if resume { RunMode::Revision } else { RunMode::New };
-        self.preflight(folder)?;
         let settings = read_json(&self.data_root.join("editor.json"));
         let (model, effort) = provider.selection(&settings, quick, model.as_deref(), effort.as_deref());
         let cmd = self.command(provider.executable(), folder)?;
@@ -1005,13 +1242,15 @@ impl EditJobs {
             archived
         };
 
-        self.launch(cmd, folder, provider, &model, Some(effort), mode, resume_id.as_deref(), None, archived)
+        // It may never have been opened in the window (started from the list, or its turn came by itself).
+        self.ensure_watched(folder);
+        self.launch(cmd, folder, ticket, provider, &model, Some(effort), mode, resume_id.as_deref(), None, archived)
     }
 
     /// Resumes an interrupted editing session recorded in `Edit/session.json`, preserving `edit.json`, `job.log`,
     /// `brief.md`, and completed phases. Optional `message` steers the agent on the resumed turn.
-    pub fn resume(self: &Arc<Self>, folder: &Path, message: Option<String>, model: Option<String>, effort: Option<String>) -> Result<(), String> {
-        self.preflight(folder)?;
+    fn begin_resume(self: &Arc<Self>, folder: &Path, ticket: u64, ask: &Ask) -> Result<(), String> {
+        let Ask { message, model, effort, .. } = ask.clone();
         let e = folder.join("Edit");
         let session = read_json(&e.join("session.json"));
         let (provider, session_id) = Provider::from_session(&session, folder)
@@ -1042,15 +1281,18 @@ impl EditJobs {
         write_atomic(&e.join("job.json"), serde_json::to_vec_pretty(&job).unwrap().as_slice()).map_err(|x| x.to_string())?;
 
         let note = message.as_deref().map(str::trim).filter(|s| !s.is_empty());
-        self.launch(cmd, folder, provider, &model, Some(effort), RunMode::Continue { revision: was_revision }, Some(&session_id), note, None)
+        self.launch(cmd, folder, ticket, provider, &model, Some(effort), RunMode::Continue { revision: was_revision }, Some(&session_id), note, None)
     }
 
-    fn preflight(&self, folder: &Path) -> Result<(), String> {
+    fn preflight(&self, folder: &Path, ask: &Ask) -> Result<(), String> {
         if self.archiving(folder) {
             return Err("This project’s files are being archived right now. Start the edit when that’s done.".into());
         }
-        if let Some(f) = self.running() {
-            return Err(if f == folder { "An edit is already running for this project.".into() } else { "Another project is being edited right now. Wait for it or stop it first.".into() });
+        if mlock(&self.jobs).contains_key(folder) {
+            return Err("An edit is already running for this project.".into());
+        }
+        if ask.interrupted && Provider::from_session(&read_json(&folder.join("Edit/session.json")), folder).is_none() {
+            return Err("No resumable session found for this project.".into());
         }
         let tk = self.toolkit();
         if tk["ok"] != json!(true) {
@@ -1062,7 +1304,7 @@ impl EditJobs {
         Ok(())
     }
 
-    fn launch(self: &Arc<Self>, mut cmd: Command, folder: &Path, provider: Provider, model: &str, effort: Option<&str>, mode: RunMode, resume_id: Option<&str>, note: Option<&str>, archived: Option<PathBuf>) -> Result<(), String> {
+    fn launch(self: &Arc<Self>, mut cmd: Command, folder: &Path, ticket: u64, provider: Provider, model: &str, effort: Option<&str>, mode: RunMode, resume_id: Option<&str>, note: Option<&str>, archived: Option<PathBuf>) -> Result<(), String> {
         let editor = editor_root().ok_or("no toolkit")?;
         let settings = read_json(&self.data_root.join("editor.json"));
         let quick = mode == RunMode::Quick;
@@ -1089,14 +1331,24 @@ impl EditJobs {
                 if let Ok(_lock) = lock_timeline(&e) { unarchive_edit(&e, a); }
             }
             let message = format!("Couldn’t start {}: {err}", provider.executable());
-            self.finished(folder, None, None, false, std::slice::from_ref(&message));
+            self.finished(folder, ticket, None, None, false, std::slice::from_ref(&message));
             message
         })?;
         let pid = child.id();
         let stdout = child.stdout.take().ok_or("agent stdout missing")?;
         let stderr = child.stderr.take().ok_or("agent stderr missing")?;
-        let cancelled = Arc::new(AtomicBool::new(false));
-        *mlock(&self.job) = Some(Job { folder: folder.to_path_buf(), pid, cancelled: cancelled.clone() });
+        let cancelled = {
+            let mut jobs = mlock(&self.jobs);
+            let job = jobs.entry(folder.to_path_buf()).or_insert_with(|| Job { ticket, pid: None, cancelled: Arc::default() });
+            job.pid = Some(pid);
+            // Stopped while it was starting: there was no process to stop yet.
+            if job.cancelled.load(Ordering::SeqCst) {
+                kill_group(pid);
+            }
+            job.cancelled.clone()
+        };
+        // It isn't waiting any more, before the window reads the project again.
+        let _ = std::fs::remove_file(e.join(QUEUED));
         let status_line = match mode {
             RunMode::Quick => "Working on your notes",
             RunMode::Revision => "Revision started",
@@ -1147,7 +1399,7 @@ impl EditJobs {
                     me.log(&folder, "error", &format!("Could not clear agent scratch: {err}"));
                 }
                 let tail = mlock(&err_tail).clone();
-                me.finished(&folder, status.and_then(|s| s.code()), result, cancelled.load(Ordering::SeqCst), &tail);
+                me.finished(&folder, ticket, status.and_then(|s| s.code()), result, cancelled.load(Ordering::SeqCst), &tail);
             })
             .map_err(|x| x.to_string())?;
         Ok(())
@@ -1193,13 +1445,7 @@ impl EditJobs {
         }
     }
 
-    fn finished(&self, folder: &Path, code: Option<i32>, result: Option<Value>, cancelled: bool, err_tail: &[String]) {
-        {
-            let mut g = mlock(&self.job);
-            if g.as_ref().map(|j| j.folder.as_path()) == Some(folder) {
-                *g = None;
-            }
-        }
+    fn finished(self: &Arc<Self>, folder: &Path, ticket: u64, code: Option<i32>, result: Option<Value>, cancelled: bool, err_tail: &[String]) {
         let file = folder.join("Edit/job.json");
         let mut job = read_json(&file);
         let ready = job["ready"] == json!(true);
@@ -1245,37 +1491,90 @@ impl EditJobs {
         if !job.is_null() {
             let _ = write_atomic(&file, serde_json::to_vec_pretty(&job).unwrap().as_slice());
         }
+        // Free before the window hears about it, and not before job.json says how it ended.
+        self.release(folder, ticket);
         self.log(folder, "status", match state { "done" => "Edit ready", "cancelled" => "Stopped", _ => "The edit didn’t finish" });
         self.emit("edit:job", json!({ "folder": folder, "running": false, "state": state }));
     }
 
-    pub fn cancel(&self) -> bool {
-        self.cancel_for(None)
-    }
-
-    pub fn cancel_for(&self, folder: Option<&Path>) -> bool {
-        let g = mlock(&self.job);
-        if let Some(j) = g.as_ref() {
-            if let Some(want) = folder {
-                if j.folder.as_path() != want {
-                    return false;
-                }
-            }
-            j.cancelled.store(true, Ordering::SeqCst);
-            kill_group(j.pid);
+    /// Stops the project's agent, or takes its edit out of the line (it stays startable: `Edit/queued.json`).
+    pub fn cancel_for(&self, folder: &Path) -> bool {
+        if mlock(&self.line).withdraw(&folder.to_path_buf()).is_some() {
+            self.emit("edit:job", json!({ "folder": folder, "running": false, "state": "notStarted" }));
             return true;
         }
-        false
+        self.stop_agents(Some(folder))
+    }
+
+    fn stop_agents(&self, folder: Option<&Path>) -> bool {
+        let jobs = mlock(&self.jobs);
+        let mut any = false;
+        for (_, j) in jobs.iter().filter(|(f, _)| folder.is_none_or(|want| f.as_path() == want)) {
+            j.cancelled.store(true, Ordering::SeqCst);
+            if let Some(pid) = j.pid {
+                kill_group(pid);
+            }
+            any = true;
+        }
+        any
     }
 
     // ---- single toolkit commands ------------------------------------------------------------------------------
 
     /// Runs `cdedit <args>` for a project; stdout lines go to the window as `edit:run` { tag, line }.
     pub async fn run(self: &Arc<Self>, folder: &Path, args: Vec<String>, tag: String) -> Value {
-        let run_key = (folder.to_path_buf(), tag.clone());
-        if moves_media(&args) && self.running().as_deref() == Some(folder) {
-            return json!({ "ok": false, "error": "The agent is still editing this project. Archive it when the edit is done." });
+        if moves_media(&args) && mlock(&self.line).keys().any(|f| f.starts_with(folder)) {
+            return json!({ "ok": false, "error": "The agent is still editing this project, or is about to. Archive it when the edit is done." });
         }
+        if moves_media(&args) && mlock(&self.export_line).keys().any(|f| f.starts_with(folder)) {
+            return json!({ "ok": false, "error": "This project is being exported. Archive it when that’s done." });
+        }
+        if tag == "export" {
+            return self.run_export(folder, args).await;
+        }
+        self.run_now(folder, args, tag).await
+    }
+
+    /// Renders the finished video, when it's this project's turn.
+    async fn run_export(self: &Arc<Self>, folder: &Path, args: Vec<String>) -> Value {
+        if self.archiving(folder) {
+            return json!({ "ok": false, "error": "This project’s files are being archived right now. Export it when that’s done." });
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let entered = mlock(&self.export_line).enter(folder.to_path_buf(), tx);
+        let ticket = match entered {
+            Entered::Start(ticket, _) => ticket,
+            Entered::Waiting(n) => {
+                self.emit("edit:run", json!({ "folder": folder, "tag": "export", "line": json!({ "waiting": n }).to_string() }));
+                match rx.await {
+                    Ok(ticket) => ticket,
+                    Err(_) => return json!({ "ok": false, "cancelled": true, "error": "Stopped before it started." }),
+                }
+            }
+            Entered::Refused(_) => return json!({ "ok": false, "error": "Already running" }),
+        };
+        self.emit("edit:run", json!({ "folder": folder, "tag": "export", "line": json!({ "waiting": 0 }).to_string() }));
+        let r = self.run_now(folder, args, "export".into()).await;
+        mlock(&self.exporting).remove(folder);
+        self.export_done(ticket);
+        // The list of videos shows the new file (or that it stopped) without watching every Exports folder.
+        self.emit("edit:file", json!({ "folder": folder, "name": "exports" }));
+        r
+    }
+
+    fn export_done(&self, ticket: u64) {
+        let mut q = mlock(&self.export_line);
+        let mut next: VecDeque<_> = q.finish(ticket).into();
+        while let Some((_, ticket, tx)) = next.pop_front() {
+            // Nobody waits for it any more: pass its place on.
+            if tx.send(ticket).is_err() {
+                next.extend(q.finish(ticket));
+            }
+        }
+    }
+
+    async fn run_now(self: &Arc<Self>, folder: &Path, args: Vec<String>, tag: String) -> Value {
+        let run_key = (folder.to_path_buf(), tag.clone());
         if mlock(&self.runs).contains_key(&run_key) {
             return json!({ "ok": false, "error": "Already running" });
         }
@@ -1309,6 +1608,11 @@ impl EditJobs {
         let out_task = tauri::async_runtime::spawn_blocking(move || {
             let mut tail: VecDeque<String> = VecDeque::with_capacity(61);
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if tag2 == "export" {
+                    if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                        mlock(&me2.exporting).insert(folder2.clone(), v);
+                    }
+                }
                 me2.emit("edit:run", json!({ "folder": folder2, "tag": tag2, "line": line }));
                 if tail.len() >= 60 {
                     tail.pop_front();
@@ -1344,8 +1648,16 @@ impl EditJobs {
     }
 
     pub fn cancel_run_for(&self, folder: Option<&Path>, tag: &str) -> bool {
-        let runs = mlock(&self.runs);
         let mut killed = false;
+        if tag == "export" {
+            // Still in line: dropping its sender ends the wait.
+            let mut q = mlock(&self.export_line);
+            let waiting: Vec<PathBuf> = q.waiting().filter(|f| folder.is_none_or(|want| f.as_path() == want)).cloned().collect();
+            for f in waiting {
+                killed |= q.withdraw(&f).is_some();
+            }
+        }
+        let runs = mlock(&self.runs);
         for ((f, t), pid) in runs.iter() {
             if t == tag && folder.map_or(true, |want| f.as_path() == want) {
                 kill_group(*pid);
@@ -1356,7 +1668,10 @@ impl EditJobs {
     }
 
     pub fn shutdown(&self) {
-        self.cancel();
+        // What is still in line keeps its queued.json, and shows as not started next time.
+        mlock(&self.line).close();
+        mlock(&self.export_line).close();
+        self.stop_agents(None);
         for pid in mlock(&self.runs).values() {
             kill_group(*pid);
         }
