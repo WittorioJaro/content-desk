@@ -1,0 +1,25 @@
+name: Signing check
+on:
+  push:
+    branches: [t3/signing-on-github]
+permissions:
+  contents: read
+jobs:
+  sign:
+    runs-on: macos-26
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Sign a stand-in app with a throwaway certificate, without and with the search list
+        run: |
+          app/scripts/signing-identity.sh
+          a="$RUNNER_TEMP/Content Desk.app"
+          mkdir -p "$a/Contents/MacOS" "$a/Contents/Resources/editor/node_modules/@napi-rs/canvas-darwin-arm64"
+          for f in content-desk content-desk-cli content-desk-recorder; do cp /bin/echo "$a/Contents/MacOS/$f"; done
+          cp /bin/echo "$a/Contents/Resources/editor/node_modules/@napi-rs/canvas-darwin-arm64/x.node"
+          /usr/libexec/PlistBuddy -c 'Add :CFBundleExecutable string content-desk' -c 'Add :CFBundleIdentifier string local.contentdesk' "$a/Contents/Info.plist"
+          echo "== as it was"; env -u GITHUB_ACTIONS app/scripts/sign.sh "$a" || true
+          echo "== fixed"; app/scripts/sign.sh "$a"
+          codesign --verify --deep --strict "$a"; codesign -dvv "$a" 2>&1 | grep Authority

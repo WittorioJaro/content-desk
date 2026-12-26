@@ -40,6 +40,11 @@ if [ -n "${CONTENT_DESK_SIGN_P12:-}" ] || [ -f "$p12" ]; then
   security unlock-keychain -p "$pass" "$chain"
   security import "$p12" -k "$chain" -P content-desk -T /usr/bin/codesign >/dev/null
   security set-key-partition-list -S apple-tool:,apple: -s -k "$pass" "$chain" >/dev/null
+  if [ -n "${GITHUB_ACTIONS:-}" ]; then
+    # There codesign only finds an identity in a keychain of the search list, whatever --keychain says. The machine is
+    # thrown away afterwards; on your own Mac the list stays as it is.
+    security list-keychains -d user -s "$chain" $(security list-keychains -d user | tr -d '"')
+  fi
   # Never fall back from here: an ad-hoc build would quietly bring the permission prompts back.
   sign "Content Desk Signing" --keychain "$chain" 2> "$tmp/log" || { cat "$tmp/log" >&2; exit 1; }
   echo "signed: Content Desk Signing"
