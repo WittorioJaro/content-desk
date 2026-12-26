@@ -146,6 +146,14 @@
       go('record');
       await until('Record', () => d.step === 'record' && $('#rail .rl-item'));
       await d.openIn('record', id(4));
+      d.record._mock({ recording: true });
+      $(`#rail .rl-item[data-id="${id(3)}"]`).click();
+      await wait(200);
+      is('no switching while it records', d.areas.get('record') === id(4) && $('#toast').textContent.startsWith('Stop recording first'), [d.areas.get('record'), $('#toast').textContent]);
+      d.record._mock({ recording: false });
+      $(`#rail .rl-item[data-id="${id(3)}"]`).click();
+      await until('Record switches between takes', () => d.areas.get('record') === id(3) && d.step === 'record');
+      await d.openIn('record', id(4));
       $('#rv-tabs [data-tab="takes"]').click();
       d.record._mock({ link: { status: 'connected', attached: true }, audio: { devices: [], levels: [-30, -30], running: true }, settings: { transcribe: true, minPause: 3, snapSensitivity: 0.5, languages: [], language: 'en-US' }, recording: false, phone: null,
         takes: ['100000', '110000'].map((t) => ({ id: `TAKE_20260104_${t}`, status: 'done', label: 'Ready', inProject: true })) });

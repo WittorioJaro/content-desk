@@ -83,7 +83,7 @@ Under **Publish → Archive**, choose a folder on your own server or a connected
 - **Restore** copies the archive back, checks it, and never overwrites a file.
 - **When I mark a video as posted**: do nothing (the default), archive it, or archive it and free up space.
 
-Archiving needs Python 3 on the Mac and, for SSH, a trusted host with Python 3 and key access. After `cargo build` in `app/`, `bash app/bench/publish.sh local` (or `remote`) runs all of this in the real app on a disposable project.
+Archiving needs Python 3 on the Mac and, for SSH, a trusted host with Python 3 and key access. After `cargo build` in `app/`, `bash app/bench/publish.sh local` (or `remote`) runs all of this in the real app on a disposable project. `app/bench/workspace.sh` does the same for several videos at once.
 
 ### Storage and recovery
 

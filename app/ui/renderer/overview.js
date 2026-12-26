@@ -23,13 +23,21 @@ const can = {
 };
 const which = (what) => [...picked].filter((id) => can[what](status(id)));
 
+// The same picture element each time the cards are drawn again (progress does that often): a new one would blink,
+// most of all when it comes from another Mac.
+const pictures = new Map();
+function picture(id, src) {
+  let img = pictures.get(id);
+  if (img?.getAttribute('src') !== src || (img.complete && !img.naturalWidth)) { img = h('img'); img.alt = ''; img.src = src; pictures.set(id, img); }
+  return img;
+}
 function card(it) {
   const s = status(it.id), on = picked.has(it.id);
   const li = h('li', `ov-card${on ? ' on' : ''}${it.child ? ' child' : ''}`);
   li.dataset.id = it.id;
   const pic = h('div', 'ov-pic');
   const src = videos.thumb(it.id);
-  if (src) { const img = h('img'); img.alt = ''; img.loading = 'lazy'; img.src = src; pic.append(img); } else pic.append(icon('film'));
+  if (src) pic.append(picture(it.id, src)); else pic.append(icon('film'));
   const length = minutes(s?.duration);
   if (length) pic.append(h('span', 'ov-time', length));
   const st = it.status;

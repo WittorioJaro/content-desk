@@ -5,6 +5,7 @@
 #   app/bench/workspace.sh [local|remote]
 #
 # remote: a second copy of the app is the Mac that has the videos; the window works on them over loopback.
+# Run one app check at a time (this or publish.sh): development builds share their window storage.
 # Nothing here touches your projects, your clipboard, your camera or your agent account.
 set -euo pipefail
 cd "$(dirname "$0")/../.."

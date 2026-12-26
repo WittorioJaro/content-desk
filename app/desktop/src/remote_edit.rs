@@ -1932,9 +1932,9 @@ mod tests {
         let ids = vec!["A".to_string(), "A/shorts/tip".to_string()];
         assert_eq!(client.overview(&ids, Some("http://127.0.0.1:1/r"))["mediaBase"], "http://127.0.0.1:1/r");
         assert_eq!(client.line("limit", None, Some(2))["unsupported"], true, "a backend without it");
-        let old = newer_reply(Err("Unknown endpoint".into()), "minimac");
+        let old = newer_reply(Err("Unknown endpoint".into()), "studio");
         assert_eq!((old["ok"].clone(), old["unsupported"].clone()), (json!(false), json!(true)));
-        assert_eq!(newer_reply(Err("timed out".into()), "minimac")["unsupported"], Value::Null, "only a missing endpoint means old");
+        assert_eq!(newer_reply(Err("timed out".into()), "studio")["unsupported"], Value::Null, "only a missing endpoint means old");
 
         // Pre-0.4 host returns 404 / Not found -> friendly guidance.
         let old = update_reply(Err("Not found".into()), "minimac");
