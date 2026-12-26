@@ -183,7 +183,7 @@ export function createSoundUI(x) {
     if ((lib && !again) || !x.toolkitOk) return;
     const mine = lib = { busy: true, items: lib?.items || [], dir: lib?.dir };
     run(['list']).then((r) => { if (lib === mine) lib = r; }, (e) => { if (lib === mine) lib = { items: [], error: e.message }; })
-      .then(() => { if (!lib?.busy) x.refreshLibrary(); // null: the project was left and opened again meanwhile, so ask again });
+      .then(() => { if (!lib?.busy) x.refreshLibrary(); }); // null: the project was left and opened again meanwhile, so ask again
   }
   const update = (item) => { if (lib) { const i = lib.items.findIndex((q) => q.id === item.id); if (i < 0) lib.items.push(item); else lib.items[i] = item; } };
 

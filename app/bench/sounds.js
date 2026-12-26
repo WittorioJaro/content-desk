@@ -6,7 +6,7 @@
   const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   const emit = (obj, snapshot) => window.__TAURI__.core.invoke('harness_report', { json: JSON.stringify(obj), progress: snapshot !== undefined, snapshot });
   const out = { steps: [], heard: [] };
-  const until = async (what, test, secs = 15) => { for (const end = Date.now() + secs * 1000; Date.now() < end;) { const v = await test(); if (v) return v; await wait(60); } throw Error(`${what} · toast: ${$('.ev-toast')?.textContent} · library: ${JSON.stringify({ ...ed.state.soundLibrary, items: ed.state.soundLibrary?.items?.length })} · ${ed.state.view} ${ed.state.sounds.length} ${JSON.stringify(ed.state.soundState)}`); };
+  const until = async (what, test, secs = 15) => { for (const end = Date.now() + secs * 1000; Date.now() < end;) { const v = await test(); if (v) return v; await wait(60); } throw Error(`${what} · toast: ${$('.ev-toast')?.textContent} · library: ${JSON.stringify({ ...ed.state.soundLibrary, items: ed.state.soundLibrary?.items?.length })} · visible ${ed.visible} edit ${ed.state.edit?.sounds?.length} ${ed.state.view} ${ed.state.sounds.length} ${JSON.stringify(ed.state.soundState)}`); };
   const is = (what, ok, saw) => { if (!ok) throw Error(`${what}: ${JSON.stringify(saw)}`); out.steps.push(what); };
   const shot = async (n) => { await wait(350); await emit({ shot: n }, n); await wait(500); };
   const press = (text, root = document) => { const b = $$('button', root).find((x) => x.textContent.trim() === text && !x.disabled); if (!b) throw Error(`No button “${text}”`); b.click(); };
