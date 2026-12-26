@@ -35,6 +35,9 @@ struct Timeline {
     duration: f64,
     /// The proxy (or take) the first clip comes from, and a moment in it.
     picture: Option<(PathBuf, f64)>,
+    title: Option<String>,
+    /// A short: where across the recording its frame is (0 to 1).
+    vertical: Option<f64>,
 }
 
 fn timeline(folder: &Path) -> Option<Timeline> {
@@ -59,7 +62,15 @@ fn summarize(folder: &Path, edit: &Value) -> Timeline {
         let file = source["proxy"].as_str().or_else(|| source["path"].as_str())?;
         Some((folder.join(file), c["in"].as_f64().unwrap_or(0.0) + (span(c) / 2.0).min(1.5)))
     });
-    Timeline { duration: clips.iter().map(span).sum(), picture }
+    let tall = edit["short"].is_object() && edit["height"].as_f64().unwrap_or(0.0) > edit["width"].as_f64().unwrap_or(0.0);
+    let vertical = tall.then(|| {
+        // The order the shared frame.mjs uses: the clip's framing, the short's, the face, the middle.
+        let first = clips.first().unwrap_or(&Value::Null);
+        let face = &edit["sources"][first["src"].as_str().unwrap_or_default()]["face"]["x"];
+        first["reframe"]["x"].as_f64().or_else(|| edit["reframe"]["x"].as_f64()).or_else(|| face.as_f64()).unwrap_or(0.5).clamp(0.0, 1.0)
+    });
+    let title = edit["title"].as_str().filter(|t| !t.trim().is_empty()).map(String::from);
+    Timeline { duration: clips.iter().map(span).sum(), picture, title, vertical }
 }
 
 /// The finished takes, oldest first.
@@ -127,6 +138,8 @@ pub fn status(folder: &Path, live: Live) -> Value {
         "takes": takes.len(),
         "timeline": edit.is_some(),
         "duration": edit.as_ref().map(|t| t.duration),
+        "title": edit.as_ref().and_then(|t| t.title.clone()),
+        "vertical": edit.as_ref().is_some_and(|t| t.vertical.is_some()),
         "editedAt": stamp(&folder.join("Edit/edit.json")).map(|(t, _)| iso(t)),
         "job": slim,
         "running": live.running,
@@ -134,7 +147,7 @@ pub fn status(folder: &Path, live: Live) -> Value {
         "exporting": live.exporting,
         "exported": exports.first().map(|(t, p)| json!({ "path": p, "name": p.file_name().map(|n| n.to_string_lossy()), "at": iso(*t) })),
         "offloaded": !read_json(&folder.join(".desk-archive.json"))["offloaded"].is_null(),
-        "thumb": picture.and_then(|(file, at)| thumb(&file, at)),
+        "thumb": picture.and_then(|(file, at)| thumb(&file, at, edit.as_ref().and_then(|t| t.vertical))),
     })
 }
 
@@ -142,8 +155,9 @@ pub fn status(folder: &Path, live: Live) -> Value {
 
 /// Where the pictures are kept (in the data folder: a project you only listed is never written to).
 static THUMBS: LazyLock<Mutex<Option<PathBuf>>> = LazyLock::new(Default::default);
-/// To make: (video, moment, picture), and the ones that can't be made.
-static WANTED: LazyLock<Mutex<(Vec<(PathBuf, f64, PathBuf)>, HashSet<PathBuf>)>> = LazyLock::new(Default::default);
+/// To make: (video, moment, where a vertical frame is, picture), and the ones that can't be made.
+type Wanted = (PathBuf, f64, Option<f64>, PathBuf);
+static WANTED: LazyLock<Mutex<(Vec<Wanted>, HashSet<PathBuf>)>> = LazyLock::new(Default::default);
 
 pub fn keep_thumbs_in(dir: PathBuf) {
     // There from the start: what the media server may serve is worked out from real paths.
@@ -152,18 +166,21 @@ pub fn keep_thumbs_in(dir: PathBuf) {
 }
 
 /// The picture of a video, if it's made. If not, it's put on the list for `make_thumbs`.
-fn thumb(video: &Path, at: f64) -> Option<PathBuf> {
+fn thumb(video: &Path, at: f64, vertical: Option<f64>) -> Option<PathBuf> {
     let dir = mlock(&THUMBS).clone()?;
     // By what the file is, not where: it stays the same when the project is renamed.
     let mut h = std::hash::DefaultHasher::new();
     (video.file_name(), stamp(video)?, at.to_bits()).hash(&mut h);
+    if let Some(x) = vertical {
+        x.to_bits().hash(&mut h);
+    }
     let out = dir.join(format!("{:016x}.jpg", h.finish()));
     if out.exists() {
         return Some(out);
     }
     let mut w = mlock(&WANTED);
     if !w.1.contains(&out) && !w.0.iter().any(|(.., o)| *o == out) {
-        w.0.push((video.to_path_buf(), at, out));
+        w.0.push((video.to_path_buf(), at, vertical, out));
     }
     None
 }
@@ -174,14 +191,18 @@ pub fn make_thumbs(ffmpeg: &Path) -> bool {
     let Ok(_one) = BUSY.try_lock() else { return false };
     let mut any = false;
     loop {
-        let Some((video, at, out)) = mlock(&WANTED).0.first().cloned() else { return any };
+        let Some((video, at, vertical, out)) = mlock(&WANTED).0.first().cloned() else { return any };
         let tmp = out.with_extension(format!("{}.jpg", std::process::id()));
         let _ = out.parent().map(std::fs::create_dir_all);
+        let look = match vertical {
+            Some(x) => format!("crop='min(iw,ih*9/16)':ih:'min(max(iw*{x:.4}-ow/2,0),iw-ow)':0,scale=270:-2"),
+            None => "scale=480:-2".into(),
+        };
         let grab = |at: f64| {
             std::process::Command::new(ffmpeg)
                 .args(["-v", "error", "-y", "-ss", &format!("{at:.2}"), "-i"])
                 .arg(&video)
-                .args(["-frames:v", "1", "-vf", "scale=480:-2", "-q:v", "4"])
+                .args(["-frames:v", "1", "-vf", &look, "-q:v", "4"])
                 .arg(&tmp)
                 .stdin(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
@@ -235,6 +256,13 @@ mod tests {
 
         // A changed timeline is read again.
         std::fs::write(f.join("Edit/edit.json"), json!({ "clips": [{ "src": "A1", "in": 0, "out": 100.25 }] }).to_string()).unwrap();
-        assert_eq!(status(f, idle())["duration"], 100.25);
+        let v = status(f, idle());
+        assert_eq!((v["duration"].clone(), v["vertical"].clone()), (json!(100.25), json!(false)));
+
+        // A short says its name and that it's tall.
+        std::fs::write(f.join("Edit/edit.json"), json!({ "title": "One sheet", "short": { "from": 0, "to": 30 }, "width": 1080, "height": 1920, "sources": { "A1": { "face": { "x": 0.7 } } }, "clips": [{ "src": "A1", "in": 0, "out": 30 }] }).to_string()).unwrap();
+        let v = status(f, idle());
+        assert_eq!((v["title"].clone(), v["vertical"].clone()), (json!("One sheet"), json!(true)));
+        assert_eq!(timeline(f).unwrap().vertical, Some(0.7));
     }
 }

@@ -7,7 +7,8 @@
 // Without either it follows the speaker's face, else the middle. A zoom in a vertical video only goes in: it keeps
 // this middle and takes the height from its focus, because panning sideways in so narrow a crop loses the speaker.
 
-export const isVertical = (edit) => !!edit && edit.height > edit.width;
+/** A vertical short. A portrait video that isn't one (recorded upright) is shown and exported whole, as always. */
+export const isVertical = (edit) => !!edit?.short && edit.height > edit.width;
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 const r4 = (v) => Math.round(v * 1e4) / 1e4;
 

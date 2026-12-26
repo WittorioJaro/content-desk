@@ -36,7 +36,7 @@ const MAX_HOST_CONNS: usize = 64;
 const SSE_KEEPALIVE: Duration = Duration::from_secs(15);
 
 const ALLOWED_REMOTE_RUN_CMDS: &[&str] = &[
-    "flat", "strip", "graphic", "proxy", "assets", "render", "gallery", "archive", "publish", "captions",
+    "flat", "strip", "graphic", "proxy", "assets", "render", "gallery", "archive", "publish", "captions", "shorts",
 ];
 
 // ---- Config ------------------------------------------------------------------------------------------------
@@ -1945,5 +1945,11 @@ mod tests {
         assert!(old["error"].as_str().unwrap().contains("minimac"));
 
         host.stop();
+    }
+
+    #[test]
+    fn shorts_can_be_made_from_another_mac() {
+        assert!(allowed_remote_run(&["shorts".into(), "add".into()]));
+        assert!(!allowed_remote_run(&["init".into()]));
     }
 }

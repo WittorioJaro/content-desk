@@ -37,7 +37,7 @@ function card(it) {
   li.dataset.id = it.id;
   const pic = h('div', 'ov-pic');
   const src = videos.thumb(it.id);
-  if (src) pic.append(picture(it.id, src)); else pic.append(icon('film'));
+  if (src) { const img = picture(it.id, src); img.classList.toggle('tall', !!s?.vertical); pic.append(img); } else pic.append(icon('film'));
   const length = minutes(s?.duration);
   if (length) pic.append(h('span', 'ov-time', length));
   const st = it.status;

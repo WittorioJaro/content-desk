@@ -40,4 +40,22 @@ const home = path.join(out, 'home'), now = Date.now() / 1000 - 978307200;
 put(path.join(home, 'state.json'), { articles: [{ id, title: 'Desk build', created: now - 3600, updated: now, body: 'Example.', youtube: { title: 'Desk build', body: 'Example.' } }], ideas: [], taste: { by: 'Bench', updated: now, text: '' }, accountability: { dailyGoal: 500, byDevice: {} }, tombstones: {} });
 put(path.join(home, 'projects.json'), { root: path.join(out, 'projects'), folders: { [id]: dir } });
 execFileSync('node', [path.join(editor, 'bin/cdedit.mjs'), 'proxy', '--project', dir], { env: { ...process.env, CONTENT_DESK_HOME: home }, stdio: ['ignore', 'ignore', 'inherit'] });
+
+// The stand-in agent proposes three moments the way the real one is asked to.
+put(path.join(home, 'editor/bin/recorder'), '#!/bin/sh\ncat > /dev/null\n');
+put(path.join(home, 'editor/bin/claude'), `#!/bin/sh
+cat > /dev/null
+printf '{"type":"system","subtype":"init","session_id":"00000000-0000-4000-8000-000000000001"}\\n'
+printf '{"type":"assistant","message":{"content":[{"type":"text","text":"Reading the script"}]}}\\n'
+sleep 3
+cat > "$CDEDIT_WORK/moments.json" <<'JSON'
+[{"from": 2, "to": 23, "title": "One sheet of plywood", "reason": "The whole project in one line, with a surprise at the end."},
+ {"from": 24, "to": 46, "title": "The first cut went wrong", "reason": "A mistake and what it taught, without needing the rest."},
+ {"from": 48, "to": 76, "title": "Measure the room, not the drawing", "reason": "One rule people can use right away."}]
+JSON
+cdedit shorts propose --file "$CDEDIT_WORK/moments.json" >&2 || exit 1
+cdedit finish --no-changes --summary "Found three moments" >&2 || exit 1
+printf '{"type":"result","is_error":false,"num_turns":2,"result":"Found three moments"}\\n'
+`);
+for (const f of ['recorder', 'claude']) fs.chmodSync(path.join(home, 'editor/bin', f), 0o755);
 console.log(JSON.stringify({ home, project: dir, id }));
