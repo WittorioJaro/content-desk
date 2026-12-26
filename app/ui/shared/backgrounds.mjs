@@ -111,9 +111,12 @@ const draw = {
   paper(ctx, t, k) {
     flat(ctx, k.C.ink);
     const lx = W * (0.5 + 0.32 * Math.cos(k.turn(1))), ly = H * (0.2 + 0.12 * Math.sin(k.turn(1)));
-    const g = ctx.createRadialGradient(lx, ly, 0, lx, ly, 1500);
-    g.addColorStop(0, alpha(k.dark ? k.C.cream : '#ffffff', (k.dark ? 0.07 : 0.4) * k.amount)); g.addColorStop(1, alpha(k.dark ? '#000000' : k.C.orange, (k.dark ? 0.22 : 0.025) * k.amount));
-    ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+    // Light and shade each fade to their own color at zero: one gradient between the two goes muddy halfway.
+    for (const [c, near, far] of k.dark ? [[k.C.cream, 0.07, 0], ['#000000', 0, 0.22]] : [['#ffffff', 0.5, 0], [mix(k.C.ink, k.C.cream, 0.5), 0, 0.1]]) {
+      const g = ctx.createRadialGradient(lx, ly, 0, lx, ly, 1500);
+      g.addColorStop(0, alpha(c, near * k.amount)); g.addColorStop(1, alpha(c, far * k.amount));
+      ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+    }
     // Fibres and specks sit in the sheet: a new sheet a few times a second, like stop-motion.
     const sheet = Math.floor(k.phase(1) * k.loop * 4), r = random(k.seed + sheet % 6);
     ctx.lineWidth = 1.1; ctx.lineCap = 'round';
@@ -146,7 +149,7 @@ const draw = {
 
   shapes(ctx, t, k) {
     flat(ctx, k.C.ink);
-    const r = random(k.seed), tints = [mix(k.C.ink, k.C.cream, 0.07), mix(k.C.ink, k.C.orange, 0.2), mix(k.C.ink, k.C.cream, 0.12), k.C.orange];
+    const r = random(k.seed), tints = k.dark ? [mix(k.C.ink, k.C.cream, 0.07), mix(k.C.ink, k.C.orange, 0.2), mix(k.C.ink, k.C.cream, 0.12), k.C.orange] : [k.C.ink800, mix(k.C.ink, k.C.orange, 0.13), mix(k.C.ink, '#ffffff', 0.5), k.C.orange];
     const spots = [[0.04, 0.12], [0.94, 0.86], [0.88, 0.06], [0.1, 0.98], [0.5, 1.08], [0.56, -0.1]], n = Math.min(spots.length, Math.max(3, Math.round(5 * k.density)));
     for (let i = 0; i < n; i++) {
       const [sx, sy] = spots[i], size = (i === 3 ? 170 : 300 + r() * 220) * k.scale, p = r() * TAU, d = i % 2 ? 1 : -1, kind = Math.floor(r() * 4);

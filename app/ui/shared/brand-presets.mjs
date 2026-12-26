@@ -34,7 +34,7 @@ export const PRESETS = [
     id: 'afterglow', name: 'Afterglow', prompt: 'Late-night and electric: deep indigo, coral into violet, soft gradients, rounded, smooth',
     colors: { ink: '#0d0b1f', ink900: '#121029', ink850: '#171433', ink800: '#201b45', cream: '#f4f0ff', orange: '#ff7d6b', orangeHi: '#ffa595', orangeLo: '#8a4dff', ok: '#6fdcae', online: '#5ce6a4', err: '#ff5c7c' },
     fonts: { display: 'Bricolage Grotesque', body: 'Bricolage Grotesque', mono: 'JetBrains Mono' },
-    scene: { corner: 34, surface: 'glass', glow: 0.8, case: 'sentence', tracking: -0.03, weight: 700, motion: { feel: 'smooth', speed: 1 }, background: { type: 'mesh', seed: 21, intensity: 0.85, loop: 14 } },
+    scene: { corner: 34, surface: 'glass', glow: 0.8, case: 'sentence', tracking: -0.018, weight: 700, motion: { feel: 'smooth', speed: 1 }, background: { type: 'mesh', seed: 21, intensity: 0.85, loop: 14 } },
   },
   {
     id: 'playground', name: 'Playground', prompt: 'Friendly and bold: butter yellow, cobalt, chunky rounded type, things bounce',

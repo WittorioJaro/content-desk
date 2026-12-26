@@ -111,10 +111,9 @@ function themeCss(theme) {
     if (f.role !== 'body') face(f.role === 'mono' ? 'Fira Mono' : 'Rubik', f);
     if (f.role === 'body' && f.family !== theme.fonts.display) face(f.family, f);
   }
-  const heavy = theme.faces.some((f) => f.role === 'display' && f.weight >= 600);
   return `${rules.join('\n')}
 :root{--ink:${C.ink};--ink-900:${C.ink900};--ink-850:${C.ink850};--ink-800:${C.ink800};--cream:${C.cream};--orange:${C.orange};--orange-hi:${C.orangeHi};--orange-lo:${C.orangeLo};--ok:${C.ok};--err:${C.err};--ink-rgb:${rgbOf(C.ink)};--cream-rgb:${rgbOf(C.cream)};--orange-rgb:${rgbOf(C.orange)};--radius:${st.corner}px;--font-display:"Brand display";--font-body:"Brand body";--font-mono:"Brand mono";}
-*{box-sizing:border-box;transition:none !important;${heavy ? '' : 'font-synthesis:none;'}}
+*{box-sizing:border-box;transition:none !important;font-synthesis:none;}
 html,body{margin:0;padding:0;width:1920px;height:1080px;overflow:hidden;font-family:"Rubik",sans-serif;color:var(--cream);-webkit-font-smoothing:antialiased;${st.case === 'upper' ? 'text-transform:uppercase;' : st.case === 'lower' ? 'text-transform:lowercase;' : ''}}
 #__cd-bg{position:fixed;inset:0;width:1920px;height:1080px;z-index:-1;}`;
 }

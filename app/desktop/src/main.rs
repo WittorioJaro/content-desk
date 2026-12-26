@@ -10,6 +10,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod brandjob;
 mod editjob;
 mod harness;
 mod macos;
@@ -38,6 +39,7 @@ use wd_core::projects::{self, Projects};
 use wd_core::{bridge, doc, store, tools};
 use recorder::Recorder;
 use editjob::EditJobs;
+use brandjob::BrandJobs;
 
 const SAVE_DELAY: Duration = Duration::from_millis(250);
 const SYNC_DEBOUNCE: Duration = Duration::from_secs(3);
@@ -69,6 +71,7 @@ pub struct Core {
     projects: Mutex<Projects>,
     recorder: Arc<Recorder>,
     edit: Arc<EditJobs>,
+    brands: Arc<BrandJobs>,
     remote_edit: Mutex<Option<Arc<remote_edit::RemoteEditManager>>>,
     quit_warned: AtomicBool,
     touched: Mutex<HashMap<String, u64>>,
@@ -900,6 +903,9 @@ impl remote_edit::RemoteEditBackend for RemoteBackend {
     fn subscribe(&self) -> tokio::sync::broadcast::Receiver<(String, Value)> {
         self.core.edit.subscribe()
     }
+    fn brand(&self, op: &str, payload: &Value) -> Value {
+        self.core.brand(op, payload)
+    }
     fn update_check(&self) -> Value {
         let host = self.host_name();
         match tauri::async_runtime::block_on(run_app_update(&self.core.app, None, true)) {
@@ -929,6 +935,15 @@ impl remote_edit::RemoteEditBackend for RemoteBackend {
 }
 
 impl Core {
+    /// A request of the Brand page to this Mac. `toolkit`: what's installed, and where the page draws from.
+    fn brand(&self, op: &str, payload: &Value) -> Value {
+        if op == "toolkit" {
+            self.edit.allow_default_roots(&mlock(&self.projects).root());
+            return json!({ "ok": true, "toolkit": self.edit.toolkit() });
+        }
+        self.brands.call(op, payload)
+    }
+
     fn remote_mgr(&self) -> Option<Arc<remote_edit::RemoteEditManager>> {
         mlock(&self.remote_edit).clone()
     }
@@ -940,6 +955,24 @@ impl Core {
 
 fn edit_folder(core: &C, id: &str) -> Result<PathBuf, String> {
     core.project_folder(id)
+}
+
+/// One request of the Brand page (brandjob.rs), answered by the Mac that edits. Brings what drawing needs along.
+#[tauri::command]
+async fn brand_call(core: State<'_, C>, op: String, payload: Value) -> Result<Value, String> {
+    let core = core.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(client) = core.remote_client() {
+            return client.brand(&op, &payload, core.edit.remote_media_base().as_deref());
+        }
+        let mut r = core.brand(&op, &payload);
+        if let Some(o) = r.as_object_mut() {
+            o.insert("mediaBase".into(), json!(core.edit.media_base()));
+        }
+        r
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 /// Opens the Edit step on a project: its timeline, the agent job, the brief, takes and exports.
@@ -1475,7 +1508,7 @@ async fn run_app_update(app: &AppHandle, install: Option<String>, deferred_resta
     if version != update.version { return Err("The release changed. Check for updates again.".into()); }
     let core = app.state::<C>().inner().clone();
     let idle = || {
-        if core.recorder.busy() || core.edit.busy() {
+        if core.recorder.busy() || core.edit.busy() || core.brands.busy() {
             return Err("Finish recording, transferring, editing or exporting first.".to_string());
         }
         lock(&core.shared).ws.flush().map_err(|e| e.to_string())
@@ -1738,7 +1771,7 @@ fn main() {
             app_update, init, op, check_inbox, open_link, set_sync, sync_now, export_cover, reveal, select_cover, cover_settings, consider_covers, suggest_covers,
             cover_image, read_image, save_image, pick_images, clipboard_write, clipboard_image, drag_prepare, start_drag,
             rec_open, rec_close, rec_send, rec_snapshot, reveal_project, project_info,
-            open_gallery, edit_open, edit_leave, edit_state, edit_save, edit_start, edit_resume, edit_cancel, edit_run, edit_run_cancel, edit_download_export,
+            brand_call, open_gallery, edit_open, edit_leave, edit_state, edit_save, edit_start, edit_resume, edit_cancel, edit_run, edit_run_cancel, edit_download_export,
             remote_edit_status, remote_edit_set_host, remote_edit_set_client, remote_edit_test,
             remote_edit_update_check, remote_edit_update_install, remote_edit_host_health,
             files_list, files_add, files_add_bytes, files_stop,
@@ -1833,6 +1866,7 @@ fn main() {
             let desk = Desk::open(data_root.clone());
             mark("workspace loaded");
             let icon = app.path().resource_dir().map(|d| d.join("icon.icns")).unwrap_or_default();
+            let edit = EditJobs::new(handle.clone(), data_root.clone());
             let core: C = Arc::new(Core {
                 shared: Arc::new(Mutex::new(desk)),
                 app: handle.clone(),
@@ -1852,7 +1886,8 @@ fn main() {
                 icon,
                 projects: Mutex::new(Projects::load(&data_root)),
                 recorder: Recorder::new(handle.clone()),
-                edit: EditJobs::new(handle.clone(), data_root.clone()),
+                edit: edit.clone(),
+                brands: BrandJobs::new(data_root.clone(), Arc::new(move |event, payload| edit.emit(event, payload))),
                 remote_edit: Mutex::new(None),
                 quit_warned: AtomicBool::new(false),
                 touched: Mutex::new(HashMap::new()),
@@ -1948,10 +1983,10 @@ fn main() {
                 api.prevent_exit();
                 core.focus_window();
                 core.toast("error", "A take is still recording, copying or syncing. Quit again once it’s done.");
-            } else if core.edit.busy() && !core.quit_warned.swap(true, Ordering::SeqCst) {
+            } else if (core.edit.busy() || core.brands.busy()) && !core.quit_warned.swap(true, Ordering::SeqCst) {
                 api.prevent_exit();
                 core.focus_window();
-                core.toast("error", "An edit or export is still running and will stop if you quit. Quit again to stop it.");
+                core.toast("error", "An edit, export or style is still running and will stop if you quit. Quit again to stop it.");
             }
         }
         RunEvent::Exit => {
@@ -1962,6 +1997,7 @@ fn main() {
                 cache.clear_all();
             }
             core.edit.shutdown();
+            core.brands.shutdown();
             if let Some(mgr) = mlock(&core.remote_edit).take() {
                 mgr.shutdown();
             }

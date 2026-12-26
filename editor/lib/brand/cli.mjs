@@ -54,7 +54,7 @@ export async function brandCommand({ sub, pos, flags, out, log }) {
   switch (sub) {
     case 'list': { const all = store.listBrands(); return out(all.map((b) => `${b.isDefault ? '●' : ' '} ${b.id.padEnd(20)} ${b.name}${b.version ? `, version ${b.version}` : ''}${b.ready ? '' : ' (not finished)'}`).join('\n'), all); }
     case 'show': { const b = store.describe(target(), { draft }); return out(JSON.stringify({ ...b, theme: b.theme && { ...b.theme, faces: b.theme.faces.length } }, null, 2), b); }
-    case 'new': { const id = await store.newBrand(pos[2] || flags.name, { prompt: typeof flags.prompt === 'string' ? flags.prompt : '' }); return out(id, store.describe(id)); }
+    case 'new': { const id = await store.newBrand(pos[2] || flags.name, { prompt: typeof flags.prompt === 'string' ? flags.prompt : process.env.CDEDIT_BRAND_PROMPT || '' }); return out(id, store.describe(id)); }
     case 'draft': { const id = target(); await store.startDraft(id, { fresh: !!flags.fresh }); return out(`draft of ${id}`, store.describe(id, { draft: true })); }
     case 'discard': { const id = target(); store.dropDraft(id); return out(`discarded the draft of ${id}`, store.describe(id)); }
     case 'preset': { const { id, notes } = await store.addPreset(pos[2]); for (const n of notes) log(n); return out(id, { ...store.describe(id), notes }); }
